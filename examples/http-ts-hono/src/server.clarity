@@ -13,9 +13,9 @@ pub fn createApp() {
     tell app to get("/orders/:id") with (ctx) {
         orderId: Text = ask ctx.req to param("id")
         match lookupOrderText(orderId) {
-            ok(body) => return ask ctx to text(body, 200)
-            error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
-            error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
+            when ok(body) => return ask ctx to text(body, 200)
+            when error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
+            when error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
         }
     }
 

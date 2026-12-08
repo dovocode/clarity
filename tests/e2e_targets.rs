@@ -191,8 +191,8 @@ fn main() {
     print("prop={propagated} failed={failed}")
 
     optMsg = match item at (5) in (original) or error ("out of bounds") {
-        ok(v) => "unexpected {v}"
-        error(e) => "opt_err={e}"
+        when ok(v) => "unexpected {v}"
+        when error(e) => "opt_err={e}"
     }
     print(optMsg)
 }
@@ -244,22 +244,22 @@ choice LoadError {
 
 fn describeResult(res: Item ! LoadError) -> Text {
     match res {
-        ok(Item { price: 0, title }) => return "free:{title}"
-        ok(Item { title, price }) if price >= 1000 => return "vip:{title}:{price}"
-        ok(Item { title, price }) => return "std:{title}:{price}"
-        error(notFound(0) or offline) => return "missing:system"
-        error(notFound(id)) => return "missing:{id}"
-        error(denied("guest")) => return "denied:guest"
-        error(denied(role)) => return "denied:{role}"
+        when ok(Item { price: 0, title }) => return "free:{title}"
+        when ok(Item { title, price }) if price >= 1000 => return "vip:{title}:{price}"
+        when ok(Item { title, price }) => return "std:{title}:{price}"
+        when error(notFound(0) or offline) => return "missing:system"
+        when error(notFound(id)) => return "missing:{id}"
+        when error(denied("guest")) => return "denied:guest"
+        when error(denied(role)) => return "denied:{role}"
     }
 }
 
 fn summarizeList(items: Item[]) -> Text {
     match items {
-        [] => return "empty"
-        [Item { title, price: 0 }] => return "one-free:{title}"
-        [Item { title }] => return "one:{title}"
-        [first, then rest] => return "head:{first.title}+tail:{rest.length}"
+        when [] => return "empty"
+        when [Item { title, price: 0 }] => return "one-free:{title}"
+        when [Item { title }] => return "one:{title}"
+        when [first, then rest] => return "head:{first.title}+tail:{rest.length}"
     }
 }
 
@@ -528,8 +528,8 @@ async fn main() {
 
     await for item in parseStream(["10", "bad", "30"]) {
         match item {
-            ok(n) => print("parsed={n}")
-            error(reason) => print("failed={reason}")
+            when ok(n) => print("parsed={n}")
+            when error(reason) => print("failed={reason}")
         }
     }
 

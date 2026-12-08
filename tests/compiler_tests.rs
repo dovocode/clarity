@@ -1121,9 +1121,9 @@ pub choice Status {
 
 pub fn describeStatus(status: Status, limit: Int) -> Text {
     match status {
-        pending => return "waiting"
-        active(score) if score >= limit => return "vip:{score}"
-        active(score) => return "ok:{score}"
+        when pending => return "waiting"
+        when active(score) if score >= limit => return "vip:{score}"
+        when active(score) => return "ok:{score}"
         else => return "finished"
     }
 }

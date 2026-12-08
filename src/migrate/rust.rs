@@ -914,18 +914,18 @@ impl RustMigrator {
                             if bound_vals.len() == 1 {
                                 let b = &bound_vals[0];
                                 out.push_str(&format!("{} = match {} {{\n", b, scrutinee));
-                                out.push_str(&format!("    {} => {}\n", pat, b));
+                                out.push_str(&format!("    when {} => {}\n", pat, b));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             } else if bound_vals.len() > 1 {
                                 let tup = format!("({})", bound_vals.join(", "));
                                 out.push_str(&format!("{} = match {} {{\n", tup, scrutinee));
-                                out.push_str(&format!("    {} => {}\n", pat, tup));
+                                out.push_str(&format!("    when {} => {}\n", pat, tup));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             } else {
                                 out.push_str(&format!("match {} {{\n", scrutinee));
-                                out.push_str(&format!("    {} => {{}}\n", pat));
+                                out.push_str(&format!("    when {} => {{}}\n", pat));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             }
@@ -1296,7 +1296,11 @@ impl RustMigrator {
         let mut out = String::from("while true {\n");
         out.push_str(&format!("    match {} {{\n", scrutinee));
         out.push_str(&indent_lines(&format_match_arm(&pat, None, &body), 4));
-        out.push_str(&format!("        {} => break\n", fallback));
+        if fallback == "else" {
+            out.push_str("        else => break\n");
+        } else {
+            out.push_str(&format!("        when {} => break\n", fallback));
+        }
         out.push_str("    }\n}\n");
         Some(out)
     }
@@ -1386,8 +1390,10 @@ impl RustMigrator {
                 );
                 out.push_str(&format_match_arm(fallback_arm_pat, None, &else_body));
             }
+        } else if fallback_arm_pat == "else" {
+            out.push_str("    else => {}\n");
         } else {
-            out.push_str(&format!("    {} => {{}}\n", fallback_arm_pat));
+            out.push_str(&format!("    when {} => {{}}\n", fallback_arm_pat));
         }
         out.push_str("}\n");
         Some(out)
@@ -2215,7 +2221,7 @@ impl RustMigrator {
                         Some(format!("{} is {}", scrutinee, pat))
                     } else {
                         Some(format!(
-                            "match {} {{ {} => true, else => false }}",
+                            "match {} {{ when {} => true, else => false }}",
                             scrutinee, pat
                         ))
                     }

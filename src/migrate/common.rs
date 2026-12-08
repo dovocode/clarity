@@ -1198,12 +1198,17 @@ pub fn format_list_type(inner: &str) -> String {
     }
 }
 
-/// Formats a `match` arm cleanly: single-line `pat [if guard] => body` when compact,
-/// or block `pat [if guard] => { ... }` for multi-statement or long arms.
+/// Formats a `match` arm cleanly: single-line `when pat [if guard] => body` (or `else => body`)
+/// when compact, or block `when pat [if guard] => { ... }` for multi-statement or long arms.
 pub fn format_match_arm(pattern: &str, guard: Option<&str>, body: &str) -> String {
+    let base = if pattern == "else" {
+        "else".to_string()
+    } else {
+        format!("when {}", pattern)
+    };
     let head = match guard {
-        Some(g) if !g.trim().is_empty() => format!("{} if {}", pattern, g.trim()),
-        _ => pattern.to_string(),
+        Some(g) if !g.trim().is_empty() => format!("{} if {}", base, g.trim()),
+        _ => base,
     };
     let non_empty: Vec<&str> = body
         .lines()

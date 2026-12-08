@@ -15,11 +15,11 @@ pub fn createRouter() {
     tell router to Get("/orders/{{id}}") with (w, req) {
         rawId = ask chi to URLParam(req, "id")
         match lookupOrderText(rawId) {
-            ok(body) => {
+            when ok(body) => {
                 tell w to WriteHeader(200)
                 ignore ask io to WriteString(w, body)
             }
-            error(err) => {
+            when error(err) => {
                 tell w to WriteHeader(statusForError(err))
                 ignore ask io to WriteString(w, messageForError(err))
             }

@@ -28,19 +28,19 @@ pub fn calculateSubtotal(items: LineItem[]) -> Int ! BillingError {
 
 pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError {
     match discount {
-        none or percentage(0) or fixed(0) => succeed amount
-        percentage(percent) if percent < 0 or percent > 100 => {
+        when none or percentage(0) or fixed(0) => succeed amount
+        when percentage(percent) if percent < 0 or percent > 100 => {
             fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
-        percentage(percent) => {
+        when percentage(percent) => {
             saved = (amount * percent) / 100
             succeed amount - saved
         }
-        fixed(cents) if cents < 0 => {
+        when fixed(cents) if cents < 0 => {
             fail BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
-        fixed(cents) if cents > amount => succeed 0
-        fixed(cents) => succeed amount - cents
+        when fixed(cents) if cents > amount => succeed 0
+        when fixed(cents) => succeed amount - cents
     }
 }
 
@@ -51,7 +51,7 @@ pub fn applyTax(amount: Int) -> Int {
 
 pub fn describeError(err: BillingError) -> Text {
     match err {
-        invalidDiscount(reason) => return "Invalid discount: {reason}"
-        emptyOrder => return "Order has no items"
+        when invalidDiscount(reason) => return "Invalid discount: {reason}"
+        when emptyOrder => return "Order has no items"
     }
 }

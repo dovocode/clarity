@@ -44,22 +44,22 @@ fn main() {
     ]
 
     firstTitle = match first of (items) {
-        some(LineItem { title }) => title
-        none => "Unknown"
+        when some(LineItem { title }) => title
+        when none => "Unknown"
     }
     print("First item: {firstTitle}")
 
     match quoteOrder("morning brew order") with (items) using (Discount.percentage(10)) {
-        ok(OrderSummary { slug, totalCents, tier }) => {
+        when ok(OrderSummary { slug, totalCents, tier }) => {
             print("Valid: {slug} -> {totalCents} cents ({tier})")
         }
-        error(message) => print("Unexpected error: {message}")
+        when error(message) => print("Unexpected error: {message}")
     }
 
     badQuote = quoteOrder("bad discount order") with (items) using (Discount.percentage(150))
     recovered = match badQuote {
-        ok(OrderSummary { slug, totalCents }) => "{slug}: {totalCents}"
-        error(reason) => "Recovered from [{reason}]"
+        when ok(OrderSummary { slug, totalCents }) => "{slug}: {totalCents}"
+        when error(reason) => "Recovered from [{reason}]"
     }
     print(recovered)
 
@@ -69,14 +69,14 @@ fn main() {
         divide (90) by (3),
     ])
     match batch {
-        ok(numbers) => {
+        when ok(numbers) => {
             var sum = 0
             for n in numbers {
                 sum += n
             }
             print("Batch sum: {sum}")
         }
-        error(reason) => print("Batch failed: {reason}")
+        when error(reason) => print("Batch failed: {reason}")
     }
 
     var counts: Map<Text, Int> = {}

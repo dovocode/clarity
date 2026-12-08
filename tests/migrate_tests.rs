@@ -452,8 +452,8 @@ pub fn summarize(opt: Option<i64>, pairs: Vec<(usize, String)>) -> String {
     assert!(code.contains("\"hello // not a comment {{braces}}\""), "got:\n{}", code);
     assert!(code.contains("count = opt or default 0"), "got:\n{}", code);
     assert!(code.contains("match opt {"), "got:\n{}", code);
-    assert!(code.contains("some(v) => return "), "got:\n{}", code);
-    assert!(code.contains("none => return "), "got:\n{}", code);
+    assert!(code.contains("when some(v) => return "), "got:\n{}", code);
+    assert!(code.contains("when none => return "), "got:\n{}", code);
 }
 
 #[test]
@@ -593,15 +593,15 @@ pub fn process_batch(
     assert!(code.contains("var cache = {}"), "got:\n{}", code);
     assert!(code.contains("cache[id] = \"ok\""), "got:\n{}", code);
     assert!(code.contains("val = match input {"), "got:\n{}", code);
-    assert!(code.contains("some(val) => val"), "got:\n{}", code);
+    assert!(code.contains("when some(val) => val"), "got:\n{}", code);
     assert!(code.contains("fail \"missing input for {pair.1}\""), "got:\n{}", code);
     assert!(code.contains("(count, label) = pair"), "got:\n{}", code);
     assert!(code.contains("var acc = []"), "got:\n{}", code);
     assert!(code.contains("double = (n: Int) => n * 2"), "got:\n{}", code);
     assert!(code.contains("for k, v in items"), "got:\n{}", code);
-    assert!(code.contains("match k { \"vip\" or \"admin\" => true, else => false }"), "got:\n{}", code);
+    assert!(code.contains("match k { when \"vip\" or \"admin\" => true, else => false }"), "got:\n{}", code);
     assert!(code.contains("while true {\n        match iter.next() {"), "got:\n{}", code);
-    assert!(code.contains("(0..=10, _) => succeed sum"), "got:\n{}", code);
+    assert!(code.contains("when (0..=10, _) => succeed sum"), "got:\n{}", code);
     assert!(!code.contains("variant("), "tuple pattern should not become variant():\n{}", code);
 }
 
@@ -657,7 +657,7 @@ export async function processUsers(
     assert!(!code.contains("= is above"), "arrow function => must not become '= is above':\n{}", code);
     assert!(code.contains("wait for all (["), "got:\n{}", code);
     assert!(code.contains("keys of (all)"), "got:\n{}", code);
-    assert!(code.contains("\"admin\" or \"owner\" => return doubled"), "got:\n{}", code);
+    assert!(code.contains("when \"admin\" or \"owner\" => return doubled"), "got:\n{}", code);
     assert!(code.contains("// finally:"), "got:\n{}", code);
 }
 
@@ -734,10 +734,10 @@ func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal 
     assert!(code.contains("print(\"val={val} scores={scores}\")"), "got:\n{}", code);
     assert!(code.contains("if val > 10 {"), "got:\n{}", code);
     assert!(code.contains("match type of (anyVal) {"), "got:\n{}", code);
-    assert!(code.contains("Text as v => print(v)"), "got:\n{}", code);
+    assert!(code.contains("when Text as v => print(v)"), "got:\n{}", code);
     assert!(code.contains("wait for first {"), "got:\n{}", code);
-    assert!(code.contains("msg from ch => print(msg)"), "got:\n{}", code);
-    assert!(code.contains("receive from done => succeed 0"), "got:\n{}", code);
+    assert!(code.contains("when msg from ch => print(msg)"), "got:\n{}", code);
+    assert!(code.contains("when receive from done => succeed 0"), "got:\n{}", code);
 }
 
 #[test]
@@ -917,7 +917,7 @@ export async function nextStep(
     assert!(code.contains("({ billingState, ...rest }) =>"), "got:\n{}", code);
     assert!(code.contains("if billingState == \"draft\""), "got:\n{}", code);
     assert!(code.contains("loadItems(await fetchAll(names))"), "got:\n{}", code);
-    assert!(code.contains("\"failed\" => {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
+    assert!(code.contains("when \"failed\" => {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
 }
 
 #[test]
@@ -1028,7 +1028,7 @@ pub fn admit_request(
     assert!(rcode.contains("filter((x) => *x > 1)"), "inline closure should translate:\n{}", rcode);
     assert!(rcode.contains("(fetch_probe() or fail).parse() or fail") || rcode.contains("(fetchProbe() or fail).parse() or fail"), "chained ? should parenthesize:\n{}", rcode);
     assert!(rcode.contains("config with { expiresAt: nowMs + probe }"), "struct update should become 'with':\n{}", rcode);
-    assert!(rcode.contains("halfOpen => ok(updated)"), "wildcard struct variant should be compact:\n{}", rcode);
+    assert!(rcode.contains("when halfOpen => ok(updated)"), "wildcard struct variant should be compact:\n{}", rcode);
     assert!(rcode.contains("else => {}"), "empty wildcard arm should collapse:\n{}", rcode);
     assert!(rcode.contains("pub fn admitRequest(\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
     assert!(rcode.contains("Config {\n        expiresAt: nowMs,\n"), "3-field struct literal should wrap:\n{}", rcode);

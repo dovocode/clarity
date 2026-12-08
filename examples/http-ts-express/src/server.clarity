@@ -12,8 +12,8 @@ pub fn createApp() {
     tell app to get("/orders/:id") with (req, response) {
         orderId: Text = req.params.id
         match lookupOrderText(orderId) {
-            ok(body) => tell response to status(200) then send(body)
-            error(err) => {
+            when ok(body) => tell response to status(200) then send(body)
+            when error(err) => {
                 code = statusForError(err)
                 message = messageForError(err)
                 tell response to status(code) then send(message)

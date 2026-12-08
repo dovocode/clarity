@@ -11,8 +11,8 @@ pub choice OrderError {
 
 fn findOrder(id: Int) -> OrderRecord ! OrderError {
     match id {
-        42 => succeed OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
-        7 => succeed OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
+        when 42 => succeed OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
+        when 7 => succeed OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
         else => fail OrderError.notFound(id)
     }
 }
@@ -25,14 +25,14 @@ pub fn lookupOrderText(rawId: Text) -> Text ! OrderError {
 
 pub fn statusForError(err: OrderError) -> Int {
     match err {
-        invalidId => return 400
-        notFound => return 404
+        when invalidId => return 400
+        when notFound => return 404
     }
 }
 
 pub fn messageForError(err: OrderError) -> Text {
     match err {
-        invalidId(raw) => return "Invalid order id: {raw}"
-        notFound(id) => return "Order {id} not found"
+        when invalidId(raw) => return "Invalid order id: {raw}"
+        when notFound(id) => return "Order {id} not found"
     }
 }

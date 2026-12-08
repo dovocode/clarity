@@ -17,8 +17,8 @@ pub fn routeUrl(url: Text) -> HttpReply {
     }
     rawId = stripPrefix("/orders/") from (url) or return HttpReply { status: 404, body: "Not found" }
     match lookupOrderText(rawId) {
-        ok(body) => return HttpReply { status: 200, body }
-        error(err) => return HttpReply { status: statusForError(err), body: messageForError(err) }
+        when ok(body) => return HttpReply { status: 200, body }
+        when error(err) => return HttpReply { status: statusForError(err), body: messageForError(err) }
     }
 }
 

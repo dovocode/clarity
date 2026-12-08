@@ -8,7 +8,7 @@ fn main() {
     maxRequests = parse whole from (maxRaw) or default 0
 
     match serveRequests(addr) limit(maxRequests) {
-        ok(count) => print("Handled {count} request(s)")
-        error(reason) => print("Server error: {reason}")
+        when ok(count) => print("Handled {count} request(s)")
+        when error(reason) => print("Server error: {reason}")
     }
 }

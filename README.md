@@ -27,19 +27,19 @@ pub choice BillingError {
 
 pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError {
     match discount {
-        none or percentage(0) or fixed(0) => succeed amount
-        percentage(percent) if percent < 0 or percent > 100 => {
+        when none or percentage(0) or fixed(0) => succeed amount
+        when percentage(percent) if percent < 0 or percent > 100 => {
             fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
-        percentage(percent) => {
+        when percentage(percent) => {
             saved = (amount * percent) / 100
             succeed amount - saved
         }
-        fixed(cents) if cents < 0 => {
+        when fixed(cents) if cents < 0 => {
             fail BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
-        fixed(cents) if cents > amount => succeed 0
-        fixed(cents) => succeed amount - cents
+        when fixed(cents) if cents > amount => succeed 0
+        when fixed(cents) => succeed amount - cents
     }
 }
 ```
@@ -59,9 +59,9 @@ pub fn createApp() {
     tell app to get("/orders/:id") with (ctx) {
         orderId: Text = ask ctx.req to param("id")
         match lookupOrderText(orderId) {
-            ok(body) => return ask ctx to text(body, 200)
-            error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
-            error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
+            when ok(body) => return ask ctx to text(body, 200)
+            when error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
+            when error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
         }
     }
 
@@ -88,7 +88,7 @@ async fn main() {
 
 - **Readable-at-a-Glance Balanced Syntax**: Compact declarations (`pub`, `fn`, `async fn`, `stream fn`, `var`), scannable symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `+=`, `0..n`, `0..=n`), compact types (`Int`, `Float`, `Bool`, `Text`, `Void`, `T?`, `T[]`, `Map<K, V>`, `Set<T>`, `Stream<T>`, `T ! E`, `fn(A) -> B`), and plain-English clarity where words read best (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
 - **Automatic Target-Idiomatic Casing**: One canonical single-token name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
-- **Deep Pattern Matching**: Tabular `match` arms (`pat if guard => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
+- **Deep Pattern Matching**: Tabular `match` arms (`when pat if guard => body`, `else => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
 - **Flat, Panic-Free Error Handling**: `succeed`, `fail`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
 - **Full End-to-End Static Verification (`clarity check`)**: Runs Clarity's static checks plus cached `tsc --strict`, `go build`/`go vet`, and `cargo check`, mapping host compiler errors (`E501`) back to `.clarity` source lines.
 - **Zero External Runtime Dependencies & `#![forbid(unsafe_code)]`**: Generated TypeScript, Go, and Rust projects bundle tiny self-contained runtimes with no external runtime libraries.

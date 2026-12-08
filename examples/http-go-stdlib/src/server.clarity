@@ -14,11 +14,11 @@ pub fn createMux() {
     tell mux to HandleFunc("GET /orders/{{id}}") with (w, req) {
         rawId = ask req to PathValue("id")
         match lookupOrderText(rawId) {
-            ok(body) => {
+            when ok(body) => {
                 tell w to WriteHeader(200)
                 ignore ask io to WriteString(w, body)
             }
-            error(err) => {
+            when error(err) => {
                 tell w to WriteHeader(statusForError(err))
                 ignore ask io to WriteString(w, messageForError(err))
             }

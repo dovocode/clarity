@@ -6,7 +6,7 @@ Design principles:
 - **Scannable at a glance (Balanced Clarity v2).** Use compact, universally recognized symbols for math, comparisons, types, and arrows (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `T?`, `T[]`, `T ! E`, `+=`, `0..n`) and keep plain English where words read cleaner than symbols (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
 - **Single-token `camelCase` values & `PascalCase` types with native target casing.** Identifiers cannot contain spaces. Write `LineItem`, `OrderError`, `totalCents`, and `lookupOrderText`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
 - **Optional mixfix connector slots (`E307`).** Declare `fn applyDiscount(discount: Discount) to (amount: Int)` and call it as `applyDiscount(discount) to (subtotal)`.
-- **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `if` guards with compact `pat => body` arms across all three targets.
+- **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `if` guards with compact `when pat => body` / `else => body` arms across all three targets.
 - **Everything statically checked end-to-end.** `clarity check` runs Clarity's own type, phrase, exhaustiveness, immutability, and single-use safety checks **plus** cached host type checkers (`tsc --strict`, `go build`/`go vet`, `cargo check`), mapping host errors (`E501`) back to `.clarity` source lines.
 
 ---
@@ -117,46 +117,46 @@ pub fn lookupOrderText(rawId: Text) -> Text ! OrderError {
 
 ---
 
-## 3. Deep Pattern Matching (`match`, `=>`, `or`, `if`)
+## 3. Deep Pattern Matching (`match`, `when`, `=>`, `or`, `if`)
 
 `match` supports arbitrarily nested patterns across `Result`, `optional`, `choice`, `record`, `List`, and literals (`Int`, `Float`, `Text`, `Bool`), plus `or`-patterns and `if` guards:
 
 ```clarity
 // Flat nested Result + Choice matching
 match lookupOrderText(orderId) {
-    ok(body) => return ask ctx to text(body, 200)
-    error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
-    error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
+    when ok(body) => return ask ctx to text(body, 200)
+    when error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
+    when error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
 }
 
 // Or-patterns + `if` guards (Maranget exhaustiveness requires unguarded coverage)
 match discount {
-    none or percentage(0) or fixed(0) => succeed amount
-    percentage(percent) if percent < 0 or percent > 100 => {
+    when none or percentage(0) or fixed(0) => succeed amount
+    when percentage(percent) if percent < 0 or percent > 100 => {
         fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
     }
-    percentage(percent) => {
+    when percentage(percent) => {
         saved = (amount * percent) / 100
         succeed amount - saved
     }
-    fixed(cents) if cents < 0 => {
+    when fixed(cents) if cents < 0 => {
         fail BillingError.invalidDiscount("Fixed discount cannot be negative")
     }
-    fixed(cents) if cents > amount => succeed 0
-    fixed(cents) => succeed amount - cents
+    when fixed(cents) if cents > amount => succeed 0
+    when fixed(cents) => succeed amount - cents
 }
 
 // Deep Record + List destructuring (`[]` + `[first, then rest]` is exhaustive)
 match items {
-    [] => print("No items")
-    [LineItem { title, quantity: 1 }] => print("Single: {title}")
-    [first, then rest] => print("Head: {first.title}, +{rest.length} more")
+    when [] => print("No items")
+    when [LineItem { title, quantity: 1 }] => print("Single: {title}")
+    when [first, then rest] => print("Head: {first.title}, +{rest.length} more")
 }
 ```
 
-- Omit payload bindings when unused (`invalidId => return 400`, `ok => print("done")`).
+- Omit payload bindings when unused (`when invalidId => return 400`, `when ok => print("done")`).
 - Use `else => ...` for a catch-all arm.
-- Value-binding match: `firstTitle = match first of (items) { some(LineItem { title }) => title, none => "Unknown" }`.
+- Value-binding match: `firstTitle = match first of (items) { when some(LineItem { title }) => title, when none => "Unknown" }`.
 - Missing nested cases report **`E310`** with the concrete missing witness; dead arms report **`E311`**.
 
 ---
@@ -171,8 +171,8 @@ match items {
 tell app to get("/orders/:id") with (req, response) {
     orderId: Text = req.params.id
     match lookupOrderText(orderId) {
-        ok(body) => tell response to status(200) then send(body)
-        error(err) => {
+        when ok(body) => tell response to status(200) then send(body)
+        when error(err) => {
             tell response to status(statusForError(err)) then send(messageForError(err))
         }
     }

@@ -25,8 +25,8 @@ pub class OrdersController {
     pub fn getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
         summary = ask ordersService to getOrderSummary(orderId)
         match summary {
-            ok(body) => tell response to status(200) then send(body)
-            error(err) => {
+            when ok(body) => tell response to status(200) then send(body)
+            when error(err) => {
                 code = statusForError(err)
                 message = messageForError(err)
                 tell response to status(code) then send(message)
