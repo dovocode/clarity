@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    detect_mutated_vars, find_matching_delim, find_plain_assignment, find_top_level, indent_lines,
-    line_number_at, rewrite_common_expr, split_block_statements, split_top_level,
-    strip_c_style_comments,
+    detect_mutated_vars, find_matching_delim, find_plain_assignment, find_top_level,
+    format_action_header, indent_lines, line_number_at, rewrite_common_expr,
+    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name, to_clarity_variant_name,
@@ -334,7 +334,7 @@ impl TsMigrator {
                         .nth(1)
                         .map(str::trim)
                         .unwrap_or(orig);
-                    let clarity_name = if orig.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    let clarity_name = if is_ts_type_ident(orig) {
                         let t = to_clarity_type_name(orig);
                         self.known_records.insert(t.clone());
                         t
@@ -359,7 +359,7 @@ impl TsMigrator {
             } else {
                 // Default relative import: `import jobConfig from "./configs/job.config.js"`
                 let alias = spec.split(',').next().unwrap_or(spec).trim();
-                let clarity_name = if alias.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                let clarity_name = if is_ts_type_ident(alias) {
                     let t = to_clarity_type_name(alias);
                     self.known_records.insert(t.clone());
                     t
@@ -771,13 +771,14 @@ impl TsMigrator {
                     let ret_clause = ret_raw
                         .map(|r| map_ts_return_type(r, is_async, false, &self.ident_map))
                         .unwrap_or_default();
-                    self.out.push_str(&format!(
-                        "    {}to {}{}{} {{\n",
-                        async_kw,
-                        format_action_sig(&mname, &params_clarity),
-                        ret_clause,
-                        handling
-                    ));
+                    let header = format_action_header(
+                        &format!("{}to ", async_kw),
+                        &mname,
+                        "",
+                        &params_clarity,
+                        &format!("{}{}", ret_clause, handling),
+                    );
+                    self.out.push_str(&indent_lines(&header, 4));
                     let translated_body =
                         self.translate_block(mbody, &mut local_map, false, false, None, line);
                     self.out.push_str(&indent_lines(&translated_body, 8));
@@ -787,27 +788,34 @@ impl TsMigrator {
                 }
             }
 
-            // Class field property: `name?: Type = init;`
+            // Class field property: `name?: Type = init;` (including inline object types `{ ... }`)
             member_decs.clear();
             let end = find_stmt_end(stripped).max(1);
             let field_stmt = stripped[..end].trim().trim_end_matches(';').trim();
-            if !field_stmt.is_empty() && !field_stmt.contains('{') {
+            if !field_stmt.is_empty() {
                 if let Some(eq) = find_plain_assignment(field_stmt) {
                     let lhs = field_stmt[..eq].trim();
                     let rhs = field_stmt[eq + 1..].trim();
                     let val = self.translate_expr(rhs, &self.ident_map, None);
                     if let Some((fn_raw, ft_raw)) = split_colon_top_level(lhs) {
-                        let fname = to_clarity_value_name(fn_raw.trim().trim_end_matches('?'));
-                        let fty = map_ts_type(ft_raw.trim(), &self.ident_map);
+                        let opt = fn_raw.trim().ends_with('?');
+                        let fname = to_clarity_value_name(fn_raw.trim().trim_end_matches(['?', '!']));
+                        let mut fty = map_ts_type(ft_raw.trim(), &self.ident_map);
+                        if opt && !fty.starts_with("optional ") {
+                            fty = format!("optional {}", fty);
+                        }
                         self.out
                             .push_str(&format!("    field {}: {} = {}\n", fname, fty, val));
-                    } else {
-                        let fname = to_clarity_value_name(lhs.trim_end_matches('?'));
+                    } else if !lhs.contains('(') && !lhs.contains('{') {
+                        let fname = to_clarity_value_name(lhs.trim_end_matches(['?', '!']));
                         self.out.push_str(&format!("    field {} = {}\n", fname, val));
                     }
-                } else if let Some((fn_raw, ft_raw)) = split_colon_top_level(field_stmt) {
+                } else if let Some((fn_raw, ft_raw)) = split_colon_top_level(field_stmt)
+                    && !fn_raw.contains('(')
+                    && !fn_raw.contains('{')
+                {
                     let opt = fn_raw.trim().ends_with('?');
-                    let fname = to_clarity_value_name(fn_raw.trim().trim_end_matches('?'));
+                    let fname = to_clarity_value_name(fn_raw.trim().trim_end_matches(['?', '!']));
                     let mut fty = map_ts_type(ft_raw.trim(), &self.ident_map);
                     if opt && !fty.starts_with("optional ") {
                         fty = format!("optional {}", fty);
@@ -1024,14 +1032,15 @@ impl TsMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let name_with_gp = format!("{}{}", clarity_name, gp);
-        self.out.push_str(&format!(
-            "{}{}{}{} {{\n",
-            vis,
-            prefix,
-            format_action_sig(&name_with_gp, &params_clarity),
-            ret_clause
-        ));
+        let header = format_action_header(
+            &format!("{}{}", vis, prefix),
+            &clarity_name,
+            &gp,
+            &params_clarity,
+            &ret_clause,
+        );
+        self.out.push_str(&header);
+        self.out.push('\n');
 
         let translated = self.translate_block(
             body,
@@ -1218,6 +1227,22 @@ impl TsMigrator {
                     } else {
                         out.push_str(&format!("{}{} = {}\n", mut_kw, cname, expr));
                     }
+                    continue;
+                } else if let Some((v, t)) = split_colon_top_level(rest) {
+                    // Uninitialized typed variable declaration: `let repo: Mocked<Repo>;`
+                    let raw_var = v.trim().trim_end_matches('!');
+                    let ty = map_ts_type(t.trim(), local_map);
+                    let cname = to_clarity_value_name(raw_var);
+                    local_map.insert(raw_var.to_string(), cname.clone());
+                    out.push_str(&format!("mutable {}: {}\n", cname, ty));
+                    continue;
+                } else if rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let cname = to_clarity_value_name(rest);
+                    local_map.insert(rest.to_string(), cname.clone());
+                    out.push_str(&format!("mutable {}\n", cname));
                     continue;
                 }
             }
@@ -2051,6 +2076,11 @@ impl TsMigrator {
             );
         }
 
+        // Readable Jest/Vitest expectations: `expect(x).toEqual(y)` -> `expect (x) to equal (y)`
+        if let Some(expect_clarity) = self.try_translate_expect_expr(s, local_map) {
+            return expect_clarity;
+        }
+
         // `x.length` -> `length of (x)`
         if let Some(target) = s.strip_suffix(".length")
             && !target.contains(' ')
@@ -2060,7 +2090,94 @@ impl TsMigrator {
         }
 
         let rewritten = rewrite_common_expr(s, local_map, false);
-        rewrite_ts_inline_length(&rewritten)
+        simplify_clarity_idioms(&rewrite_ts_inline_length(&rewritten))
+    }
+
+    fn try_translate_expect_expr(
+        &self,
+        s: &str,
+        local_map: &HashMap<String, String>,
+    ) -> Option<String> {
+        let after_kw = s.strip_prefix("expect(")?;
+        let rp = find_matching_delim(s, "expect".len(), b'(', b')')?;
+        let subject_raw = &s["expect(".len()..rp];
+        let mut chain = s[rp + 1..].trim();
+        if !chain.starts_with('.') {
+            return None;
+        }
+        let subject = self.translate_expr(subject_raw, local_map, None);
+        let mut modifiers = Vec::new();
+        loop {
+            if let Some(rest) = chain.strip_prefix(".not.") {
+                modifiers.push("not");
+                chain = rest;
+            } else if let Some(rest) = chain.strip_prefix(".resolves.") {
+                modifiers.push("resolves");
+                chain = rest;
+            } else if let Some(rest) = chain.strip_prefix(".rejects.") {
+                modifiers.push("rejects");
+                chain = rest;
+            } else {
+                chain = chain.strip_prefix('.').unwrap_or(chain);
+                break;
+            }
+        }
+        let lp = chain.find('(')?;
+        let close = find_matching_delim(chain, lp, b'(', b')')?;
+        if close + 1 != chain.len() {
+            return None;
+        }
+        let matcher = chain[..lp].trim();
+        let args_raw = chain[lp + 1..close].trim();
+        let args: Vec<String> = split_top_level(args_raw, ',', false)
+            .into_iter()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| self.translate_expr(a, local_map, None))
+            .collect();
+        let mod_prefix = if modifiers.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", modifiers.join(" "))
+        };
+        let phrase = match matcher {
+            "toBe" => format!("to be ({})", args.join(", ")),
+            "toEqual" | "toStrictEqual" => format!("to equal ({})", args.join(", ")),
+            "toMatchObject" => format!("to match ({})", args.join(", ")),
+            "toContain" => format!("to contain ({})", args.join(", ")),
+            "toHaveLength" => format!("to have length ({})", args.join(", ")),
+            "toHaveBeenCalled" => "to be called".to_string(),
+            "toHaveBeenCalledOnce" => "to be called once".to_string(),
+            "toHaveBeenCalledTimes" => format!("to be called ({}) times", args.join(", ")),
+            "toHaveBeenCalledWith" => format!("to be called with ({})", args.join(", ")),
+            "toHaveBeenNthCalledWith" => format!("to be called nth with ({})", args.join(", ")),
+            "toHaveBeenLastCalledWith" => format!("to be last called with ({})", args.join(", ")),
+            "toBeDefined" => "to be defined".to_string(),
+            "toBeUndefined" | "toBeNull" => "to be none".to_string(),
+            "toBeTruthy" => "to be truthy".to_string(),
+            "toBeFalsy" => "to be falsy".to_string(),
+            "toThrow" | "toThrowError" => {
+                if args.is_empty() {
+                    "to throw".to_string()
+                } else {
+                    format!("to throw ({})", args.join(", "))
+                }
+            }
+            "toBeGreaterThan" => format!("to be above ({})", args.join(", ")),
+            "toBeGreaterThanOrEqual" => format!("to be at least ({})", args.join(", ")),
+            "toBeLessThan" => format!("to be below ({})", args.join(", ")),
+            "toBeLessThanOrEqual" => format!("to be at most ({})", args.join(", ")),
+            _ => {
+                let words = crate::migrate::naming::split_identifier_words(matcher).join(" ");
+                if args.is_empty() {
+                    words
+                } else {
+                    format!("{} ({})", words, args.join(", "))
+                }
+            }
+        };
+        let _ = after_kw;
+        Some(format!("expect ({}) {}{}", subject, mod_prefix, phrase))
     }
 
     fn try_translate_inline_arrow(
@@ -2572,6 +2689,34 @@ pub fn map_ts_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         return format!("List of {}", map_ts_type(elem, ident_map));
     }
 
+    // Inline object type `{ token: ITokenResponse; refreshAt: number }`
+    if t.starts_with('{')
+        && find_matching_delim(t, 0, b'{', b'}') == Some(t.len() - 1)
+    {
+        let mut fields = Vec::new();
+        for raw_f in split_interface_fields(&t[1..t.len() - 1]) {
+            let f = raw_f.trim().trim_end_matches([';', ',']).trim();
+            if f.is_empty() {
+                continue;
+            }
+            let f = f.strip_prefix("readonly ").unwrap_or(f).trim();
+            if let Some((k, ty)) = split_colon_top_level(f) {
+                let opt = k.trim().ends_with('?');
+                let fname = to_clarity_value_name(k.trim().trim_end_matches('?'));
+                let mut fty = map_ts_type(ty.trim(), ident_map);
+                if opt && !fty.starts_with("optional ") {
+                    fty = format!("optional {}", fty);
+                }
+                fields.push(format!("{}: {}", fname, fty));
+            }
+        }
+        return if fields.is_empty() {
+            "{}".to_string()
+        } else {
+            format!("{{ {} }}", fields.join(", "))
+        };
+    }
+
     // Tuple type `[string, number]` -> `(Text, Whole)`
     if t.starts_with('[')
         && find_matching_delim(t, 0, b'[', b']') == Some(t.len() - 1)
@@ -2660,7 +2805,7 @@ pub fn map_ts_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
 
     match t {
         "string" => "Text".to_string(),
-        "boolean" => "Boolean".to_string(),
+        "boolean" | "true" | "false" => "Boolean".to_string(),
         "number" | "bigint" => "Whole".to_string(),
         "void" | "undefined" | "never" => "Nothing".to_string(),
         "any" | "unknown" => "Any".to_string(),
@@ -2787,16 +2932,20 @@ fn unwrap_generic<'a>(t: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-fn format_action_sig(name: &str, params: &[(String, String)]) -> String {
-    if params.is_empty() {
-        name.to_string()
-    } else {
-        let p: Vec<String> = params
-            .iter()
-            .map(|(n, ty)| format!("{}: {}", n, ty))
-            .collect();
-        format!("{} ({})", name, p.join(", "))
+/// Distinguishes PascalCase TypeScript type names (`LineItem`, `T`) from
+/// `SCREAMING_SNAKE_CASE` value constants (`DEFAULT_VISIBLE_COLUMNS`, `MAX_RETRIES`).
+fn is_ts_type_ident(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
     }
+    let is_screaming_const = trimmed.len() > 1
+        && !trimmed.chars().any(|c| c.is_ascii_lowercase())
+        && (trimmed.contains('_') || trimmed.len() >= 3);
+    !is_screaming_const
 }
 
 fn starts_with_keyword(s: &str, kw: &str) -> bool {

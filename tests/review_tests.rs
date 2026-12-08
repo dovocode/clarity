@@ -333,7 +333,8 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
     assert!(md.contains("expand check_positive (n)"));
     assert!(md.contains("-    assert (n is 5)"));
     assert!(md.contains("+    assert (n is 10)"));
-    assert!(md.contains("check status { when some { true } when anything else { false } }"));
+    assert!(md.contains("has value = status is some"), "got:\n{}", md);
+    assert!(md.contains("@@ -") && md.contains("public to validate"), "hunk header should include enclosing decl:\n{}", md);
     assert!(md.contains("-        fail with \"missing status for {n}\""));
     assert!(md.contains("+        fail with \"handle missing status\""));
     assert!(md.contains("-    items = repeat (0) times (3)"));

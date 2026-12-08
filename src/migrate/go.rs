@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    detect_mutated_vars, find_matching_delim, find_plain_assignment, indent_lines, line_number_at,
-    rewrite_common_expr, split_block_statements, split_top_level, strip_c_style_comments,
+    detect_mutated_vars, find_matching_delim, find_plain_assignment, format_action_header,
+    format_record_literal, indent_lines, line_number_at, rewrite_common_expr,
+    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name,
@@ -490,17 +491,15 @@ impl<'a> GoMigrator<'a> {
             self.out.push('\n');
         }
         let vis = if is_public { "public " } else { "" };
-        let sig = if params.is_empty() {
-            clarity_name.clone()
-        } else {
-            let p: Vec<String> = params
-                .iter()
-                .map(|(n, ty)| format!("{}: {}", n, ty))
-                .collect();
-            format!("{} ({})", clarity_name, p.join(", "))
-        };
-        self.out
-            .push_str(&format!("{}to {}{} {{\n", vis, sig, ret_clause));
+        let header = format_action_header(
+            &format!("{}to ", vis),
+            &clarity_name,
+            "",
+            &params,
+            &ret_clause,
+        );
+        self.out.push_str(&header);
+        self.out.push('\n');
 
         let translated = self.translate_block(body, &mut local_map, is_fallible, line);
         self.out.push_str(&indent_lines(&translated, 4));
@@ -915,6 +914,10 @@ impl<'a> GoMigrator<'a> {
             }
             if rest == "nil" {
                 return "succeed with none\n".to_string();
+            }
+            if rest.starts_with("errors.New(") || rest.starts_with("fmt.Errorf(") {
+                let err_expr = unwrap_go_error_expr(rest, local_map, self);
+                return format!("fail with {}\n", err_expr);
             }
         }
         format!("return {}\n", self.translate_expr(rest, local_map))
@@ -1411,7 +1414,37 @@ impl<'a> GoMigrator<'a> {
             return format!("[{}]", elems.join(", "));
         }
 
-        // Struct literal `LineItem{Title: "Coffee", Cents: 1800}` -> `Line Item { title: "Coffee", cents: 1800 }`
+        // Anonymous Go function literal `func(x int64) int64 { return x * 2 }` -> `with (x: Whole) { ... }`
+        if let Some(after_fn) = s.strip_prefix("func")
+            && after_fn.trim_start().starts_with('(')
+        {
+            let trimmed_fn = after_fn.trim_start();
+            if let Some(rp) = find_matching_delim(trimmed_fn, 0, b'(', b')')
+                && let Some(lb_rel) = trimmed_fn[rp + 1..].find('{')
+                && let Some(rb) = find_matching_delim(trimmed_fn, rp + 1 + lb_rel, b'{', b'}')
+                && rb + 1 == trimmed_fn.len()
+            {
+                let params_raw = &trimmed_fn[1..rp];
+                let body_raw = trimmed_fn[rp + 1 + lb_rel + 1..rb].trim();
+                let mut closure_map = local_map.clone();
+                let mut params = Vec::new();
+                for (pname, pty) in parse_go_params(params_raw, local_map) {
+                    let cname = to_clarity_value_name(&pname);
+                    closure_map.insert(pname, cname.clone());
+                    params.push(format!("{}: {}", cname, pty));
+                }
+                let body_expr = body_raw
+                    .strip_prefix("return ")
+                    .map(|r| self.translate_expr(r.trim(), &closure_map))
+                    .unwrap_or_else(|| self.translate_expr(body_raw, &closure_map));
+                if params.is_empty() {
+                    return format!("do {{ {} }}", body_expr);
+                }
+                return format!("with ({}) {{ {} }}", params.join(", "), body_expr);
+            }
+        }
+
+        // Struct literal `LineItem{Title: "Coffee", Cents: 1800}` -> `Line Item { ... }`
         if let Some(lb) = s.find('{')
             && s.ends_with('}')
         {
@@ -1426,29 +1459,68 @@ impl<'a> GoMigrator<'a> {
                     .cloned()
                     .unwrap_or_else(|| to_clarity_type_name(type_part));
                 let inner = &s[lb + 1..s.len() - 1];
-                let mut fields = Vec::new();
+                let mut fields: Vec<(Option<String>, String)> = Vec::new();
                 for pair in split_top_level(inner, ',', false) {
                     let pair = pair.trim();
                     if pair.is_empty() {
                         continue;
                     }
                     if let Some((k, v)) = pair.split_once(':') {
-                        fields.push(format!(
-                            "{}: {}",
-                            to_clarity_value_name(k.trim()),
-                            self.translate_expr(v.trim(), local_map)
+                        fields.push((
+                            Some(to_clarity_value_name(k.trim())),
+                            self.translate_expr(v.trim(), local_map),
                         ));
                     } else {
-                        fields.push(self.translate_expr(pair, local_map));
+                        fields.push((None, self.translate_expr(pair, local_map)));
                     }
                 }
-                return format!("{} {{ {} }}", clarity_ty, fields.join(", "));
+                // Fold Go copy-update structs (`Lease{JobID: lease.JobID, WorkerID: lease.WorkerID, ...}`)
+                // into Clarity `lease with { ... }` when >=2 fields copy identically from the same base.
+                if let Some((base_name, changed_fields)) = detect_go_copy_update(&fields) {
+                    return format_record_literal(&format!("{} with", base_name), &changed_fields);
+                }
+                return format_record_literal(&clarity_ty, &fields);
             }
         }
 
         let rewritten = rewrite_common_expr(s, local_map, false);
-        rewrite_go_inline_len(&rewritten)
+        simplify_clarity_idioms(&rewrite_go_inline_len(&rewritten))
     }
+}
+
+fn detect_go_copy_update(
+    fields: &[(Option<String>, String)],
+) -> Option<(String, Vec<(Option<String>, String)>)> {
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for (k_opt, v) in fields {
+        let Some(k) = k_opt else {
+            continue;
+        };
+        if let Some((base, member)) = v.rsplit_once('.')
+            && member == k
+            && !base.is_empty()
+            && !base.contains(' ')
+        {
+            *base_counts.entry(base.to_string()).or_insert(0) += 1;
+        }
+    }
+    let (best_base, count) = base_counts.into_iter().max_by_key(|(_, c)| *c)?;
+    if count < 2 {
+        return None;
+    }
+    let changed: Vec<(Option<String>, String)> = fields
+        .iter()
+        .filter(|(k_opt, v)| {
+            !k_opt
+                .as_deref()
+                .is_some_and(|k| v == &format!("{}.{}", best_base, k))
+        })
+        .cloned()
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    Some((best_base, changed))
 }
 
 fn rewrite_go_inline_len(s: &str) -> String {

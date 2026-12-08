@@ -492,7 +492,7 @@ function helperCheck(flag: boolean): boolean {
     assert!(code.contains("remove \"a\" from cache"), "got:\n{}", code);
     assert!(code.contains("user?.profile?.name or default \"anon\""), "got:\n{}", code);
     assert!(!code.contains("or fail .profile"), "optional chaining should not become 'or fail':\n{}", code);
-    assert!(code.contains("length of (items) is above 0 and length of (other) is below 5"), "got:\n{}", code);
+    assert!(code.contains("items is not empty and length of (other) is below 5"), "got:\n{}", code);
     assert!(code.contains("return helper_check(has a)"), "got:\n{}", code);
     assert!(code.contains("// on error (err):"), "got:\n{}", code);
 }
@@ -867,7 +867,7 @@ export function fetchToken(): Observable<TokenResponse> {
     assert!(code.contains("public record Page of T {"), "got:\n{}", code);
     assert!(code.contains("public to wrap for any T (item: T) returning Page of T {"), "got:\n{}", code);
     assert!(code.contains("returning Observable of Token Response {"), "got:\n{}", code);
-    assert!(code.contains("            with (token) {\n                set this.cached token to { token, refresh_at: Date.now() + (token.expires_in - 60) * 1000 }\n            }"), "got:\n{}", code);
+    assert!(code.contains("            with (token) {\n                set this.cached token to { token, refresh at: Date.now() + (token.expires in - 60) * 1000 }\n            }"), "got:\n{}", code);
     assert!(!code.contains("=>"), "got:\n{}", code);
     assert!(!code.contains(";"), "got:\n{}", code);
 }
@@ -921,6 +921,146 @@ export async function nextStep(
     assert!(code.contains("when \"failed\" {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
     assert!(!code.contains("=>"), "got:\n{}", code);
     assert!(!code.contains("await "), "got:\n{}", code);
+}
+
+#[test]
+fn fixes_real_world_ts_class_fields_multiline_ternaries_uninit_lets_constants_and_expects() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+import { DEFAULT_VISIBLE_COLUMNS, ITokenResponse } from "./constants.js";
+
+export class AuthService {
+    private cachedToken?: { token: ITokenResponse; refreshAt: number };
+
+    getToken(query: { status?: string }, invoices: string[]) {
+        let businessCentralRepository: Mocked<BusinessCentralRepository>;
+        return query.status
+            ? invoices.filter((inv) => inv === query.status)
+            : invoices;
+    }
+}
+
+describe("AuthService", () => {
+    it("caches token", () => {
+        expect(httpService.post).toHaveBeenCalledTimes(1);
+        expect(DEFAULT_VISIBLE_COLUMNS).not.toEqual([]);
+    });
+});
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(
+        code.contains("from \"./constants\" use { default visible columns, I Token Response }"),
+        "SCREAMING_SNAKE_CASE constant should import as value name:\n{}",
+        code
+    );
+    assert!(
+        code.contains("field cached token: optional { token: I Token Response, refresh at: Whole }"),
+        "class field with inline object type must not be dropped:\n{}",
+        code
+    );
+    assert!(
+        code.contains("mutable business central repository: Mocked of Business Central Repository"),
+        "uninitialized typed let must not turn <T> into comparisons:\n{}",
+        code
+    );
+    assert!(
+        code.contains("return if query.status { invoices.filter(with (inv) { inv is query.status }) } else { invoices }"),
+        "multiline TS ternary must stay intact and never emit 'or fail':\n{}",
+        code
+    );
+    assert!(!code.contains("or fail"), "TS must never emit Rust 'or fail':\n{}", code);
+    assert!(
+        code.contains("expect (httpService.post) to be called (1) times"),
+        "expect matcher should read cleanly:\n{}",
+        code
+    );
+    assert!(
+        code.contains("expect (default visible columns) not to equal ([])"),
+        "negated expect matcher should read cleanly:\n{}",
+        code
+    );
+}
+
+#[test]
+fn improves_rust_and_go_readability_with_consistent_naming_multiline_records_and_closures() {
+    let rs = migrate_source(
+        SourceLanguage::Rust,
+        r#"
+pub struct Config {
+    pub expires_at: i64,
+    pub probes_in_flight: i64,
+    pub from_provider: String,
+}
+
+pub fn admit_request(
+    tenant: String,
+    cost: i64,
+    state: CircuitState,
+    config: Config,
+    now_ms: i64,
+) -> Result<Config, String> {
+    if matches!(state, CircuitState::Open { .. }) {
+        return Err("open".to_string());
+    }
+    let active: Vec<i64> = vec![1, 2, 3].into_iter().filter(|x| *x > 1).collect();
+    let probe = fetch_probe()?.parse()?;
+    let updated = Config {
+        expires_at: now_ms + probe,
+        ..config
+    };
+    match state {
+        CircuitState::HalfOpen { .. } => Ok(updated),
+        _ => {}
+    }
+    Ok(Config {
+        expires_at: now_ms,
+        probes_in_flight: active.len() as i64,
+        from_provider: tenant,
+    })
+}
+"#,
+    );
+    let rcode = &rs.clarity_code;
+    assert!(rcode.contains("expires at: Whole"), "got:\n{}", rcode);
+    assert!(rcode.contains("probes in flight: Whole"), "got:\n{}", rcode);
+    assert!(rcode.contains("from provider: Text"), "got:\n{}", rcode);
+    assert!(rcode.contains("if state is open {"), "matches! should become 'is':\n{}", rcode);
+    assert!(rcode.contains("filter(with (x) { *x is above 1 })"), "inline closure should translate:\n{}", rcode);
+    assert!(rcode.contains("(fetch_probe() or fail).parse() or fail") || rcode.contains("(fetch probe() or fail).parse() or fail"), "chained ? should parenthesize:\n{}", rcode);
+    assert!(rcode.contains("config with { expires at: now ms + probe }"), "struct update should become 'with':\n{}", rcode);
+    assert!(rcode.contains("when half open {"), "wildcard struct variant should not emit empty (): \n{}", rcode);
+    assert!(rcode.contains("when anything else {}"), "empty wildcard arm should collapse:\n{}", rcode);
+    assert!(rcode.contains("public to admit request (\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
+    assert!(rcode.contains("Config {\n        expires at: now ms,\n"), "3-field struct literal should wrap:\n{}", rcode);
+
+    let go = migrate_source(
+        SourceLanguage::Go,
+        r#"package queue
+
+func Renew(lease Lease, nowSec int64, weight int64, reclaimed []string, active []Lease) (Lease, error) {
+    if len(reclaimed) == 0 && len(active) >= 4 {
+        base := 500 + (weight/500)*150
+        double := func(n int64) int64 { return n * 2 }
+        _ = double(base)
+    }
+    updated := Lease{
+        JobID: lease.JobID,
+        WorkerID: lease.WorkerID,
+        ExpiresAt: nowSec + 30,
+        Renewals: lease.Renewals + 1,
+    }
+    return updated, nil
+}
+"#,
+    );
+    let gcode = &go.clarity_code;
+    assert!(gcode.contains("if reclaimed is empty and length of (active) is at least 4 {"), "got:\n{}", gcode);
+    assert!(gcode.contains("base = 500 + (weight / 500) * 150"), "arithmetic spacing:\n{}", gcode);
+    assert!(gcode.contains("double = with (n: Whole) { n * 2 }"), "Go func closure:\n{}", gcode);
+    assert!(gcode.contains("lease with { expires at: now sec + 30, renewals: lease.renewals + 1 }"), "Go struct copy-update folding:\n{}", gcode);
 }
 
 

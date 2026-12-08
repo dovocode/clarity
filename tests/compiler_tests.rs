@@ -1235,3 +1235,38 @@ public to demo returning Whole {
     assert!(rs_file.content.contains("pub enum Either<L, R> {"), "got:\n{}", rs_file.content);
     assert!(rs_file.content.contains("pub fn first_page<T>(item: T) -> Page<T>"), "got:\n{}", rs_file.content);
 }
+
+#[test]
+fn parses_and_compiles_contextual_prepositions_inside_spaced_names() {
+    let src = r#"
+public record Lease Info {
+    expires at: Whole
+    probes in flight: Whole
+    from provider: Text
+    default ttl: Whole
+}
+
+public to refresh lease (
+    lease: Lease Info,
+    now sec: Whole
+) returning Whole {
+    mutable expires at = lease.expires at
+    set expires at to now sec + lease.default ttl
+    mutable scores: Map of Text to Whole = {}
+    set scores at lease.from provider to expires at + lease.probes in flight
+    return expires at
+}
+"#;
+    let (_, checked) =
+        compile_source("leases", src, &Target::all()).expect("spaced names with contextual words compile");
+    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
+    let ts_file = ts
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("src/leases.ts"))
+        .expect("ts file");
+    assert!(ts_file.content.contains("expiresAt: number;"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("probesInFlight: number;"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("fromProvider: string;"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("defaultTtl: number;"), "got:\n{}", ts_file.content);
+}

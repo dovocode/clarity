@@ -366,7 +366,7 @@ impl Parser {
             // Target cast `x as "u16"`
             "as" if matches!(self.peek_n(offset + 1).kind, TokenKind::StringLit(_)) => true,
             // Declaration/clause keywords that never continue an expression name
-            "returning" | "emitting" | "fails" | "default" | "otherwise" => true,
+            "returning" | "emitting" | "fails" | "otherwise" => true,
             _ => false,
         }
     }
@@ -1255,7 +1255,7 @@ impl Parser {
                 self.expect(&TokenKind::LParen, "'('")?;
                 while !self.check(&TokenKind::RParen) && !matches!(self.peek().kind, TokenKind::Eof) {
                     let p_start = self.peek().span;
-                    let (pname, _) = self.parse_spaced_name("parameter name", &["from"])?;
+                    let (pname, _) = self.parse_spaced_name("parameter name", &[])?;
                     self.expect(&TokenKind::Colon, "':'")?;
                     let ty = self.parse_type_expr()?;
                     let mut pdecs = Vec::new();
@@ -1861,7 +1861,7 @@ impl Parser {
     }
 
     fn is_mutation_verb_stmt(&self, verb: &str) -> bool {
-        if !self.check_ident(verb) {
+        if !self.check_ident(verb) || self.is_bare_binding_start() {
             return false;
         }
         let next = self.peek_n(1);
@@ -1947,7 +1947,25 @@ impl Parser {
     }
 
     fn parse_set_stmt(&mut self, start: Span) -> Option<Stmt> {
-        let (target, _) = self.parse_spaced_name("variable name", &["to", "at"])?;
+        let (first, _) = self.expect_ident("variable name")?;
+        let mut words = vec![first];
+        while !self.peek().newline_before {
+            let TokenKind::Ident(next) = &self.peek().kind else {
+                break;
+            };
+            if next == "to" {
+                break;
+            }
+            // Allow `at` as the final word of a spaced variable name (`set expires at to 10`),
+            // while still splitting `set map at key to value`.
+            if next == "at" && !self.check_ident_at(1, "to") {
+                break;
+            }
+            if let TokenKind::Ident(w) = self.advance().kind {
+                words.push(w);
+            }
+        }
+        let target = canonicalize_words(&words);
         if self.eat_ident("at") {
             let key = self.with_expr_stops(&["to"], |p| p.parse_expr())?;
             self.expect_ident_word("to")?;
@@ -3692,7 +3710,7 @@ impl Parser {
                 TokenKind::Ident(w)
                     if !matches!(
                         w.as_str(),
-                        "returning" | "emitting" | "fails" | "default" | "otherwise"
+                        "returning" | "emitting" | "fails" | "otherwise"
                     ) =>
                 {
                     count += 1;

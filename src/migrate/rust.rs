@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    find_matching_delim, find_plain_assignment, find_top_level, indent_lines, line_number_at,
-    rewrite_common_expr, split_block_statements, split_top_level, strip_c_style_comments,
+    find_matching_delim, find_plain_assignment, find_top_level, format_action_header,
+    format_record_literal, indent_lines, line_number_at, rewrite_rust_common_expr,
+    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name, to_clarity_variant_name,
@@ -833,19 +834,15 @@ impl RustMigrator {
         }
         let vis = if is_public { "public " } else { "" };
         let async_kw = if is_async { "async " } else { "" };
-        let sig = if params.is_empty() {
-            clarity_name.clone()
-        } else {
-            let p: Vec<String> = params
-                .iter()
-                .map(|(n, ty)| format!("{}: {}", n, ty))
-                .collect();
-            format!("{} ({})", clarity_name, p.join(", "))
-        };
-        self.out.push_str(&format!(
-            "{}{}to {}{} {{\n",
-            vis, async_kw, sig, ret_clause
-        ));
+        let header = format_action_header(
+            &format!("{}{}to ", vis, async_kw),
+            &clarity_name,
+            "",
+            &params,
+            &ret_clause,
+        );
+        self.out.push_str(&header);
+        self.out.push('\n');
 
         let translated =
             self.translate_block(body, &mut local_map, is_fallible, has_return_value, line);
@@ -1825,23 +1822,30 @@ impl RustMigrator {
                     .cloned()
                     .unwrap_or_else(|| to_clarity_type_name(type_part));
                 let inner = &s[lb + 1..s.len() - 1];
-                let mut fields = Vec::new();
+                let mut fields: Vec<(Option<String>, String)> = Vec::new();
+                let mut base_update: Option<String> = None;
                 for pair in split_top_level(inner, ',', false) {
                     let pair = pair.trim();
                     if pair.is_empty() {
                         continue;
                     }
+                    if let Some(rest_base) = pair.strip_prefix("..") {
+                        base_update = Some(self.translate_expr(rest_base.trim(), local_map));
+                        continue;
+                    }
                     if let Some((k, v)) = pair.split_once(':') {
-                        fields.push(format!(
-                            "{}: {}",
-                            to_clarity_value_name(k.trim()),
-                            self.translate_expr(v.trim(), local_map)
+                        fields.push((
+                            Some(to_clarity_value_name(k.trim())),
+                            self.translate_expr(v.trim(), local_map),
                         ));
                     } else {
-                        fields.push(self.translate_expr(pair, local_map));
+                        fields.push((None, self.translate_expr(pair, local_map)));
                     }
                 }
-                return format!("{} {{ {} }}", clarity_ty, fields.join(", "));
+                if let Some(base) = base_update {
+                    return format_record_literal(&format!("{} with", base), &fields);
+                }
+                return format_record_literal(&clarity_ty, &fields);
             }
         }
 
@@ -1877,8 +1881,9 @@ impl RustMigrator {
         // Rewrite inline nested macros (`matches!(...)`, `format!(...)`, `vec![...]`)
         // and Rust closures before falling back to common expression rewriting.
         let pre = self.rewrite_inline_macros_and_closures(s, local_map);
-        let rewritten = rewrite_common_expr(&pre, local_map, false);
-        rewrite_rust_inline_idioms(&rewritten)
+        let cleaned_rust = strip_rust_chain_noise(&pre);
+        let rewritten = rewrite_rust_common_expr(&cleaned_rust, local_map, false);
+        simplify_clarity_idioms(&rewrite_rust_inline_idioms(&rewritten))
     }
 
     fn try_translate_rust_closure(
@@ -1980,6 +1985,42 @@ impl RustMigrator {
                     }
                 }
                 search_from = after_bang;
+            }
+        }
+        // Rewrite inline Rust closures inside higher-order calls like `.map(|x| x * 2)` or `.filter(|x| x > 0)`
+        for method in [
+            ".map(",
+            ".filter(",
+            ".filter_map(",
+            ".flat_map(",
+            ".find(",
+            ".any(",
+            ".all(",
+            ".for_each(",
+            ".map_err(",
+            ".and_then(",
+            ".or_else(",
+        ] {
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(method) {
+                let pos = search_from + rel;
+                if is_inside_quotes(&out[..pos]) {
+                    search_from = pos + method.len();
+                    continue;
+                }
+                let lp = pos + method.len() - 1;
+                if let Some(rp) = find_matching_delim(&out, lp, b'(', b')') {
+                    let arg = out[lp + 1..rp].trim();
+                    if (arg.starts_with('|') || arg.starts_with("move |"))
+                        && let Some(translated_closure) =
+                            self.try_translate_rust_closure(arg, local_map)
+                    {
+                        out.replace_range(lp + 1..rp, &translated_closure);
+                        search_from = lp + 1 + translated_closure.len() + 1;
+                        continue;
+                    }
+                }
+                search_from = pos + method.len();
             }
         }
         out
@@ -2168,12 +2209,24 @@ impl RustMigrator {
                 let args = split_top_level(inner, ',', false);
                 if args.len() >= 2 {
                     let scrutinee = self.translate_expr(args[0].trim(), local_map);
+                    let raw_pat = args[1].trim();
                     let mut pat_map = local_map.clone();
-                    let pat = translate_rust_pattern(args[1].trim(), &mut pat_map);
-                    Some(format!(
-                        "check {} {{ when {} {{ true }} when anything else {{ false }} }}",
-                        scrutinee, pat
-                    ))
+                    let pat = translate_rust_pattern(raw_pat, &mut pat_map);
+                    // Simple unit / wildcard variant check: `matches!(state, CircuitState::Open { .. })`
+                    // or `matches!(opt, Some(_))` -> `state is open` / `opt is some`
+                    let is_simple_pat = !raw_pat.contains('|')
+                        && !pat.contains('(')
+                        && !pat.contains('{')
+                        && !pat.contains(" if ")
+                        && !pat.contains(" where ");
+                    if is_simple_pat {
+                        Some(format!("{} is {}", scrutinee, pat))
+                    } else {
+                        Some(format!(
+                            "check {} {{ when {} {{ true }} when anything else {{ false }} }}",
+                            scrutinee, pat
+                        ))
+                    }
                 } else {
                     None
                 }
@@ -2323,6 +2376,19 @@ fn is_simple_receiver(s: &str) -> bool {
         && !t.contains('/')
 }
 
+fn strip_rust_chain_noise(s: &str) -> String {
+    s.replace(".to_string()", "")
+        .replace(".to_owned()", "")
+        .replace(".clone()", "")
+        .replace(".as_str()", "")
+        .replace(".as_deref()", "")
+        .replace(".copied()", "")
+        .replace(".cloned()", "")
+        .replace(".iter().", ".")
+        .replace(".into_iter().", ".")
+        .replace(".collect()", "")
+}
+
 fn rewrite_rust_inline_idioms(s: &str) -> String {
     let mut out = s
         .replace("Vec.new_val()", "[]")
@@ -2331,13 +2397,6 @@ fn rewrite_rust_inline_idioms(s: &str) -> String {
         .replace("HashSet.new_val()", "{}")
         .replace("BTreeSet.new_val()", "{}")
         .replace("String.new_val()", "\"\"")
-        .replace(".to_string()", "")
-        .replace(".to_owned()", "")
-        .replace(".clone()", "")
-        .replace(".as_str()", "")
-        .replace(".as_deref()", "")
-        .replace(".copied()", "")
-        .replace(".cloned()", "")
         .replace(".is_none()", " is none")
         .replace(".is_some()", " is some")
         .replace(".is_ok()", " is ok")
@@ -2483,6 +2542,9 @@ fn translate_single_rust_pattern(p: &str, arm_map: &mut HashMap<String, String>)
             .into_iter()
             .map(|a| translate_rust_pattern(a.trim(), arm_map))
             .collect();
+        if args.is_empty() {
+            return vname;
+        }
         return format!("{}({})", vname, args.join(", "));
     }
 
@@ -2508,6 +2570,9 @@ fn translate_single_rust_pattern(p: &str, arm_map: &mut HashMap<String, String>)
                 }
             })
             .collect();
+        if args.is_empty() {
+            return vname;
+        }
         return format!("{}({})", vname, args.join(", "));
     }
 

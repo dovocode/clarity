@@ -89,6 +89,7 @@ pub struct DiffHunk {
     pub old_count: usize,
     pub new_start: usize,
     pub new_count: usize,
+    pub context_header: Option<String>,
     pub lines: Vec<DiffLine>,
 }
 
@@ -555,16 +556,81 @@ fn compute_unified_hunks(
             }
         }
 
+        let resolved_old = old_start.unwrap_or(1);
+        let resolved_new = new_start.unwrap_or(1);
+        let context_header = find_enclosing_decl_header(new_lines, resolved_new.saturating_sub(1))
+            .or_else(|| find_enclosing_decl_header(old_lines, resolved_old.saturating_sub(1)));
+
         hunks.push(DiffHunk {
-            old_start: old_start.unwrap_or(1),
+            old_start: resolved_old,
             old_count,
-            new_start: new_start.unwrap_or(1),
+            new_start: resolved_new,
             new_count,
+            context_header,
             lines,
         });
     }
 
     hunks
+}
+
+/// Scans backward from `before_idx` to find the nearest enclosing Clarity or source
+/// declaration header (action, record, choice, class, suite, test, fn/func/export)
+/// so hunk headers show which declaration each change belongs to.
+fn find_enclosing_decl_header(lines: &[&str], before_idx: usize) -> Option<String> {
+    if lines.is_empty() || before_idx == 0 {
+        return None;
+    }
+    let start = before_idx.min(lines.len());
+    for i in (0..start).rev() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent > 4 {
+            continue;
+        }
+        let is_decl = trimmed.starts_with("public to ")
+            || trimmed.starts_with("public async to ")
+            || trimmed.starts_with("public stream to ")
+            || trimmed.starts_with("to ")
+            || trimmed.starts_with("async to ")
+            || trimmed.starts_with("stream to ")
+            || trimmed.starts_with("public record ")
+            || trimmed.starts_with("record ")
+            || trimmed.starts_with("public choice ")
+            || trimmed.starts_with("choice ")
+            || trimmed.starts_with("public class ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("public type ")
+            || trimmed.starts_with("suite ")
+            || trimmed.starts_with("test ")
+            || trimmed.starts_with("async test ")
+            || trimmed.starts_with("export function ")
+            || trimmed.starts_with("export async function ")
+            || trimmed.starts_with("export class ")
+            || trimmed.starts_with("export interface ")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("async function ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("fn ")
+            || trimmed.starts_with("impl ")
+            || trimmed.starts_with("func ");
+        if is_decl {
+            let clean = trimmed.trim_end_matches('{').trim();
+            let shortened = if clean.chars().count() > 84 {
+                let prefix: String = clean.chars().take(81).collect();
+                format!("{}...", prefix)
+            } else {
+                clean.to_string()
+            };
+            return Some(shortened);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -920,9 +986,14 @@ fn render_diffs_text(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
             continue;
         }
         for h in &d.hunks {
+            let ctx = h
+                .context_header
+                .as_deref()
+                .map(|c| format!(" {}", c))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "{}@@ -{},{} +{},{} @@{}\n",
-                cyan, h.old_start, h.old_count, h.new_start, h.new_count, reset
+                "{}@@ -{},{} +{},{} @@{}{}\n",
+                cyan, h.old_start, h.old_count, h.new_start, h.new_count, ctx, reset
             ));
             for line in &h.lines {
                 match line {
@@ -999,9 +1070,14 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
         } else {
             out.push_str("```diff\n");
             for h in &d.hunks {
+                let ctx = h
+                    .context_header
+                    .as_deref()
+                    .map(|c| format!(" {}", c))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    h.old_start, h.old_count, h.new_start, h.new_count
+                    "@@ -{},{} +{},{} @@{}\n",
+                    h.old_start, h.old_count, h.new_start, h.new_count, ctx
                 ));
                 for line in &h.lines {
                     match line {
@@ -1020,9 +1096,14 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
                 lang_name, d.original_added_lines, d.original_removed_lines
             ));
             for h in &d.original_hunks {
+                let ctx = h
+                    .context_header
+                    .as_deref()
+                    .map(|c| format!(" {}", c))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    h.old_start, h.old_count, h.new_start, h.new_count
+                    "@@ -{},{} +{},{} @@{}\n",
+                    h.old_start, h.old_count, h.new_start, h.new_count, ctx
                 ));
                 for line in &h.lines {
                     match line {
@@ -1223,9 +1304,14 @@ fn render_html_hunks(body: &mut String, hunks: &[DiffHunk], empty_msg: &str, lan
         lang
     ));
     for h in hunks {
+        let ctx_html = h
+            .context_header
+            .as_deref()
+            .map(|c| format!(" <span class=\"hunk-ctx\">{}</span>", escape_html(c)))
+            .unwrap_or_default();
         body.push_str(&format!(
-            "<tr class=\"hunk-row\"><td class=\"ln ln-hunk\" colspan=\"2\">&#8942;</td><td class=\"hunk-code\" colspan=\"2\">@@ -{},{} +{},{} @@</td></tr>",
-            h.old_start, h.old_count, h.new_start, h.new_count
+            "<tr class=\"hunk-row\"><td class=\"ln ln-hunk\" colspan=\"2\">&#8942;</td><td class=\"hunk-code\" colspan=\"2\">@@ -{},{} +{},{} @@{}</td></tr>",
+            h.old_start, h.old_count, h.new_start, h.new_count, ctx_html
         ));
         let mut old_ln = h.old_start;
         let mut new_ln = h.new_start;
@@ -1678,6 +1764,7 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
   body.wrap-lines .code-cell {{ white-space: pre-wrap; word-break: break-word; }}
   tr.hunk-row td {{ background: var(--hunk-bg); color: var(--hunk-text); padding: 4px 10px; font-size: 0.78rem; font-weight: 600; }}
   tr.hunk-row .ln-hunk {{ text-align: center; opacity: 0.7; }}
+  .hunk-ctx {{ margin-left: 8px; font-weight: 500; opacity: 0.85; }}
   tr.add td.code-cell, tr.add td.sign {{ background: var(--add-bg); }}
   tr.add td.ln {{ background: var(--add-gutter); color: var(--add-text); opacity: 1; }}
   tr.add td.sign {{ color: var(--add-text); }}
