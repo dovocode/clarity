@@ -171,8 +171,8 @@ export function applyDiscount(amount: number, percent: number): number {
     assert_eq!(logic_diff.removed_lines, 1);
 
     let rendered = render_diff_reviews(&[logic_diff], &ReviewOptions::default());
-    assert!(rendered.contains("-     if percent <= 0 {"));
-    assert!(rendered.contains("+     if percent <= 0 or percent > 100 {"));
+    assert!(rendered.contains("-     if percent <= 0 => return amount"), "got:\n{}", rendered);
+    assert!(rendered.contains("+     if percent <= 0 or percent > 100 => return amount"), "got:\n{}", rendered);
 }
 
 #[test]
@@ -335,9 +335,165 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
     assert!(md.contains("+    assert (n == 10)"));
     assert!(md.contains("hasValue = status is some"), "got:\n{}", md);
     assert!(md.contains("@@ -") && md.contains("pub fn validate"), "hunk header should include enclosing decl:\n{}", md);
-    assert!(md.contains("-        fail \"missing status for {n}\""));
-    assert!(md.contains("+        fail \"handle missing status\""));
+    assert!(md.contains("-    if not hasValue => fail \"missing status for {n}\""), "got:\n{}", md);
+    assert!(md.contains("+    if not hasValue => fail \"handle missing status\""), "got:\n{}", md);
     assert!(md.contains("-    items = repeat (0) times (3)"));
     assert!(md.contains("+    items = repeat (1) times (3)"));
+}
+
+#[test]
+fn folds_moved_blocks_summarizes_deleted_files_and_supports_review_focus_filters() {
+    let before_cols = r#"
+export const COLUMNS = [
+    {
+        key: "alpha",
+        label: "ALPHA",
+        defaultVisible: true,
+        cell: (r: Row) => r.alpha,
+        exportValue: (r: Row) => r.alpha,
+    },
+    {
+        key: "beta",
+        label: "BETA",
+        defaultVisible: true,
+        cell: (r: Row) => r.beta,
+        exportValue: (r: Row) => r.beta,
+    },
+    {
+        key: "gamma",
+        label: "GAMMA",
+        defaultVisible: false,
+        cell: (r: Row) => r.gamma,
+        exportValue: (r: Row) => r.gamma,
+    },
+];
+"#;
+    let after_cols = r#"
+export const COLUMNS = [
+    {
+        key: "gamma",
+        label: "GAMMA",
+        defaultVisible: true,
+        cell: (r: Row) => r.gamma,
+        exportValue: (r: Row) => r.gamma,
+    },
+    {
+        key: "alpha",
+        label: "ALPHA",
+        defaultVisible: true,
+        cell: (r: Row) => r.alpha,
+        exportValue: (r: Row) => r.alpha,
+    },
+    {
+        key: "beta",
+        label: "BETA",
+        defaultVisible: true,
+        cell: (r: Row) => r.beta,
+        exportValue: (r: Row) => r.beta,
+    },
+];
+"#;
+    let moved_diff = diff_clarity_sources(
+        "src/constants/columns.tsx",
+        SourceLanguage::TypeScript,
+        before_cols,
+        after_cols,
+        DiffKind::Modified,
+        2,
+    );
+    assert!(
+        moved_diff.moved_lines > 0,
+        "reordered column object with 1-field edit should fold moved lines"
+    );
+    assert!(
+        moved_diff.added_lines + moved_diff.removed_lines < moved_diff.full_added_lines + moved_diff.full_removed_lines,
+        "folded diff ({} + {}) should be smaller than full diff ({} + {})",
+        moved_diff.added_lines,
+        moved_diff.removed_lines,
+        moved_diff.full_added_lines,
+        moved_diff.full_removed_lines
+    );
+
+    let deleted_src = r#"
+export interface LegacyItem {
+    id: string;
+    total: number;
+}
+export function computeLegacy(items: LegacyItem[]): number {
+    let sum = 0;
+    for (const item of items) {
+        if (item.total > 0) {
+            sum += item.total;
+        }
+    }
+    return sum;
+}
+export function formatLegacy(items: LegacyItem[]): string {
+    return String(computeLegacy(items));
+}
+"#;
+    let deleted_diff = diff_clarity_sources(
+        "src/legacy/old.service.ts",
+        SourceLanguage::TypeScript,
+        deleted_src,
+        "",
+        DiffKind::Deleted,
+        2,
+    );
+    assert!(deleted_diff.deleted_summary.is_some(), "deleted file should have a semantic summary");
+    assert_eq!(deleted_diff.removed_lines, 0, "default deleted view summarizes instead of dumping red lines");
+    assert!(deleted_diff.full_removed_lines >= 12, "full_hunks preserves all deleted lines");
+
+    let test_diff = diff_clarity_sources(
+        "src/constants/columns.test.ts",
+        SourceLanguage::TypeScript,
+        "it('old', () => { expect(1).toBe(1); });",
+        "it('new', () => { expect(2).toBe(2); });",
+        DiffKind::Modified,
+        2,
+    );
+
+    let all_md = render_diff_reviews(
+        &[moved_diff.clone(), test_diff.clone(), deleted_diff.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Markdown,
+            ..Default::default()
+        },
+    );
+    assert!(all_md.contains("| Group | File | Status | Changed Symbols |"), "got:\n{}", all_md);
+    assert!(all_md.contains("moved"), "got:\n{}", all_md);
+    assert!(all_md.contains("Deleted file"), "got:\n{}", all_md);
+
+    let prod_only_txt = render_diff_reviews(
+        &[moved_diff.clone(), test_diff.clone(), deleted_diff.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Text,
+            prod_only: true,
+            ..Default::default()
+        },
+    );
+    assert!(!prod_only_txt.contains("columns.test.ts"), "prod_only must omit test files:\n{}", prod_only_txt);
+
+    let full_txt = render_diff_reviews(
+        &[deleted_diff.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Text,
+            full: true,
+            ..Default::default()
+        },
+    );
+    assert!(full_txt.contains("- pub record LegacyItem"), "--full must show raw deleted lines:\n{}", full_txt);
+
+    let html = render_diff_reviews(
+        &[moved_diff, test_diff, deleted_diff],
+        &ReviewOptions {
+            format: ReviewFormat::Html,
+            ..Default::default()
+        },
+    );
+    assert!(html.contains("digest-card"), "HTML should include at-a-glance digest");
+    assert!(html.contains("toggle-prod-only"), "HTML should include Prod only chip");
+    assert!(html.contains("toggle-hide-deleted"), "HTML should include Hide deleted chip");
+    assert!(html.contains("note-row"), "HTML should render moved/deleted note rows");
 }
 

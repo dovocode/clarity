@@ -10,48 +10,13 @@ const HARD_KEYWORDS: &[&str] = &[
     "is", "and", "or", "contains", "then", "do", "ask", "tell", "true", "false", "none",
 ];
 
-/// Tier-2 contextual keywords that act as phrase boundaries or statement/type
-/// keywords in Clarity's parser and can cause ambiguity inside spaced names.
-const CONTEXTUAL_STOP_WORDS: &[&str] = &[
-    "from",
-    "to",
-    "in",
-    "with",
-    "where",
-    "returning",
-    "emitting",
-    "as",
-    "of",
-    "for",
-    "by",
-    "at",
-    "on",
-    "into",
-    "not",
-    "new",
-    "type",
-    "stream",
-    "each",
-    "through",
-    "add",
-    "subtract",
-    "increase",
-    "decrease",
-    "append",
-    "remove",
-    "anything",
-    "some",
-    "ok",
-    "error",
-    "default",
-    "via",
-    "use",
-    "using",
-    "marked",
-    "handling",
-    "needs",
-    "borrowed",
-    "method",
+/// Tier-2 contextual keywords that collide with statement/expression starters
+/// when used as a standalone value or function identifier.
+const VALUE_COLLISION_WORDS: &[&str] = &[
+    "var", "fn", "match", "await", "not", "new", "some", "ok", "error", "for", "to", "type",
+    "stream", "use", "in", "from", "where", "returning", "emitting", "as", "with", "each",
+    "through", "add", "subtract", "increase", "decrease", "append", "remove", "using", "marked",
+    "handling", "needs", "borrowed",
 ];
 
 pub fn is_hard_keyword(word: &str) -> bool {
@@ -59,7 +24,7 @@ pub fn is_hard_keyword(word: &str) -> bool {
 }
 
 pub fn is_reserved_word(word: &str) -> bool {
-    HARD_KEYWORDS.contains(&word) || CONTEXTUAL_STOP_WORDS.contains(&word)
+    HARD_KEYWORDS.contains(&word) || VALUE_COLLISION_WORDS.contains(&word)
 }
 
 /// Splits a camelCase, PascalCase, snake_case, or kebab-case identifier into
@@ -114,9 +79,9 @@ pub fn split_identifier_words(raw: &str) -> Vec<String> {
     words
 }
 
-/// Converts a host value, parameter, field, or function name into a valid
-/// Clarity `camelCase` identifier (sanitizing single-word keyword collisions
-/// such as `type` -> `typeVal`).
+/// Converts a host value, parameter, or function name into a valid Clarity
+/// `camelCase` identifier (sanitizing single-word keyword collisions cleanly,
+/// e.g. `error` -> `err`, `type` -> `typeVal`).
 pub fn to_clarity_value_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "_" {
@@ -131,6 +96,9 @@ pub fn to_clarity_value_name(raw: &str) -> String {
     }
     if words.len() == 1 {
         let w = &words[0];
+        if w == "error" {
+            return "err".to_string();
+        }
         if is_reserved_word(w) {
             return format!("{}Val", w);
         }
@@ -151,36 +119,48 @@ pub fn to_clarity_value_name(raw: &str) -> String {
     joined
 }
 
+/// Converts a host field, property, or member name into clean `camelCase`
+/// WITHOUT appending `Val` suffixes, since Clarity accepts member words
+/// (`obj.type`, `obj.to`, `obj.error`, `obj.default`, `obj.wait`) directly.
+pub fn to_clarity_member_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "_" {
+        return "_".to_string();
+    }
+    let words = split_identifier_words(trimmed);
+    if words.is_empty() {
+        return "value".to_string();
+    }
+    let mut joined = String::with_capacity(trimmed.len());
+    joined.push_str(&words[0]);
+    for w in &words[1..] {
+        joined.push_str(&capitalize_word(w));
+    }
+    if joined.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        joined = format!("v{}", joined);
+    }
+    joined
+}
+
 /// Converts a host type name (`LineItem`, `OrderError`, `user_profile`) into a
 /// Clarity `PascalCase` type name (`LineItem`, `OrderError`, `UserProfile`).
+/// PascalCase names never collide with lowercase Clarity keywords (`Error`, `Set`, `Type`).
 pub fn to_clarity_type_name(raw: &str) -> String {
     let words = split_identifier_words(raw);
     if words.is_empty() {
         return "Item".to_string();
     }
-    let titled: Vec<String> = words.iter().map(|w| capitalize_word(w)).collect();
-    if titled.len() == 1 {
-        let w = &titled[0];
-        if is_reserved_word(&w.to_ascii_lowercase()) {
-            return format!("{}Type", w);
-        }
-        return w.clone();
-    }
-    titled.concat()
+    words.iter().map(|w| capitalize_word(w)).collect()
 }
 
-/// Converts a host enum/union variant name into a Clarity variant name.
-/// Preserves `none` verbatim since Clarity explicitly allows `none` as a
-/// variant name.
+/// Converts a host enum/union variant name into a clean Clarity `camelCase`
+/// variant name without ugly `Val` suffixes (`none`, `wait`, `import`, `default`).
 pub fn to_clarity_variant_name(raw: &str) -> String {
     let words = split_identifier_words(raw);
     if words.is_empty() {
         return "variant".to_string();
     }
-    if words.len() == 1 && words[0] == "none" {
-        return "none".to_string();
-    }
-    to_clarity_value_name(raw)
+    to_clarity_member_name(raw)
 }
 
 /// Converts a host function/method name into a valid Clarity action name.

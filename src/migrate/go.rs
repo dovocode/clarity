@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    detect_mutated_vars, find_matching_delim, find_plain_assignment, format_action_header,
-    format_list_type, format_match_arm, format_optional_type, format_record_literal, indent_lines,
-    line_number_at, rewrite_common_expr, simplify_clarity_idioms, split_block_statements,
-    split_top_level, strip_c_style_comments,
+    detect_mutated_vars, find_matching_delim, find_plain_assignment, format_action_decl,
+    format_action_signature, format_assignment_stmt, format_if_branch_chain, format_list_type,
+    format_match_arm, format_optional_type, format_record_literal, indent_lines, line_number_at,
+    rewrite_common_expr, simplify_clarity_idioms, split_block_statements, split_top_level,
+    strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name,
@@ -492,19 +493,21 @@ impl<'a> GoMigrator<'a> {
             self.out.push('\n');
         }
         let vis = if is_public { "pub " } else { "" };
-        let header = format_action_header(
+        let sig = format_action_signature(
             &format!("{}fn ", vis),
             &clarity_name,
             "",
             &params,
             &ret_clause,
         );
-        self.out.push_str(&header);
-        self.out.push('\n');
-
         let translated = self.translate_block(body, &mut local_map, is_fallible, line);
-        self.out.push_str(&indent_lines(&translated, 4));
-        self.out.push_str("}\n\n");
+        self.out.push_str(&format_action_decl(
+            &sig,
+            &translated,
+            ret_clause.is_empty(),
+            0,
+        ));
+        self.out.push('\n');
 
         let consumed = (rest.len() - cursor.len()) + rb + 1;
         Some(consumed)
@@ -850,7 +853,8 @@ impl<'a> GoMigrator<'a> {
                 }
                 let target = self.translate_expr(lhs, local_map);
                 let val = self.translate_expr(rhs, local_map);
-                out.push_str(&format!("{} = {}\n", target, val));
+                out.push_str(&format_assignment_stmt(&target, &val));
+                out.push('\n');
                 idx += 1;
                 continue;
             }
@@ -941,7 +945,8 @@ impl<'a> GoMigrator<'a> {
         is_fallible: bool,
         base_line: usize,
     ) -> Option<String> {
-        let mut out = String::new();
+        let mut prefix = String::new();
+        let mut branches: Vec<(Option<String>, String)> = Vec::new();
         let mut cursor = s.trim();
         let mut first = true;
 
@@ -952,20 +957,22 @@ impl<'a> GoMigrator<'a> {
                 let after_else = after_else.trim_start();
                 if let Some(after_if) = after_else.strip_prefix("if") {
                     cursor = after_if.trim_start();
-                    out.push_str(" else ");
                 } else {
                     let lb = after_else.find('{')?;
                     let rb = find_matching_delim(after_else, lb, b'{', b'}')?;
-                    let inner =
-                        self.translate_block(&after_else[lb + 1..rb], local_map, is_fallible, base_line);
-                    out.push_str(" else {\n");
-                    out.push_str(&indent_lines(&inner, 4));
-                    out.push_str("}\n");
-                    return Some(out);
+                    let inner = self.translate_block(
+                        &after_else[lb + 1..rb],
+                        local_map,
+                        is_fallible,
+                        base_line,
+                    );
+                    branches.push((None, inner));
+                    prefix.push_str(&format_if_branch_chain(&branches));
+                    return Some(prefix);
                 }
             } else {
-                out.push('\n');
-                return Some(out);
+                prefix.push_str(&format_if_branch_chain(&branches));
+                return Some(prefix);
             }
 
             let lb = cursor.find('{')?;
@@ -974,24 +981,23 @@ impl<'a> GoMigrator<'a> {
             let cond = if first
                 && let Some((init_raw, real_cond)) = cond_raw.split_once(';')
             {
-                let init_translated = self.translate_block(init_raw.trim(), local_map, is_fallible, base_line);
-                out.push_str(&init_translated);
+                let init_translated =
+                    self.translate_block(init_raw.trim(), local_map, is_fallible, base_line);
+                prefix.push_str(&init_translated);
                 self.translate_expr(real_cond.trim(), local_map)
             } else {
                 self.translate_expr(cond_raw, local_map)
             };
             let rb = find_matching_delim(cursor, lb, b'{', b'}')?;
-            let inner = self.translate_block(&cursor[lb + 1..rb], local_map, is_fallible, base_line);
-
-            out.push_str(&format!("if {} {{\n", cond));
-            out.push_str(&indent_lines(&inner, 4));
-            out.push('}');
+            let inner =
+                self.translate_block(&cursor[lb + 1..rb], local_map, is_fallible, base_line);
+            branches.push((Some(cond), inner));
 
             cursor = cursor[rb + 1..].trim_start();
             first = false;
             if cursor.is_empty() {
-                out.push('\n');
-                return Some(out);
+                prefix.push_str(&format_if_branch_chain(&branches));
+                return Some(prefix);
             }
         }
     }

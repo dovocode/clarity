@@ -3,6 +3,7 @@
 //! Git diffs (working tree, staged, or commit/PR ranges) in text, Markdown,
 //! and self-contained HTML formats.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +35,12 @@ pub struct ReviewOptions {
     pub side_by_side: bool,
     pub color: bool,
     pub context_lines: usize,
+    /// When true, show raw uncollapsed deleted files and moved blocks.
+    pub full: bool,
+    /// When true, omit test/spec files from diff output.
+    pub prod_only: bool,
+    /// When true, omit import-only hunks from diff output.
+    pub hide_imports: bool,
 }
 
 impl Default for ReviewOptions {
@@ -44,6 +51,37 @@ impl Default for ReviewOptions {
             side_by_side: false,
             color: false,
             context_lines: 3,
+            full: false,
+            prod_only: false,
+            hide_imports: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReviewCategory {
+    Domain,
+    Implementation,
+    Tests,
+    Deleted,
+}
+
+impl ReviewCategory {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Domain => "Domain & Types",
+            Self::Implementation => "Implementation",
+            Self::Tests => "Tests",
+            Self::Deleted => "Deleted",
+        }
+    }
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::Implementation => "impl",
+            Self::Tests => "tests",
+            Self::Deleted => "deleted",
         }
     }
 }
@@ -81,6 +119,7 @@ pub enum DiffLine {
     Context(String),
     Added(String),
     Removed(String),
+    Note(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +129,7 @@ pub struct DiffHunk {
     pub new_start: usize,
     pub new_count: usize,
     pub context_header: Option<String>,
+    pub is_import_only: bool,
     pub lines: Vec<DiffLine>,
 }
 
@@ -98,9 +138,18 @@ pub struct FileDiffReview {
     pub display_path: String,
     pub language: SourceLanguage,
     pub kind: DiffKind,
+    pub category: ReviewCategory,
+    /// Compact review-ready Clarity hunks (with move-folding and deleted-file summary).
     pub hunks: Vec<DiffHunk>,
+    /// Full uncollapsed Clarity hunks (used by `--full` and HTML expand).
+    pub full_hunks: Vec<DiffHunk>,
     pub added_lines: usize,
     pub removed_lines: usize,
+    pub full_added_lines: usize,
+    pub full_removed_lines: usize,
+    pub moved_lines: usize,
+    pub changed_symbols: Vec<String>,
+    pub deleted_summary: Option<String>,
     pub original_hunks: Vec<DiffHunk>,
     pub original_added_lines: usize,
     pub original_removed_lines: usize,
@@ -206,7 +255,28 @@ pub fn diff_clarity_sources(
         after_clarity.lines().collect()
     };
 
-    let hunks = compute_unified_hunks(&old_lines, &new_lines, context_lines);
+    let raw_hunks = compute_unified_hunks(&old_lines, &new_lines, context_lines);
+    let (full_added_lines, full_removed_lines) = count_hunk_changes(&raw_hunks);
+    let category = classify_file_category(display_path, kind);
+    let changed_symbols = extract_changed_symbols(&raw_hunks, &old_lines, &new_lines, kind);
+
+    let (hunks, moved_lines, deleted_summary) = if kind == DiffKind::Deleted && old_lines.len() > 12 {
+        let (summary_hunk, summary_line) = summarize_deleted_clarity(&old_lines);
+        (vec![summary_hunk], 0, Some(summary_line))
+    } else if kind == DiffKind::Modified
+        && full_added_lines <= 3
+        && full_removed_lines >= 40
+        && old_lines.len() >= 40
+        && full_removed_lines * 100 >= old_lines.len() * 80
+    {
+        let (summary_hunk, summary_line) = summarize_deleted_clarity(&old_lines);
+        (vec![summary_hunk], 0, Some(format!("emptied: {}", summary_line)))
+    } else if kind == DiffKind::Modified {
+        let (folded, moved) = fold_moved_blocks(&raw_hunks);
+        (folded, moved, None)
+    } else {
+        (raw_hunks.clone(), 0, None)
+    };
     let (added_lines, removed_lines) = count_hunk_changes(&hunks);
 
     let orig_old_lines: Vec<&str> = if before_src.is_empty() {
@@ -226,9 +296,16 @@ pub fn diff_clarity_sources(
         display_path: display_path.to_string(),
         language,
         kind,
+        category,
         hunks,
+        full_hunks: raw_hunks,
         added_lines,
         removed_lines,
+        full_added_lines,
+        full_removed_lines,
+        moved_lines,
+        changed_symbols,
+        deleted_summary,
         original_hunks,
         original_added_lines,
         original_removed_lines,
@@ -244,11 +321,46 @@ fn count_hunk_changes(hunks: &[DiffHunk]) -> (usize, usize) {
             match line {
                 DiffLine::Added(_) => added += 1,
                 DiffLine::Removed(_) => removed += 1,
-                DiffLine::Context(_) => {}
+                DiffLine::Context(_) | DiffLine::Note(_) => {}
             }
         }
     }
     (added, removed)
+}
+
+fn classify_file_category(path: &str, kind: DiffKind) -> ReviewCategory {
+    if kind == DiffKind::Deleted {
+        return ReviewCategory::Deleted;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_tests.rs")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+    {
+        return ReviewCategory::Tests;
+    }
+    if lower.contains("/domain/")
+        || lower.contains("/dto/")
+        || lower.contains("/entities/")
+        || lower.contains("/models/")
+        || lower.contains("/constants/")
+        || lower.contains("/schemas/")
+        || lower.ends_with("/types.ts")
+        || lower.ends_with("/types.tsx")
+        || lower.contains(".dto.")
+        || lower.contains(".entity.")
+        || lower.contains(".schema.")
+        || lower.contains(".types.")
+        || lower.contains("-policy.")
+    {
+        return ReviewCategory::Domain;
+    }
+    ReviewCategory::Implementation
 }
 
 /// Compares two files directly (e.g. `clarity diff old.rs new.rs` or via
@@ -437,6 +549,8 @@ pub fn review_git_diff(
         ));
     }
 
+    // Order files for review feasibility: Domain -> Implementation -> Tests -> Deleted
+    results.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.display_path.cmp(&b.display_path)));
     Ok(results)
 }
 
@@ -488,7 +602,7 @@ fn compute_unified_hunks(
     new_lines: &[&str],
     context: usize,
 ) -> Vec<DiffHunk> {
-    let ops = lcs_diff_ops(old_lines, new_lines);
+    let ops = patience_diff_ops(old_lines, new_lines);
     let has_changes = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_, _)));
     if !has_changes {
         return Vec::new();
@@ -556,22 +670,106 @@ fn compute_unified_hunks(
             }
         }
 
-        let resolved_old = old_start.unwrap_or(1);
-        let resolved_new = new_start.unwrap_or(1);
-        let context_header = find_enclosing_decl_header(new_lines, resolved_new.saturating_sub(1))
-            .or_else(|| find_enclosing_decl_header(old_lines, resolved_old.saturating_sub(1)));
+        let is_import_only = is_hunk_import_only(&lines);
+        let (final_lines, final_old_start, final_old_count, final_new_start, final_new_count) =
+            if is_import_only {
+                trim_import_hunk_context(&ops[start..end], old_lines, new_lines)
+            } else {
+                (
+                    lines,
+                    old_start.unwrap_or(1),
+                    old_count,
+                    new_start.unwrap_or(1),
+                    new_count,
+                )
+            };
+
+        let context_header = if is_import_only {
+            Some("imports".to_string())
+        } else {
+            find_enclosing_decl_header(new_lines, final_new_start.saturating_sub(1))
+                .or_else(|| find_enclosing_decl_header(old_lines, final_old_start.saturating_sub(1)))
+        };
 
         hunks.push(DiffHunk {
-            old_start: resolved_old,
-            old_count,
-            new_start: resolved_new,
-            new_count,
+            old_start: final_old_start,
+            old_count: final_old_count,
+            new_start: final_new_start,
+            new_count: final_new_count,
             context_header,
-            lines,
+            is_import_only,
+            lines: final_lines,
         });
     }
 
     hunks
+}
+
+fn is_import_line(line: &str) -> bool {
+    let t = line.trim();
+    (t.starts_with("from ") && t.contains(" use "))
+        || (t.starts_with("pub use ") && t.contains(" from "))
+        || (t.starts_with("import ") && (t.contains(" from ") || t.starts_with("import \"") || t.starts_with("import '")))
+        || t.starts_with("use ")
+}
+
+fn is_hunk_import_only(lines: &[DiffLine]) -> bool {
+    let mut saw_change = false;
+    for l in lines {
+        match l {
+            DiffLine::Added(s) | DiffLine::Removed(s) => {
+                if s.trim().is_empty() {
+                    continue;
+                }
+                saw_change = true;
+                if !is_import_line(s) {
+                    return false;
+                }
+            }
+            DiffLine::Context(_) | DiffLine::Note(_) => {}
+        }
+    }
+    saw_change
+}
+
+fn trim_import_hunk_context(
+    ops: &[DiffOp],
+    old_lines: &[&str],
+    new_lines: &[&str],
+) -> (Vec<DiffLine>, usize, usize, usize, usize) {
+    let mut lines = Vec::new();
+    let mut old_start: Option<usize> = None;
+    let mut new_start: Option<usize> = None;
+    let mut old_count = 0usize;
+    let mut new_count = 0usize;
+
+    for op in ops {
+        match *op {
+            DiffOp::Equal(_, _) => {}
+            DiffOp::Remove(oi) => {
+                if old_start.is_none() {
+                    old_start = Some(oi + 1);
+                }
+                old_count += 1;
+                lines.push(DiffLine::Removed(old_lines[oi].to_string()));
+            }
+            DiffOp::Add(ni) => {
+                if new_start.is_none() {
+                    new_start = Some(ni + 1);
+                }
+                new_count += 1;
+                lines.push(DiffLine::Added(new_lines[ni].to_string()));
+            }
+        }
+    }
+
+    (
+        lines,
+        old_start.unwrap_or(1),
+        old_count,
+        new_start.unwrap_or(1),
+        new_count,
+    )
 }
 
 /// Scans backward from `before_idx` to find the nearest enclosing Clarity or source
@@ -647,49 +845,157 @@ enum DiffOp {
     Add(usize),
 }
 
-fn lcs_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
-    // Trim common prefix and suffix first to keep DP table tiny on real files.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
+/// Patience-anchored unified diff: matches unique lines via Longest Increasing Subsequence
+/// first so `}` and blank lines never match across unrelated functions, then uses LCS on
+/// the small slices between anchors.
+fn patience_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
     let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
-    for idx in 0..prefix {
-        ops.push(DiffOp::Equal(idx, idx));
+    patience_diff_range(old_lines, 0, old_lines.len(), new_lines, 0, new_lines.len(), &mut ops);
+    ops
+}
+
+fn patience_diff_range(
+    old_lines: &[&str],
+    o_start: usize,
+    o_end: usize,
+    new_lines: &[&str],
+    n_start: usize,
+    n_end: usize,
+    out: &mut Vec<DiffOp>,
+) {
+    // 1. Peel off matching prefix
+    let mut os = o_start;
+    let mut ns = n_start;
+    while os < o_end && ns < n_end && old_lines[os] == new_lines[ns] {
+        out.push(DiffOp::Equal(os, ns));
+        os += 1;
+        ns += 1;
     }
 
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    // 2. Peel off matching suffix
+    let mut oe = o_end;
+    let mut ne = n_end;
+    let mut suffix_pairs = Vec::new();
+    while oe > os && ne > ns && old_lines[oe - 1] == new_lines[ne - 1] {
+        oe -= 1;
+        ne -= 1;
+        suffix_pairs.push((oe, ne));
+    }
+
+    // 3. Base cases
+    if os == oe {
+        for j in ns..ne {
+            out.push(DiffOp::Add(j));
+        }
+    } else if ns == ne {
+        for i in os..oe {
+            out.push(DiffOp::Remove(i));
+        }
+    } else {
+        // 4. Find lines that occur exactly once in old_lines[os..oe] and new_lines[ns..ne]
+        let mut old_counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        for i in os..oe {
+            let entry = old_counts.entry(old_lines[i]).or_insert((0, i));
+            entry.0 += 1;
+        }
+        let mut new_counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        for j in ns..ne {
+            let entry = new_counts.entry(new_lines[j]).or_insert((0, j));
+            entry.0 += 1;
+        }
+
+        // Collect unique anchors ordered by their position in `old`
+        let mut anchors: Vec<(usize, usize)> = Vec::new();
+        for i in os..oe {
+            let line = old_lines[i];
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(&(1, _)) = old_counts.get(line)
+                && let Some(&(1, nj)) = new_counts.get(line)
+            {
+                anchors.push((i, nj));
+            }
+        }
+
+        let lis = longest_increasing_anchors(&anchors);
+        if lis.is_empty() {
+            lcs_diff_range(old_lines, os, oe, new_lines, ns, ne, out);
+        } else {
+            let mut cur_o = os;
+            let mut cur_n = ns;
+            for (ao, an) in lis {
+                patience_diff_range(old_lines, cur_o, ao, new_lines, cur_n, an, out);
+                out.push(DiffOp::Equal(ao, an));
+                cur_o = ao + 1;
+                cur_n = an + 1;
+            }
+            patience_diff_range(old_lines, cur_o, oe, new_lines, cur_n, ne, out);
+        }
+    }
+
+    for (oi, ni) in suffix_pairs.into_iter().rev() {
+        out.push(DiffOp::Equal(oi, ni));
+    }
+}
+
+fn longest_increasing_anchors(anchors: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if anchors.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new(); // indices into `anchors`
+    let mut prev: Vec<Option<usize>> = vec![None; anchors.len()];
+
+    for (idx, &(_, nj)) in anchors.iter().enumerate() {
+        let pos = tails.partition_point(|&ti| anchors[ti].1 < nj);
+        if pos > 0 {
+            prev[idx] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(idx);
+        } else {
+            tails[pos] = idx;
+        }
+    }
+
+    let mut result = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        result.push(anchors[idx]);
+        cur = prev[idx];
+    }
+    result.reverse();
+    result
+}
+
+fn lcs_diff_range(
+    old_lines: &[&str],
+    os: usize,
+    oe: usize,
+    new_lines: &[&str],
+    ns: usize,
+    ne: usize,
+    ops: &mut Vec<DiffOp>,
+) {
+    let old_mid = &old_lines[os..oe];
+    let new_mid = &new_lines[ns..ne];
     let m = old_mid.len();
     let n = new_mid.len();
 
     if m == 0 {
         for j in 0..n {
-            ops.push(DiffOp::Add(prefix + j));
+            ops.push(DiffOp::Add(ns + j));
         }
     } else if n == 0 {
         for i in 0..m {
-            ops.push(DiffOp::Remove(prefix + i));
+            ops.push(DiffOp::Remove(os + i));
         }
     } else if m * n > 2_000_000 {
-        // Fallback for very large files to avoid excessive memory usage
         for i in 0..m {
-            ops.push(DiffOp::Remove(prefix + i));
+            ops.push(DiffOp::Remove(os + i));
         }
         for j in 0..n {
-            ops.push(DiffOp::Add(prefix + j));
+            ops.push(DiffOp::Add(ns + j));
         }
     } else {
         let mut dp = vec![vec![0u32; n + 1]; m + 1];
@@ -706,34 +1012,598 @@ fn lcs_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
         let mut j = 0;
         while i < m && j < n {
             if old_mid[i] == new_mid[j] {
-                ops.push(DiffOp::Equal(prefix + i, prefix + j));
+                ops.push(DiffOp::Equal(os + i, ns + j));
                 i += 1;
                 j += 1;
             } else if dp[i + 1][j] >= dp[i][j + 1] {
-                ops.push(DiffOp::Remove(prefix + i));
+                ops.push(DiffOp::Remove(os + i));
                 i += 1;
             } else {
-                ops.push(DiffOp::Add(prefix + j));
+                ops.push(DiffOp::Add(ns + j));
                 j += 1;
             }
         }
         while i < m {
-            ops.push(DiffOp::Remove(prefix + i));
+            ops.push(DiffOp::Remove(os + i));
             i += 1;
         }
         while j < n {
-            ops.push(DiffOp::Add(prefix + j));
+            ops.push(DiffOp::Add(ns + j));
             j += 1;
         }
     }
+}
 
-    let old_suf_start = old_lines.len() - suffix;
-    let new_suf_start = new_lines.len() - suffix;
-    for k in 0..suffix {
-        ops.push(DiffOp::Equal(old_suf_start + k, new_suf_start + k));
+// ============================================================================
+// Semantic Diff Compaction: Move-Aware Folding, Deleted Summaries & Symbols
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CandidateBlock {
+    hunk_idx: usize,
+    line_start: usize,
+    line_end: usize, // exclusive
+    lines: Vec<String>,
+    norm_lines: Vec<String>,
+    label: String,
+    key_sig: Option<String>,
+}
+
+/// Detects multi-line blocks (`>= 4` lines, such as reordered objects, functions, or tests)
+/// that were moved within the same file — either verbatim or with `<= 3` line edits — and
+/// folds them into crisp `~ moved` notes + only the edited lines.
+fn fold_moved_blocks(hunks: &[DiffHunk]) -> (Vec<DiffHunk>, usize) {
+    let rem_blocks = extract_candidate_blocks(hunks, false);
+    let add_blocks = extract_candidate_blocks(hunks, true);
+    if rem_blocks.is_empty() || add_blocks.is_empty() {
+        return (hunks.to_vec(), 0);
     }
 
-    ops
+    let mut matched_add = vec![false; add_blocks.len()];
+    // Map `(hunk_idx, line_start)` -> replacement lines
+    let mut rem_replacements: HashMap<(usize, usize), (usize, Vec<DiffLine>)> = HashMap::new();
+    let mut add_replacements: HashMap<(usize, usize), (usize, Vec<DiffLine>)> = HashMap::new();
+    let mut moved_line_count = 0usize;
+
+    // Pass 1: Exact normalized matches
+    let mut matched_rem = vec![false; rem_blocks.len()];
+    for (ri, rb) in rem_blocks.iter().enumerate() {
+        if let Some((ai, ab)) = add_blocks
+            .iter()
+            .enumerate()
+            .find(|(ai, ab)| !matched_add[*ai] && ab.norm_lines == rb.norm_lines)
+        {
+            matched_rem[ri] = true;
+            matched_add[ai] = true;
+            moved_line_count += rb.lines.len();
+            rem_replacements.insert(
+                (rb.hunk_idx, rb.line_start),
+                (
+                    rb.line_end,
+                    vec![DiffLine::Note(format!(
+                        "moved elsewhere: {} ({} lines unchanged)",
+                        rb.label,
+                        rb.lines.len()
+                    ))],
+                ),
+            );
+            add_replacements.insert(
+                (ab.hunk_idx, ab.line_start),
+                (
+                    ab.line_end,
+                    vec![DiffLine::Note(format!(
+                        "moved here: {} ({} lines unchanged)",
+                        ab.label,
+                        ab.lines.len()
+                    ))],
+                ),
+            );
+        }
+    }
+
+    // Pass 2: Moved blocks with small inline edits (e.g. reordered object with 1-2 field changes)
+    for (ri, rb) in rem_blocks.iter().enumerate() {
+        if matched_rem[ri] || rb.lines.len() < 5 {
+            continue;
+        }
+        let best = add_blocks
+            .iter()
+            .enumerate()
+            .filter(|(ai, ab)| {
+                !matched_add[*ai]
+                    && ab.lines.len() >= 5
+                    && rb.key_sig.is_some()
+                    && rb.key_sig == ab.key_sig
+            })
+            .filter_map(|(ai, ab)| {
+                let (edits, delta) = compute_block_delta(&rb.lines, &rb.norm_lines, &ab.lines, &ab.norm_lines);
+                let max_len = rb.lines.len().max(ab.lines.len());
+                let shared = max_len.saturating_sub(edits);
+                if edits > 0 && edits <= 3 && shared * 100 >= max_len * 65 {
+                    Some((ai, ab, edits, delta))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(_, _, edits, _)| *edits);
+
+        if let Some((ai, ab, edits, delta)) = best {
+            matched_rem[ri] = true;
+            matched_add[ai] = true;
+            moved_line_count += rb.lines.len().saturating_sub(edits);
+            rem_replacements.insert(
+                (rb.hunk_idx, rb.line_start),
+                (
+                    rb.line_end,
+                    vec![DiffLine::Note(format!(
+                        "moved elsewhere: {} ({} edit{})",
+                        rb.label,
+                        edits,
+                        if edits == 1 { "" } else { "s" }
+                    ))],
+                ),
+            );
+            let mut add_lines = vec![DiffLine::Note(format!(
+                "moved {} ({} lines, {} changed):",
+                ab.label,
+                ab.lines.len(),
+                edits
+            ))];
+            add_lines.extend(delta);
+            add_replacements.insert((ab.hunk_idx, ab.line_start), (ab.line_end, add_lines));
+        }
+    }
+
+    if moved_line_count == 0 {
+        return (hunks.to_vec(), 0);
+    }
+
+    let mut out = Vec::with_capacity(hunks.len());
+    for (hi, h) in hunks.iter().enumerate() {
+        let mut new_lines = Vec::with_capacity(h.lines.len());
+        let mut li = 0usize;
+        while li < h.lines.len() {
+            if let Some((end, repl)) = rem_replacements
+                .get(&(hi, li))
+                .or_else(|| add_replacements.get(&(hi, li)))
+            {
+                new_lines.extend(repl.iter().cloned());
+                li = *end;
+            } else {
+                new_lines.push(h.lines[li].clone());
+                li += 1;
+            }
+        }
+        let mut updated = h.clone();
+        updated.lines = new_lines;
+        out.push(updated);
+    }
+
+    (out, moved_line_count)
+}
+
+fn extract_candidate_blocks(hunks: &[DiffHunk], is_added: bool) -> Vec<CandidateBlock> {
+    let mut blocks = Vec::new();
+    for (hi, h) in hunks.iter().enumerate() {
+        if h.is_import_only {
+            continue;
+        }
+        let mut i = 0usize;
+        while i < h.lines.len() {
+            let matches_side = |l: &DiffLine| {
+                if is_added {
+                    matches!(l, DiffLine::Added(_))
+                } else {
+                    matches!(l, DiffLine::Removed(_))
+                }
+            };
+            if !matches_side(&h.lines[i]) {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < h.lines.len() && matches_side(&h.lines[i]) {
+                i += 1;
+            }
+            let run_end = i;
+            if run_end - run_start < 4 {
+                continue;
+            }
+
+            // Split contiguous run along balanced `{ ... }` blocks AND rotated `},\n{`
+            // array-element boundaries so moved object literals at the start or end of
+            // an array match cleanly even when the diff shifts `{` / `},` across context!
+            let mut b_start = run_start;
+            let mut depth: isize = 0;
+            let mut opened = false;
+            let mut extracted_any = false;
+            for pos in run_start..run_end {
+                let text = match &h.lines[pos] {
+                    DiffLine::Added(s) | DiffLine::Removed(s) => s.as_str(),
+                    _ => "",
+                };
+                if !opened && text.trim().is_empty() {
+                    b_start = pos + 1;
+                    continue;
+                }
+                let delta = brace_delta(text);
+                if delta > 0 {
+                    opened = true;
+                }
+                depth += delta;
+                if opened && depth <= 0 {
+                    let b_end = pos + 1;
+                    if b_end - b_start >= 4 {
+                        push_candidate_block(&mut blocks, hi, b_start, b_end, &h.lines[b_start..b_end]);
+                        extracted_any = true;
+                    }
+                    b_start = b_end;
+                    depth = 0;
+                    opened = false;
+                }
+            }
+            // Fallback for shifted array-object runs (e.g. `key: "sessionId", ... }, {` or `}, { key: "sessionId", ...`):
+            // trim leading/trailing delimiter-only boundary lines (`},` / `{`) so both sides normalize identically!
+            if !extracted_any && run_end - run_start >= 4 {
+                let mut inner_start = run_start;
+                let mut inner_end = run_end;
+                while inner_start < inner_end {
+                    let t = diff_line_text(&h.lines[inner_start]).trim();
+                    if matches!(t, "}," | "}" | "{" | "") {
+                        inner_start += 1;
+                    } else {
+                        break;
+                    }
+                }
+                while inner_end > inner_start {
+                    let t = diff_line_text(&h.lines[inner_end - 1]).trim();
+                    if matches!(t, "}," | "}" | "{" | "") {
+                        inner_end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if inner_end - inner_start >= 4 {
+                    push_candidate_block(
+                        &mut blocks,
+                        hi,
+                        run_start,
+                        run_end,
+                        &h.lines[inner_start..inner_end],
+                    );
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn diff_line_text(l: &DiffLine) -> &str {
+    match l {
+        DiffLine::Added(s) | DiffLine::Removed(s) | DiffLine::Context(s) | DiffLine::Note(s) => s,
+    }
+}
+
+fn push_candidate_block(
+    out: &mut Vec<CandidateBlock>,
+    hunk_idx: usize,
+    line_start: usize,
+    line_end: usize,
+    slice: &[DiffLine],
+) {
+    let mut pairs: Vec<(String, String)> = slice
+        .iter()
+        .filter_map(|l| match l {
+            DiffLine::Added(s) | DiffLine::Removed(s) => {
+                let norm = normalize_block_line(s);
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some((s.clone(), norm))
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    // Strip leading/trailing pure `{` / `}` wrapper lines in lockstep so shifted
+    // array-element diffs (`{ key: ... },` vs `key: ..., }, {`) match 1-to-1!
+    while pairs.first().is_some_and(|(_, n)| n == "{" || n == "}") {
+        pairs.remove(0);
+    }
+    while pairs.last().is_some_and(|(_, n)| n == "{" || n == "}") {
+        pairs.pop();
+    }
+    if pairs.len() < 4 {
+        return;
+    }
+    let (lines, norm_lines): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+    let (label, key_sig) = derive_block_label(&norm_lines);
+    out.push(CandidateBlock {
+        hunk_idx,
+        line_start,
+        line_end,
+        lines,
+        norm_lines,
+        label,
+        key_sig,
+    });
+}
+
+fn normalize_block_line(s: &str) -> String {
+    s.trim().trim_end_matches(',').trim().to_string()
+}
+
+fn brace_delta(line: &str) -> isize {
+    let bytes = line.as_bytes();
+    let mut delta = 0isize;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        } else if b == b'{' {
+            delta += 1;
+        } else if b == b'}' {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn derive_block_label(norm_lines: &[String]) -> (String, Option<String>) {
+    let first = norm_lines.first().map(String::as_str).unwrap_or("");
+    if first == "{" && norm_lines.len() >= 2 {
+        let second = &norm_lines[1];
+        let short = truncate_label(second, 56);
+        let sig = if second.contains(':') {
+            Some(second.clone())
+        } else {
+            None
+        };
+        return (format!("{{ {}, ... }}", short), sig);
+    }
+    let clean = first.trim_end_matches('{').trim();
+    let sig = Some(clean.to_string());
+    (truncate_label(clean, 64), sig)
+}
+
+fn truncate_label(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let prefix: String = s.chars().take(max.saturating_sub(3)).collect();
+        format!("{}...", prefix)
+    }
+}
+
+fn compute_block_delta(
+    old_raw: &[String],
+    old_norm: &[String],
+    new_raw: &[String],
+    new_norm: &[String],
+) -> (usize, Vec<DiffLine>) {
+    let old_refs: Vec<&str> = old_norm.iter().map(String::as_str).collect();
+    let new_refs: Vec<&str> = new_norm.iter().map(String::as_str).collect();
+    let ops = patience_diff_ops(&old_refs, &new_refs);
+    let mut delta = Vec::new();
+    let mut rem_count = 0usize;
+    let mut add_count = 0usize;
+    for op in ops {
+        match op {
+            DiffOp::Equal(_, _) => {}
+            DiffOp::Remove(i) => {
+                rem_count += 1;
+                if let Some(raw) = old_raw.get(i) {
+                    delta.push(DiffLine::Removed(raw.clone()));
+                }
+            }
+            DiffOp::Add(j) => {
+                add_count += 1;
+                if let Some(raw) = new_raw.get(j) {
+                    delta.push(DiffLine::Added(raw.clone()));
+                }
+            }
+        }
+    }
+    (rem_count.max(add_count), delta)
+}
+
+fn summarize_deleted_clarity(old_lines: &[&str]) -> (DiffHunk, String) {
+    let mut decls: Vec<String> = Vec::new();
+    let mut suites = 0usize;
+    let mut tests = 0usize;
+
+    for raw in old_lines {
+        let t = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if t.starts_with("suite ") {
+            suites += 1;
+            continue;
+        }
+        if t.starts_with("test ") || t.starts_with("async test ") {
+            tests += 1;
+            continue;
+        }
+        if indent <= 4
+            && let Some(sym) = extract_decl_signature_label(t)
+            && !decls.contains(&sym)
+        {
+            decls.push(sym);
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if !decls.is_empty() {
+        let shown: Vec<&str> = decls.iter().take(6).map(String::as_str).collect();
+        let more = if decls.len() > 6 {
+            format!(" (+{} more)", decls.len() - 6)
+        } else {
+            String::new()
+        };
+        summary_parts.push(format!("{}{}", shown.join(", "), more));
+    }
+    if suites > 0 || tests > 0 {
+        summary_parts.push(format!(
+            "{} suite{}, {} test{}",
+            suites,
+            if suites == 1 { "" } else { "s" },
+            tests,
+            if tests == 1 { "" } else { "s" }
+        ));
+    }
+
+    let detail = if summary_parts.is_empty() {
+        format!("{} Clarity lines removed", old_lines.len())
+    } else {
+        format!(
+            "{} lines removed: {}",
+            old_lines.len(),
+            summary_parts.join(" · ")
+        )
+    };
+
+    let mut lines = vec![DiffLine::Note(format!("Deleted file ({})", detail))];
+    if decls.len() > 1 {
+        for sym in decls.iter().take(8) {
+            lines.push(DiffLine::Note(format!("  removed {}", sym)));
+        }
+    }
+
+    let hunk = DiffHunk {
+        old_start: 1,
+        old_count: old_lines.len(),
+        new_start: 0,
+        new_count: 0,
+        context_header: Some("deleted file summary".to_string()),
+        is_import_only: false,
+        lines,
+    };
+    (hunk, detail)
+}
+
+fn extract_decl_signature_label(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("pub ")
+        .or_else(|| trimmed.strip_prefix("public "))
+        .unwrap_or(trimmed);
+    let rest = rest
+        .strip_prefix("async ")
+        .or_else(|| rest.strip_prefix("stream "))
+        .unwrap_or(rest);
+    for (kw, kind) in [
+        ("fn ", "fn"),
+        ("record ", "record"),
+        ("choice ", "choice"),
+        ("class ", "class"),
+        ("type ", "type"),
+        ("const ", "const"),
+    ] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            let name = after
+                .split(['(', '<', '{', '=', ':', ' '])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                return Some(format!("{} {}", kind, name));
+            }
+        }
+    }
+    None
+}
+
+fn extract_changed_symbols(
+    hunks: &[DiffHunk],
+    _old_lines: &[&str],
+    _new_lines: &[&str],
+    kind: DiffKind,
+) -> Vec<String> {
+    let mut entries: Vec<(char, String)> = Vec::new();
+    let mut upsert = |tag: char, name: String| {
+        if let Some(existing) = entries.iter_mut().find(|(_, n)| *n == name) {
+            // If a symbol appears in both removed and added lines, mark it modified (`~`) once.
+            if existing.0 != tag {
+                existing.0 = '~';
+            }
+        } else if entries.len() < 6 {
+            entries.push((tag, name));
+        }
+    };
+
+    for h in hunks {
+        if h.is_import_only {
+            continue;
+        }
+        let mut found_in_hunk = false;
+        for l in &h.lines {
+            match l {
+                DiffLine::Added(s) => {
+                    if let Some(name) = extract_short_symbol_name(s.trim()) {
+                        upsert('+', name);
+                        found_in_hunk = true;
+                    }
+                }
+                DiffLine::Removed(s) => {
+                    if let Some(name) = extract_short_symbol_name(s.trim()) {
+                        let tag = if kind == DiffKind::Deleted { '-' } else { '~' };
+                        upsert(tag, name);
+                        found_in_hunk = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found_in_hunk
+            && let Some(ctx) = &h.context_header
+            && let Some(name) = extract_short_symbol_name(ctx)
+        {
+            upsert('~', name);
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(tag, name)| format!("{}{}", tag, name))
+        .collect()
+}
+
+fn extract_short_symbol_name(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("suite ") {
+        let q = rest.trim().trim_end_matches('{').trim();
+        return Some(format!("suite {}", truncate_label(q, 28)));
+    }
+    let rest = trimmed
+        .strip_prefix("pub ")
+        .or_else(|| trimmed.strip_prefix("public "))
+        .unwrap_or(trimmed);
+    let rest = rest
+        .strip_prefix("async ")
+        .or_else(|| rest.strip_prefix("stream "))
+        .unwrap_or(rest);
+    for kw in ["fn ", "record ", "choice ", "class ", "type ", "const "] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            let name = after
+                .split(['(', '<', '{', '=', ':', ' '])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -751,9 +1621,39 @@ pub fn render_reviews(reviews: &[FileReview], opts: &ReviewOptions) -> String {
 pub fn render_diff_reviews(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
     match opts.format {
         ReviewFormat::Text => render_diffs_text(diffs, opts),
-        ReviewFormat::Markdown => render_diffs_markdown(diffs),
-        ReviewFormat::Html => render_diffs_html(diffs),
+        ReviewFormat::Markdown => render_diffs_markdown(diffs, opts),
+        ReviewFormat::Html => render_diffs_html(diffs, opts),
     }
+}
+
+fn active_hunks<'a>(d: &'a FileDiffReview, opts: &ReviewOptions) -> Vec<&'a DiffHunk> {
+    let base = if opts.full { &d.full_hunks } else { &d.hunks };
+    base.iter()
+        .filter(|h| !(opts.hide_imports && h.is_import_only))
+        .collect()
+}
+
+fn active_counts(d: &FileDiffReview, opts: &ReviewOptions) -> (usize, usize) {
+    let mut add = 0usize;
+    let mut rem = 0usize;
+    for h in active_hunks(d, opts) {
+        for l in &h.lines {
+            match l {
+                DiffLine::Added(_) => add += 1,
+                DiffLine::Removed(_) => rem += 1,
+                DiffLine::Context(_) | DiffLine::Note(_) => {}
+            }
+        }
+    }
+    (add, rem)
+}
+
+fn reduction_percent(clarity_lines: usize, orig_lines: usize) -> Option<isize> {
+    if orig_lines == 0 {
+        return None;
+    }
+    let diff = orig_lines as isize - clarity_lines as isize;
+    Some((diff * 100) / (orig_lines as isize))
 }
 
 fn render_reviews_text(reviews: &[FileReview], opts: &ReviewOptions) -> String {
@@ -885,7 +1785,7 @@ fn render_reviews_html(reviews: &[FileReview], opts: &ReviewOptions) -> String {
             reviews.len()
         ),
     ));
-    body.push_str(&render_html_toolbar(&orig_label, default_view, reviews.len(), &lang_set));
+    body.push_str(&render_html_toolbar(&orig_label, default_view, reviews.len(), &lang_set, false, false, false));
 
     let has_sidebar = reviews.len() > 1;
     body.push_str(&format!(
@@ -957,42 +1857,64 @@ fn render_reviews_html(reviews: &[FileReview], opts: &ReviewOptions) -> String {
 }
 
 fn render_diffs_text(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
-    if diffs.is_empty() {
+    let visible: Vec<&FileDiffReview> = diffs
+        .iter()
+        .filter(|d| !(opts.prod_only && d.category == ReviewCategory::Tests))
+        .collect();
+    if visible.is_empty() {
         return "No changed TypeScript, Go, or Rust files found in diff.\n".to_string();
     }
-    let (bold, green, red, cyan, dim, reset) = if opts.color {
+    let (bold, green, red, cyan, dim, magenta, reset) = if opts.color {
         (
-            "\x1b[1m", "\x1b[32m", "\x1b[31m", "\x1b[36m", "\x1b[2m", "\x1b[0m",
+            "\x1b[1m", "\x1b[32m", "\x1b[31m", "\x1b[36m", "\x1b[2m", "\x1b[35m", "\x1b[0m",
         )
     } else {
-        ("", "", "", "", "", "")
+        ("", "", "", "", "", "", "")
     };
 
     let mut out = String::new();
     let mut total_add = 0usize;
     let mut total_rem = 0usize;
+    let mut orig_add = 0usize;
+    let mut orig_rem = 0usize;
+    let mut total_moved = 0usize;
 
-    for d in diffs {
-        total_add += d.added_lines;
-        total_rem += d.removed_lines;
+    for d in &visible {
+        let hunks = active_hunks(d, opts);
+        let (add, rem) = active_counts(d, opts);
+        total_add += add;
+        total_rem += rem;
+        orig_add += d.original_added_lines;
+        orig_rem += d.original_removed_lines;
+        if !opts.full {
+            total_moved += d.moved_lines;
+        }
+        let extra = if !opts.full && d.moved_lines > 0 {
+            format!(", ~{} moved", d.moved_lines)
+        } else if !opts.full && d.deleted_summary.is_some() {
+            format!(", {} deleted lines summarized", d.full_removed_lines)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{}=== {} ({}, {} -> Clarity, +{} -{}) ==={}\n",
+            "{}=== {} ({}, {} -> Clarity, +{} -{}{}) ==={}\n",
             bold,
             d.display_path,
             d.kind.label(),
             d.language.as_str(),
-            d.added_lines,
-            d.removed_lines,
+            add,
+            rem,
+            extra,
             reset
         ));
-        if d.hunks.is_empty() {
+        if hunks.is_empty() {
             out.push_str(&format!(
                 "{}  (no semantic Clarity diff){}\n\n",
                 dim, reset
             ));
             continue;
         }
-        for h in &d.hunks {
+        for h in hunks {
             let ctx = h
                 .context_header
                 .as_deref()
@@ -1007,54 +1929,102 @@ fn render_diffs_text(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
                     DiffLine::Context(s) => out.push_str(&format!("  {}\n", s)),
                     DiffLine::Added(s) => out.push_str(&format!("{}+ {}{}\n", green, s, reset)),
                     DiffLine::Removed(s) => out.push_str(&format!("{}- {}{}\n", red, s, reset)),
+                    DiffLine::Note(s) => out.push_str(&format!("{}~ {}{}\n", magenta, s, reset)),
                 }
             }
         }
         out.push('\n');
     }
 
+    let pct_str = match reduction_percent(total_add + total_rem, orig_add + orig_rem) {
+        Some(p) if p > 0 => format!(", -{}% vs original +{} -{}", p, orig_add, orig_rem),
+        _ => String::new(),
+    };
+    let moved_str = if total_moved > 0 {
+        format!(", {} moved lines folded", total_moved)
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "{}Summary: {} file(s) reviewed in Clarity syntax (+{} -{} lines){}\n",
+        "{}Summary: {} file(s) reviewed in Clarity syntax (+{} -{} lines{}{}{}){}\n",
         bold,
-        diffs.len(),
+        visible.len(),
         total_add,
         total_rem,
+        pct_str,
+        moved_str,
+        if opts.prod_only { ", prod only" } else { "" },
         reset
     ));
     out
 }
 
-fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
+fn render_diffs_markdown(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
+    let visible: Vec<&FileDiffReview> = diffs
+        .iter()
+        .filter(|d| !(opts.prod_only && d.category == ReviewCategory::Tests))
+        .collect();
     let mut out = String::from("# Clarity Diff Review\n\n");
-    if diffs.is_empty() {
+    if visible.is_empty() {
         out.push_str("_No changed TypeScript, Go, or Rust files found._\n");
         return out;
     }
 
-    let total_add: usize = diffs.iter().map(|d| d.added_lines).sum();
-    let total_rem: usize = diffs.iter().map(|d| d.removed_lines).sum();
-    let orig_add: usize = diffs.iter().map(|d| d.original_added_lines).sum();
-    let orig_rem: usize = diffs.iter().map(|d| d.original_removed_lines).sum();
+    let mut total_add = 0usize;
+    let mut total_rem = 0usize;
+    let mut orig_add = 0usize;
+    let mut orig_rem = 0usize;
+    for d in &visible {
+        let (a, r) = active_counts(d, opts);
+        total_add += a;
+        total_rem += r;
+        orig_add += d.original_added_lines;
+        orig_rem += d.original_removed_lines;
+    }
+    let reduction_badge = match reduction_percent(total_add + total_rem, orig_add + orig_rem) {
+        Some(p) if p > 0 => format!(" &middot; **{}% smaller**", p),
+        _ => String::new(),
+    };
     out.push_str(&format!(
-        "**{} file(s)** reviewed in Clarity syntax (`+{}` / `-{}` Clarity &middot; `+{}` / `-{}` original)\n\n",
-        diffs.len(),
+        "**{} file(s)** reviewed in Clarity syntax (`+{}` / `-{}` Clarity &middot; `+{}` / `-{}` original{})\n\n",
+        visible.len(),
         total_add,
         total_rem,
         orig_add,
-        orig_rem
+        orig_rem,
+        reduction_badge
     ));
 
-    if diffs.len() > 1 {
-        out.push_str("| File | Language | Status | Clarity Diff | Original Diff |\n");
-        out.push_str("| --- | --- | --- | --- | --- |\n");
-        for d in diffs {
+    if visible.len() > 1 {
+        out.push_str("| Group | File | Status | Changed Symbols | Clarity | Original |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+        for d in &visible {
+            let (a, r) = active_counts(d, opts);
+            let syms = if let Some(del) = &d.deleted_summary {
+                del.clone()
+            } else if d.changed_symbols.is_empty() {
+                "_helpers / imports_".to_string()
+            } else {
+                d.changed_symbols
+                    .iter()
+                    .map(|s| format!("`{}`", s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let clarity_col = if !opts.full && d.moved_lines > 0 {
+                format!("`+{}` / `-{}` (~{} moved)", a, r, d.moved_lines)
+            } else if !opts.full && d.deleted_summary.is_some() {
+                format!("_summary_ (-{})", d.full_removed_lines)
+            } else {
+                format!("`+{}` / `-{}`", a, r)
+            };
             out.push_str(&format!(
-                "| `{}` | {} | {} | `+{}` / `-{}` | `+{}` / `-{}` |\n",
+                "| {} | `{}` | {} | {} | {} | `+{}` / `-{}` |\n",
+                d.category.label(),
                 d.display_path,
-                capitalize_lang(d.language),
                 d.kind.label(),
-                d.added_lines,
-                d.removed_lines,
+                syms,
+                clarity_col,
                 d.original_added_lines,
                 d.original_removed_lines
             ));
@@ -1062,21 +2032,29 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
         out.push('\n');
     }
 
-    for d in diffs {
+    for d in &visible {
         let lang_name = capitalize_lang(d.language);
+        let hunks = active_hunks(d, opts);
+        let (a, r) = active_counts(d, opts);
+        let extra = if !opts.full && d.moved_lines > 0 {
+            format!(", ~{} moved", d.moved_lines)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "## `{}` ({}, {} -> Clarity, `+{}` / `-{}`)\n\n",
+            "## `{}` ({}, {} -> Clarity, `+{}` / `-{}`{})\n\n",
             d.display_path,
             d.kind.label(),
             d.language.as_str(),
-            d.added_lines,
-            d.removed_lines
+            a,
+            r,
+            extra
         ));
-        if d.hunks.is_empty() {
+        if hunks.is_empty() {
             out.push_str("_No semantic Clarity diff (formatting/comments only)._\n\n");
         } else {
             out.push_str("```diff\n");
-            for h in &d.hunks {
+            for h in hunks {
                 let ctx = h
                     .context_header
                     .as_deref()
@@ -1091,13 +2069,14 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
                         DiffLine::Context(s) => out.push_str(&format!(" {}\n", s)),
                         DiffLine::Added(s) => out.push_str(&format!("+{}\n", s)),
                         DiffLine::Removed(s) => out.push_str(&format!("-{}\n", s)),
+                        DiffLine::Note(s) => out.push_str(&format!(" ~ {}\n", s)),
                     }
                 }
             }
             out.push_str("```\n\n");
         }
 
-        if !d.original_hunks.is_empty() {
+        if !d.original_hunks.is_empty() && !(d.kind == DiffKind::Deleted && !opts.full && d.original_removed_lines > 40) {
             out.push_str(&format!(
                 "<details>\n<summary>Original {} diff (<code>+{}</code> / <code>-{}</code>)</summary>\n\n```diff\n",
                 lang_name, d.original_added_lines, d.original_removed_lines
@@ -1117,6 +2096,7 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
                         DiffLine::Context(s) => out.push_str(&format!(" {}\n", s)),
                         DiffLine::Added(s) => out.push_str(&format!("+{}\n", s)),
                         DiffLine::Removed(s) => out.push_str(&format!("-{}\n", s)),
+                        DiffLine::Note(s) => out.push_str(&format!(" ~ {}\n", s)),
                     }
                 }
             }
@@ -1126,13 +2106,38 @@ fn render_diffs_markdown(diffs: &[FileDiffReview]) -> String {
     out
 }
 
-fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
-    let orig_label = single_language_label(diffs.iter().map(|d| d.language));
-    let lang_set = collect_unique_languages(diffs.iter().map(|d| d.language));
-    let total_add: usize = diffs.iter().map(|d| d.added_lines).sum();
-    let total_rem: usize = diffs.iter().map(|d| d.removed_lines).sum();
-    let orig_add: usize = diffs.iter().map(|d| d.original_added_lines).sum();
-    let orig_rem: usize = diffs.iter().map(|d| d.original_removed_lines).sum();
+fn render_diffs_html(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
+    let visible: Vec<&FileDiffReview> = diffs
+        .iter()
+        .filter(|d| !(opts.prod_only && d.category == ReviewCategory::Tests))
+        .collect();
+    let orig_label = single_language_label(visible.iter().map(|d| d.language));
+    let lang_set = collect_unique_languages(visible.iter().map(|d| d.language));
+    let mut total_add = 0usize;
+    let mut total_rem = 0usize;
+    let mut orig_add = 0usize;
+    let mut orig_rem = 0usize;
+    let has_tests = visible.iter().any(|d| d.category == ReviewCategory::Tests);
+    let has_deleted = visible.iter().any(|d| d.category == ReviewCategory::Deleted);
+    let has_imports = visible
+        .iter()
+        .any(|d| active_hunks(d, opts).iter().any(|h| h.is_import_only));
+
+    for d in &visible {
+        let (a, r) = active_counts(d, opts);
+        total_add += a;
+        total_rem += r;
+        orig_add += d.original_added_lines;
+        orig_rem += d.original_removed_lines;
+    }
+
+    let pct_pill = match reduction_percent(total_add + total_rem, orig_add + orig_rem) {
+        Some(p) if p > 0 => format!(
+            "<span class=\"pill pill-accent\">-{}% smaller diff</span>",
+            p
+        ),
+        _ => String::new(),
+    };
 
     let mut body = String::new();
     body.push_str(&render_html_topbar(
@@ -1141,62 +2146,132 @@ fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
             "<span class=\"pill\"><strong>{}</strong> file{}</span>\
              <span class=\"pill pill-stat\">Clarity <span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span> {}</span>\
              <span class=\"pill pill-stat\">{} <span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span></span>\
+             {}\
              <span class=\"pill pill-progress\" id=\"review-progress\">0 / {} reviewed</span>",
-            diffs.len(),
-            if diffs.len() == 1 { "" } else { "s" },
+            visible.len(),
+            if visible.len() == 1 { "" } else { "s" },
             total_add,
             total_rem,
             render_diffstat_blocks(total_add, total_rem),
             escape_html(&orig_label),
             orig_add,
             orig_rem,
-            diffs.len()
+            pct_pill,
+            visible.len()
         ),
     ));
-    body.push_str(&render_html_toolbar(&orig_label, "clarity", diffs.len(), &lang_set));
+    body.push_str(&render_html_toolbar(
+        &orig_label,
+        "clarity",
+        visible.len(),
+        &lang_set,
+        has_tests,
+        has_imports,
+        has_deleted,
+    ));
 
-    if diffs.is_empty() {
+    if visible.is_empty() {
         body.push_str("<div class=\"empty-state\">No changed TypeScript, Go, or Rust files found in this diff.</div>\n");
         return wrap_html_doc("Clarity Diff Review", &body, "clarity");
     }
 
-    let has_sidebar = diffs.len() > 1;
+    let has_sidebar = visible.len() > 1;
     body.push_str(&format!(
         "<div class=\"workspace{}\">\n",
         if has_sidebar { " has-sidebar" } else { "" }
     ));
     if has_sidebar {
         body.push_str("<aside class=\"sidebar\" aria-label=\"Changed files\">\n<div class=\"sidebar-title\">Changed files</div>\n<nav class=\"file-nav\">\n");
-        for (idx, d) in diffs.iter().enumerate() {
+        let mut last_cat: Option<ReviewCategory> = None;
+        for (idx, d) in visible.iter().enumerate() {
+            if last_cat != Some(d.category) {
+                last_cat = Some(d.category);
+                body.push_str(&format!(
+                    "<div class=\"nav-group\" data-nav-cat=\"{}\">{}</div>\n",
+                    d.category.slug(),
+                    escape_html(d.category.label())
+                ));
+            }
             let lang_slug = d.language.as_str();
+            let (a, r) = active_counts(d, opts);
             body.push_str(&format!(
-                "<button type=\"button\" class=\"nav-item\" data-nav-file=\"file-{}\" data-lang=\"{}\">\
+                "<button type=\"button\" class=\"nav-item\" data-nav-file=\"file-{}\" data-lang=\"{}\" data-cat=\"{}\">\
                  <span class=\"lang-dot lang-{}\"></span>\
                  <span class=\"nav-path\" title=\"{}\">{}</span>\
                  <span class=\"nav-stats\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span></span>\
                  </button>\n",
                 idx,
                 lang_slug,
+                d.category.slug(),
                 lang_slug,
                 escape_html(&d.display_path),
                 escape_html(&d.display_path),
-                d.added_lines,
-                d.removed_lines
+                a,
+                r
             ));
         }
         body.push_str("</nav>\n</aside>\n");
     }
 
     body.push_str("<main class=\"files\">\n");
-    for (idx, d) in diffs.iter().enumerate() {
+
+    // At-a-Glance Review Digest card for multi-file PRs
+    if visible.len() > 1 {
+        body.push_str("<section class=\"digest-card\" aria-label=\"At-a-glance change summary\">\n");
+        body.push_str("<div class=\"digest-head\"><strong>At-a-Glance Summary</strong><span class=\"digest-sub\">Ordered for review: Domain &rarr; Implementation &rarr; Tests &rarr; Deleted</span></div>\n");
+        body.push_str("<div class=\"digest-rows\">\n");
+        for (idx, d) in visible.iter().enumerate() {
+            let (a, r) = active_counts(d, opts);
+            let sym_html = if let Some(del) = &d.deleted_summary {
+                format!("<span class=\"sym-note\">{}</span>", escape_html(del))
+            } else if d.changed_symbols.is_empty() {
+                "<span class=\"sym-note\">imports / config</span>".to_string()
+            } else {
+                d.changed_symbols
+                    .iter()
+                    .map(|s| format!("<span class=\"sym-chip\">{}</span>", escape_html(s)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            body.push_str(&format!(
+                "<button type=\"button\" class=\"digest-row\" data-nav-file=\"file-{}\" data-cat=\"{}\">\
+                 <span class=\"cat-badge cat-{}\">{}</span>\
+                 <code class=\"digest-path\">{}</code>\
+                 <span class=\"digest-syms\">{}</span>\
+                 <span class=\"digest-stat\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span></span>\
+                 </button>\n",
+                idx,
+                d.category.slug(),
+                d.category.slug(),
+                escape_html(d.category.label()),
+                escape_html(&d.display_path),
+                sym_html,
+                a,
+                r
+            ));
+        }
+        body.push_str("</div>\n</section>\n");
+    }
+
+    for (idx, d) in visible.iter().enumerate() {
         let lang_name = capitalize_lang(d.language);
         let lang_slug = d.language.as_str();
         let kind_label = d.kind.label();
+        let hunks = active_hunks(d, opts);
+        let (a, r) = active_counts(d, opts);
+        let start_collapsed = !opts.full && d.deleted_summary.is_some();
+        let moved_badge = if !opts.full && d.moved_lines > 0 {
+            format!("<span class=\"moved-pill\">~{} moved</span>", d.moved_lines)
+        } else {
+            String::new()
+        };
         body.push_str(&format!(
-            "<section class=\"file\" id=\"file-{}\" data-path=\"{}\" data-lang=\"{}\">\n",
+            "<section class=\"file{}\" id=\"file-{}\" data-path=\"{}\" data-lang=\"{}\" data-cat=\"{}\">\n",
+            if start_collapsed { " is-collapsed" } else { "" },
             idx,
             escape_html(&d.display_path.to_ascii_lowercase()),
-            lang_slug
+            lang_slug,
+            d.category.slug()
         ));
         body.push_str(&format!(
             "<div class=\"file-header\">\
@@ -1207,6 +2282,7 @@ fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
              <code class=\"file-path\" title=\"Click to copy path\">{}</code>\
              <span class=\"stat-clarity\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span> {}</span>\
              <span class=\"stat-original\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span> {}</span>\
+             {}\
              </div>\
              <div class=\"file-actions\">\
              <button type=\"button\" class=\"file-toggle\" data-lang=\"{}\">Show {}</button>\
@@ -1218,12 +2294,13 @@ fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
             lang_slug,
             escape_html(&lang_name),
             escape_html(&d.display_path),
-            d.added_lines,
-            d.removed_lines,
-            render_diffstat_blocks(d.added_lines, d.removed_lines),
+            a,
+            r,
+            render_diffstat_blocks(a, r),
             d.original_added_lines,
             d.original_removed_lines,
             render_diffstat_blocks(d.original_added_lines, d.original_removed_lines),
+            moved_badge,
             escape_html(&lang_name),
             escape_html(&lang_name)
         ));
@@ -1232,9 +2309,10 @@ fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
         // Clarity diff pane
         body.push_str(&format!(
             "<div class=\"pane pane-clarity\"><div class=\"pane-label\"><span>Clarity</span><span class=\"pane-stat\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span></span></div>",
-            d.added_lines, d.removed_lines
+            a, r
         ));
-        render_html_hunks(&mut body, &d.hunks, "No semantic Clarity diff (comments/formatting only).", "clarity");
+        let owned_hunks: Vec<DiffHunk> = hunks.into_iter().cloned().collect();
+        render_html_hunks(&mut body, &owned_hunks, "No semantic Clarity diff (comments/formatting only).", "clarity");
         body.push_str("</div>\n");
 
         // Original language diff pane
@@ -1311,14 +2389,15 @@ fn render_html_hunks(body: &mut String, hunks: &[DiffHunk], empty_msg: &str, lan
         lang
     ));
     for h in hunks {
+        let hunk_kind = if h.is_import_only { "imports" } else { "code" };
         let ctx_html = h
             .context_header
             .as_deref()
             .map(|c| format!(" <span class=\"hunk-ctx\">{}</span>", escape_html(c)))
             .unwrap_or_default();
         body.push_str(&format!(
-            "<tr class=\"hunk-row\"><td class=\"ln ln-hunk\" colspan=\"2\">&#8942;</td><td class=\"hunk-code\" colspan=\"2\">@@ -{},{} +{},{} @@{}</td></tr>",
-            h.old_start, h.old_count, h.new_start, h.new_count, ctx_html
+            "<tr class=\"hunk-row\" data-hunk-kind=\"{}\"><td class=\"ln ln-hunk\" colspan=\"2\">&#8942;</td><td class=\"hunk-code\" colspan=\"2\">@@ -{},{} +{},{} @@{}</td></tr>",
+            hunk_kind, h.old_start, h.old_count, h.new_start, h.new_count, ctx_html
         ));
         let mut old_ln = h.old_start;
         let mut new_ln = h.new_start;
@@ -1326,7 +2405,8 @@ fn render_html_hunks(body: &mut String, hunks: &[DiffHunk], empty_msg: &str, lan
             match line {
                 DiffLine::Context(s) => {
                     body.push_str(&format!(
-                        "<tr class=\"ctx\"><td class=\"ln ln-old\">{}</td><td class=\"ln ln-new\">{}</td><td class=\"sign\"> </td><td class=\"code-cell\">{}</td></tr>",
+                        "<tr class=\"ctx\" data-hunk-kind=\"{}\"><td class=\"ln ln-old\">{}</td><td class=\"ln ln-new\">{}</td><td class=\"sign\"> </td><td class=\"code-cell\">{}</td></tr>",
+                        hunk_kind,
                         old_ln,
                         new_ln,
                         escape_html(s)
@@ -1336,7 +2416,8 @@ fn render_html_hunks(body: &mut String, hunks: &[DiffHunk], empty_msg: &str, lan
                 }
                 DiffLine::Added(s) => {
                     body.push_str(&format!(
-                        "<tr class=\"add\"><td class=\"ln ln-old\"></td><td class=\"ln ln-new\">{}</td><td class=\"sign\">+</td><td class=\"code-cell\">{}</td></tr>",
+                        "<tr class=\"add\" data-hunk-kind=\"{}\"><td class=\"ln ln-old\"></td><td class=\"ln ln-new\">{}</td><td class=\"sign\">+</td><td class=\"code-cell\">{}</td></tr>",
+                        hunk_kind,
                         new_ln,
                         escape_html(s)
                     ));
@@ -1344,11 +2425,19 @@ fn render_html_hunks(body: &mut String, hunks: &[DiffHunk], empty_msg: &str, lan
                 }
                 DiffLine::Removed(s) => {
                     body.push_str(&format!(
-                        "<tr class=\"rem\"><td class=\"ln ln-old\">{}</td><td class=\"ln ln-new\"></td><td class=\"sign\">-</td><td class=\"code-cell\">{}</td></tr>",
+                        "<tr class=\"rem\" data-hunk-kind=\"{}\"><td class=\"ln ln-old\">{}</td><td class=\"ln ln-new\"></td><td class=\"sign\">-</td><td class=\"code-cell\">{}</td></tr>",
+                        hunk_kind,
                         old_ln,
                         escape_html(s)
                     ));
                     old_ln += 1;
+                }
+                DiffLine::Note(s) => {
+                    body.push_str(&format!(
+                        "<tr class=\"note-row\" data-hunk-kind=\"{}\"><td class=\"ln ln-old\"></td><td class=\"ln ln-new\"></td><td class=\"sign\">~</td><td class=\"note-cell\">{}</td></tr>",
+                        hunk_kind,
+                        escape_html(s)
+                    ));
                 }
             }
         }
@@ -1394,6 +2483,9 @@ fn render_html_toolbar(
     active: &str,
     file_count: usize,
     langs: &[SourceLanguage],
+    has_tests: bool,
+    has_imports: bool,
+    has_deleted: bool,
 ) -> String {
     let cls = |v: &str| if v == active { " active" } else { "" };
     let mut lang_filters = String::new();
@@ -1408,6 +2500,20 @@ fn render_html_toolbar(
             ));
         }
         lang_filters.push_str("</div>");
+    }
+    let mut focus_chips = String::new();
+    if has_tests || has_imports || has_deleted {
+        focus_chips.push_str("<div class=\"focus-filters\" role=\"group\" aria-label=\"Review focus filters\">");
+        if has_tests {
+            focus_chips.push_str("<button type=\"button\" class=\"chip\" id=\"toggle-prod-only\" title=\"Hide test and spec files\">Prod only</button>");
+        }
+        if has_imports {
+            focus_chips.push_str("<button type=\"button\" class=\"chip\" id=\"toggle-hide-imports\" title=\"Hide import-only hunks\">Hide imports</button>");
+        }
+        if has_deleted {
+            focus_chips.push_str("<button type=\"button\" class=\"chip\" id=\"toggle-hide-deleted\" title=\"Hide deleted files\">Hide deleted</button>");
+        }
+        focus_chips.push_str("</div>");
     }
     let filter_box = if file_count > 1 {
         "<div class=\"search-wrap\"><input type=\"search\" id=\"file-filter\" placeholder=\"Filter files (/)...\" aria-label=\"Filter files\" /></div>"
@@ -1430,6 +2536,7 @@ fn render_html_toolbar(
          </div>\
          {}\
          {}\
+         {}\
          </div>\
          <div class=\"toolbar-right\">\
          {}\
@@ -1444,6 +2551,7 @@ fn render_html_toolbar(
         cls("split"),
         filter_box,
         lang_filters,
+        focus_chips,
         fold_btn,
         escape_html(orig_label)
     )
@@ -1623,7 +2731,69 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
     border-radius: 8px; padding: 6px 11px; font-size: 0.84rem; width: 200px; outline: none;
   }}
   .search-wrap input:focus {{ border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }}
-  .lang-filters {{ display: inline-flex; gap: 4px; }}
+  .lang-filters, .focus-filters {{ display: inline-flex; gap: 4px; flex-wrap: wrap; }}
+  .nav-group {{
+    font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-muted); padding: 10px 8px 4px; margin-top: 2px;
+  }}
+  .nav-group.hidden {{ display: none; }}
+  .digest-card {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; box-shadow: var(--shadow);
+  }}
+  .digest-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    font-size: 0.85rem;
+  }}
+  .digest-sub {{ font-size: 0.76rem; color: var(--text-muted); }}
+  .digest-rows {{ display: flex; flex-direction: column; }}
+  .digest-row {{
+    appearance: none; border: 0; border-bottom: 1px solid var(--border); background: transparent;
+    width: 100%; text-align: left; font: inherit; color: var(--text); cursor: pointer;
+    display: grid; grid-template-columns: 118px minmax(180px, 1.2fr) minmax(0, 1.5fr) auto;
+    gap: 10px; align-items: center; padding: 7px 14px; font-size: 0.8rem;
+  }}
+  .digest-row:last-child {{ border-bottom: 0; }}
+  .digest-row:hover {{ background: var(--surface-2); }}
+  .digest-row.hidden {{ display: none; }}
+  .digest-path {{
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }}
+  .digest-syms {{ display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }}
+  .sym-chip {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem;
+    padding: 1px 6px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--text);
+  }}
+  .sym-note {{ font-size: 0.75rem; color: var(--text-muted); font-style: italic; }}
+  .digest-stat {{ white-space: nowrap; font-variant-numeric: tabular-nums; }}
+  .cat-badge {{
+    font-size: 0.67rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    padding: 2px 7px; border-radius: 999px; text-align: center; white-space: nowrap;
+  }}
+  .cat-domain {{ background: rgba(168, 85, 247, 0.14); color: #9333ea; }}
+  .cat-impl {{ background: var(--accent-soft); color: var(--accent); }}
+  .cat-tests {{ background: rgba(20, 184, 166, 0.14); color: #0d9488; }}
+  .cat-deleted {{ background: rgba(239, 68, 68, 0.14); color: var(--rem-text); }}
+  .moved-pill {{
+    font-size: 0.72rem; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: rgba(139, 92, 246, 0.14); color: #7c3aed;
+  }}
+  tr.note-row td {{
+    background: rgba(139, 92, 246, 0.08); color: #7c3aed; font-style: italic;
+  }}
+  :root[data-theme="dark"] tr.note-row td, :root[data-theme="dark"] .moved-pill {{ color: #c4b5fd; }}
+  :root[data-theme="dark"] .cat-domain {{ color: #c084fc; }}
+  :root[data-theme="dark"] .cat-tests {{ color: #2dd4bf; }}
+  @media (prefers-color-scheme: dark) {{
+    :root:not([data-theme="light"]) tr.note-row td, :root:not([data-theme="light"]) .moved-pill {{ color: #c4b5fd; }}
+    :root:not([data-theme="light"]) .cat-domain {{ color: #c084fc; }}
+    :root:not([data-theme="light"]) .cat-tests {{ color: #2dd4bf; }}
+  }}
+  tr.note-row .note-cell {{ white-space: pre-wrap; padding: 2px 12px 2px 4px; }}
+  body.hide-imports tr[data-hunk-kind="imports"] {{ display: none; }}
   .chip, .tool-btn {{
     appearance: none; background: var(--surface-2); color: var(--text-muted);
     border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px;
@@ -1873,15 +3043,26 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
   }});
 
   let activeLang = 'all';
+  let prodOnly = false;
+  let hideDeleted = false;
   const applyFilters = () => {{
     const q = (document.getElementById('file-filter')?.value || '').trim().toLowerCase();
+    const visibleCats = new Set();
     document.querySelectorAll('.file').forEach((sec) => {{
+      const cat = sec.dataset.cat || '';
       const matchText = !q || (sec.dataset.path || '').includes(q);
       const matchLang = activeLang === 'all' || sec.dataset.lang === activeLang;
-      const show = matchText && matchLang;
+      const matchProd = !prodOnly || cat !== 'tests';
+      const matchDel = !hideDeleted || cat !== 'deleted';
+      const show = matchText && matchLang && matchProd && matchDel;
       sec.classList.toggle('hidden', !show);
-      const nav = document.querySelector('[data-nav-file="' + sec.id + '"]');
-      if (nav) nav.classList.toggle('hidden', !show);
+      if (show && cat) visibleCats.add(cat);
+      document.querySelectorAll('[data-nav-file="' + sec.id + '"]').forEach((el) => {{
+        el.classList.toggle('hidden', !show);
+      }});
+    }});
+    document.querySelectorAll('.nav-group[data-nav-cat]').forEach((g) => {{
+      g.classList.toggle('hidden', !visibleCats.has(g.dataset.navCat));
     }});
   }};
   const filterInput = document.getElementById('file-filter');
@@ -1893,6 +3074,29 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
       applyFilters();
     }});
   }});
+  const prodBtn = document.getElementById('toggle-prod-only');
+  if (prodBtn) {{
+    prodBtn.addEventListener('click', () => {{
+      prodOnly = !prodOnly;
+      prodBtn.classList.toggle('active', prodOnly);
+      applyFilters();
+    }});
+  }}
+  const hideImportsBtn = document.getElementById('toggle-hide-imports');
+  if (hideImportsBtn) {{
+    hideImportsBtn.addEventListener('click', () => {{
+      const on = document.body.classList.toggle('hide-imports');
+      hideImportsBtn.classList.toggle('active', on);
+    }});
+  }}
+  const hideDeletedBtn = document.getElementById('toggle-hide-deleted');
+  if (hideDeletedBtn) {{
+    hideDeletedBtn.addEventListener('click', () => {{
+      hideDeleted = !hideDeleted;
+      hideDeletedBtn.classList.toggle('active', hideDeleted);
+      applyFilters();
+    }});
+  }}
 
   const foldBtn = document.getElementById('toggle-fold');
   if (foldBtn) {{
@@ -1936,7 +3140,7 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
     if (idx >= 0) focusIdx = idx;
     sec.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
   }};
-  document.querySelectorAll('.nav-item[data-nav-file]').forEach((btn) => {{
+  document.querySelectorAll('.nav-item[data-nav-file], .digest-row[data-nav-file]').forEach((btn) => {{
     btn.addEventListener('click', () => {{
       const sec = document.getElementById(btn.dataset.navFile);
       focusSection(sec);
@@ -1967,7 +3171,7 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
 
   // Lightweight intraline diff + syntax highlighting (zero external dependencies)
   const KW = {{
-    clarity: new Set(['pub','public','fn','record','choice','class','type','const','constant','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','any','like','text','item','in','if','else','match','check','when','where','anything','while','each','from','through','return','succeed','fail','throw','emit','await','wait','var','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field','suite','test','before','after']),
+    clarity: new Set(['pub','public','fn','record','choice','class','type','const','constant','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','any','like','text','item','in','if','else','match','check','when','where','anything','while','each','from','through','return','succeed','fail','throw','emit','await','wait','var','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field','suite','test','before','after','try','catch','finally','expect']),
     rust: new Set(['pub','fn','struct','enum','impl','trait','match','let','mut','const','static','mod','use','if','else','for','in','while','loop','return','break','continue','async','await','where','type','as','ref','move','unsafe','extern','macro_rules','true','false','self','Self']),
     typescript: new Set(['export','import','from','default','interface','type','enum','class','abstract','extends','implements','function','async','await','yield','const','let','var','if','else','for','of','in','while','do','switch','case','break','continue','return','try','catch','finally','throw','new','typeof','instanceof','as','satisfies','readonly','public','private','protected','static','true','false','null','undefined']),
     go: new Set(['package','import','type','struct','interface','func','var','const','if','else','for','range','switch','case','default','select','return','break','continue','defer','go','chan','map','make','append','delete','len','true','false','nil','iota'])

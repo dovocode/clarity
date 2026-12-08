@@ -494,7 +494,7 @@ function helperCheck(flag: boolean): boolean {
     assert!(!code.contains("or fail .profile"), "optional chaining should not become 'or fail':\n{}", code);
     assert!(code.contains("items is not empty and other.length < 5"), "got:\n{}", code);
     assert!(code.contains("return helperCheck(hasA)"), "got:\n{}", code);
-    assert!(code.contains("// on error (err):"), "got:\n{}", code);
+    assert!(code.contains("catch (err) => print(err)"), "got:\n{}", code);
 }
 
 #[test]
@@ -527,7 +527,7 @@ func ProcessOrder(id int64, name string) (string, error) {
     assert!(code.contains("items = []"), "got:\n{}", code);
     assert!(code.contains("counts = {}"), "got:\n{}", code);
     assert!(code.contains("err = ValidateID(id)"), "got:\n{}", code);
-    assert!(code.contains("if err != none {"), "got:\n{}", code);
+    assert!(code.contains("if err != none => fail \"invalid order {id}: {name}\""), "got:\n{}", code);
     assert!(code.contains("fail \"invalid order {id}: {name}\""), "got:\n{}", code);
     assert!(code.contains("label = \"order#{id}:{name}\""), "got:\n{}", code);
 }
@@ -585,7 +585,7 @@ pub fn process_batch(
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("bonus = if sum > 5 {\n        10\n    } else {\n        0\n    }"), "if-else expr must not be treated as let-else:\n{}", code);
+    assert!(code.contains("bonus = if sum > 5 { 10 } else { 0 }"), "if-else expr must be compact 1-line and not let-else:\n{}", code);
     assert!(code.contains("pub record UserId {\n    value: Text\n}"), "got:\n{}", code);
     assert!(code.contains("pub record Marker {}"), "got:\n{}", code);
     assert!(code.contains("// pub interface Repository"), "got:\n{}", code);
@@ -652,13 +652,13 @@ export async function processUsers(
     assert!(code.contains("tags: Set<Text>"), "got:\n{}", code);
     assert!(code.contains("{ role or default \"member\" } ="), "got:\n{}", code);
     assert!(code.contains("[first, second] = [1, 2]"), "got:\n{}", code);
-    assert!(code.contains("if scores is empty {\n        return []\n    }"), "got:\n{}", code);
+    assert!(code.contains("if scores is empty => return []"), "got:\n{}", code);
     assert!(code.contains("scores.map((entry) => entry[1] * 2)"), "got:\n{}", code);
     assert!(!code.contains("= is above"), "arrow function => must not become '= is above':\n{}", code);
     assert!(code.contains("wait for all (["), "got:\n{}", code);
     assert!(code.contains("keys of (all)"), "got:\n{}", code);
     assert!(code.contains("when \"admin\" or \"owner\" => return doubled"), "got:\n{}", code);
-    assert!(code.contains("// finally:"), "got:\n{}", code);
+    assert!(code.contains("finally {"), "got:\n{}", code);
 }
 
 #[test]
@@ -780,7 +780,7 @@ describe("TokenService", () => {
 
     let code = &ts.clarity_code;
     assert!(code.contains("from \"./configs/job.config\" use { jobConfig }"), "got:\n{}", code);
-    assert!(code.contains("// export type { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
+    assert!(code.contains("pub use { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
     assert!(code.contains("pub const statusSchema = z"), "got:\n{}", code);
     assert!(code.contains("pub fn toCustomerInvoices<T>(invoices: T[])"), "got:\n{}", code);
     assert!(code.contains("needs config: ConfigType"), "got:\n{}", code);
@@ -865,9 +865,9 @@ export function fetchToken(): Observable<TokenResponse> {
     let code = &ts.clarity_code;
     assert!(code.contains("pub type ApiRoute<V> = text like \"/api/{V}/{Int}\""), "got:\n{}", code);
     assert!(code.contains("pub record Page<T> {"), "got:\n{}", code);
-    assert!(code.contains("pub fn wrap<T>(item: T) -> Page<T> {"), "got:\n{}", code);
+    assert!(code.contains("pub fn wrap<T>(item: T) -> Page<T> => Page { items: [item], total: 1 }"), "got:\n{}", code);
     assert!(code.contains("-> Observable<TokenResponse> {"), "got:\n{}", code);
-    assert!(code.contains("            (token) => {\n                this.cachedToken = { token, refreshAt: Date.now() + (token.expiresIn - 60) * 1000 }\n            }"), "got:\n{}", code);
+    assert!(code.contains("return requestToken().pipe(tap((token) => {\n        this.cachedToken = { token, refreshAt: Date.now() + (token.expiresIn - 60) * 1000 }\n    }))"), "got:\n{}", code);
     assert!(!code.contains(";"), "got:\n{}", code);
 }
 
@@ -917,7 +917,7 @@ export async function nextStep(
     assert!(code.contains("({ billingState, ...rest }) =>"), "got:\n{}", code);
     assert!(code.contains("if billingState == \"draft\""), "got:\n{}", code);
     assert!(code.contains("loadItems(await fetchAll(names))"), "got:\n{}", code);
-    assert!(code.contains("when \"failed\" => {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
+    assert!(code.contains("when \"failed\" => return if loaded { \"retry\" } else { \"wait\" }"), "got:\n{}", code);
 }
 
 #[test]
@@ -970,12 +970,12 @@ describe("AuthService", () => {
     );
     assert!(!code.contains("or fail"), "TS must never emit Rust 'or fail':\n{}", code);
     assert!(
-        code.contains("expect (httpService.post) to be called (1) times"),
+        code.contains("expect(httpService.post) to be called 1 times"),
         "expect matcher should read cleanly:\n{}",
         code
     );
     assert!(
-        code.contains("expect (defaultVisibleColumns) not to equal ([])"),
+        code.contains("expect(defaultVisibleColumns) not to equal []"),
         "negated expect matcher should read cleanly:\n{}",
         code
     );
@@ -1024,14 +1024,14 @@ pub fn admit_request(
     assert!(rcode.contains("expiresAt: Int"), "got:\n{}", rcode);
     assert!(rcode.contains("probesInFlight: Int"), "got:\n{}", rcode);
     assert!(rcode.contains("fromProvider: Text"), "got:\n{}", rcode);
-    assert!(rcode.contains("if state is open {"), "matches! should become 'is':\n{}", rcode);
+    assert!(rcode.contains("if state is open => fail \"open\""), "matches! should become 'is':\n{}", rcode);
     assert!(rcode.contains("filter((x) => *x > 1)"), "inline closure should translate:\n{}", rcode);
     assert!(rcode.contains("(fetch_probe() or fail).parse() or fail") || rcode.contains("(fetchProbe() or fail).parse() or fail"), "chained ? should parenthesize:\n{}", rcode);
     assert!(rcode.contains("config with { expiresAt: nowMs + probe }"), "struct update should become 'with':\n{}", rcode);
     assert!(rcode.contains("when halfOpen => ok(updated)"), "wildcard struct variant should be compact:\n{}", rcode);
     assert!(rcode.contains("else => {}"), "empty wildcard arm should collapse:\n{}", rcode);
     assert!(rcode.contains("pub fn admitRequest(\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
-    assert!(rcode.contains("Config {\n        expiresAt: nowMs,\n"), "3-field struct literal should wrap:\n{}", rcode);
+    assert!(rcode.contains("succeed Config { expiresAt: nowMs, probesInFlight: active.length as i64, fromProvider: tenant }"), "compact 3-field struct literal should stay 1-line:\n{}", rcode);
 
     let go = migrate_source(
         SourceLanguage::Go,
@@ -1058,6 +1058,80 @@ func Renew(lease Lease, nowSec int64, weight int64, reclaimed []string, active [
     assert!(gcode.contains("base = 500 + (weight / 500) * 150"), "arithmetic spacing:\n{}", gcode);
     assert!(gcode.contains("double = (n: Int) => n * 2"), "Go func closure:\n{}", gcode);
     assert!(gcode.contains("lease with { expiresAt: nowSec + 30, renewals: lease.renewals + 1 }"), "Go struct copy-update folding:\n{}", gcode);
+}
+
+#[test]
+fn fixes_v3_readability_and_real_world_ts_migrator_edge_cases() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export {
+    Logger as TridensLogger,
+    TridensClientOptions,
+} from './client/tridens-client.js';
+
+export type PaymentSyncStep = "import" | "wait" | "done" | "review-legacy";
+export type SyncStepOutcome = PaymentSyncResult['syncStatus'] | 'waiting';
+
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+export function isTerminal(status: string, blocked: string[]): boolean {
+    if (status === "synced" || status === "needs-review") {
+        return true;
+    }
+    return !blocked.includes(status);
+}
+
+@Controller('payment')
+export class PaymentController {
+    constructor(private readonly service: PaymentService) {}
+
+    @Get('issues')
+    async listIssues() {
+        return this.service.listIssues();
+    }
+
+    @Post(':paymentId/retry')
+    async retryPayment(
+        @Param('paymentId', ParseIntPipe) paymentId: number,
+        @Body() requestBody: RetryDto,
+    ) {
+        return this.service.retryPayment(paymentId, requestBody.claimCount);
+    }
+}
+
+export function testHelper(rows: Payment[], criteria: Record<string, unknown>, module: TestingModule) {
+    const adapter = vi.fn<AxiosAdapter>((config) =>
+        Promise.reject(new Error(config.url))
+    );
+    const first = () => rows[0]!;
+    const svc = module.get(PaymentService);
+    const ok = Object.entries(criteria).every(([k, expected]) => {
+        const actual = rows[0][k];
+        if (expected.type === "isNull") {
+            return actual === null || actual === undefined;
+        }
+        return actual === expected;
+    });
+    return { adapter, first, svc, ok };
+}
+"#,
+    );
+    let code = &ts.clarity_code;
+    assert!(code.contains("pub use { Logger as TridensLogger, TridensClientOptions } from \"./client/tridens-client.js\""), "clean multi-line re-export:\n{}", code);
+    assert!(code.contains("pub choice PaymentSyncStep = import | wait | done | reviewLegacy"), "inline tag-only choice without waitVal:\n{}", code);
+    assert!(code.contains("pub type SyncStepOutcome = PaymentSyncResult.syncStatus or \"waiting\""), "indexed access type preserves dot:\n{}", code);
+    assert!(code.contains("fn errorMessage(err: Any) -> Text => if err is Error { err.message } else { String(err) }"), "instanceof ternary + arrow fn:\n{}", code);
+    assert!(code.contains("if status in [\"synced\", \"needs-review\"] => return true"), "repeated == folds to in [...] + guard arrow:\n{}", code);
+    assert!(code.contains("return status not in blocked"), "!xs.includes(k) folds to k not in xs:\n{}", code);
+    assert!(code.contains("async fn listIssues() handling Get('issues') => this.service.listIssues()"), "compact arrow controller method:\n{}", code);
+    assert!(code.contains("async fn retryPayment(paymentId: Int, requestBody: RetryDto) handling Post(':paymentId/retry')"), "NestJS param decorators stripped:\n{}", code);
+    assert!(code.contains("vi.fn<AxiosAdapter>((config) => Promise.reject(new Error(config.url)))"), "generic call + multiline expr arrow:\n{}", code);
+    assert!(code.contains("first = () => rows[0]"), "TS non-null assertion stripped instead of 'not':\n{}", code);
+    assert!(code.contains("svc = module.get(PaymentService)"), "DI module.get preserved:\n{}", code);
+    assert!(code.contains("if expected.type == \"isNull\" => return actual == none"), "arrow body translated + .type preserved + duplicate none collapsed:\n{}", code);
 }
 
 

@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    find_matching_delim, find_plain_assignment, find_top_level, format_action_header,
-    format_list_type, format_match_arm, format_optional_type, format_record_literal, indent_lines,
-    line_number_at, rewrite_rust_common_expr, simplify_clarity_idioms, split_block_statements,
-    split_top_level, strip_c_style_comments,
+    find_matching_delim, find_plain_assignment, find_top_level, format_action_decl,
+    format_action_signature, format_assignment_stmt, format_choice_decl, format_compact_if_expr,
+    format_if_branch_chain, format_list_type, format_match_arm, format_optional_type,
+    format_record_literal, indent_lines, line_number_at, rewrite_rust_common_expr,
+    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name, to_clarity_variant_name,
@@ -442,8 +443,7 @@ impl RustMigrator {
             self.out.push('\n');
         }
         let vis = if is_public { "pub " } else { "" };
-        self.out
-            .push_str(&format!("{}choice {} {{\n", vis, clarity_name));
+        let mut variants: Vec<(String, Vec<(String, String)>)> = Vec::new();
 
         for variant in split_top_level(&rest[lb + 1..rb], ',', true) {
             let v = strip_leading_attrs(variant.trim());
@@ -458,15 +458,13 @@ impl RustMigrator {
                 for f in split_top_level(&v[vlb + 1..vrb], ',', true) {
                     let f = f.trim();
                     if let Some((k, ty)) = f.split_once(':') {
-                        fields.push(format!(
-                            "{}: {}",
+                        fields.push((
                             to_clarity_value_name(k.trim()),
-                            map_rust_type(ty.trim(), &self.ident_map)
+                            map_rust_type(ty.trim(), &self.ident_map),
                         ));
                     }
                 }
-                self.out
-                    .push_str(&format!("    {}({})\n", vname, fields.join(", ")));
+                variants.push((vname, fields));
             } else if let Some(vlp) = v.find('(')
                 && let Some(vrp) = find_matching_delim(v, vlp, b'(', b')')
             {
@@ -483,16 +481,16 @@ impl RustMigrator {
                     } else {
                         format!("field_{}", idx + 1)
                     };
-                    fields.push(format!("{}: {}", fname, map_rust_type(ty, &self.ident_map)));
+                    fields.push((fname, map_rust_type(ty, &self.ident_map)));
                 }
-                self.out
-                    .push_str(&format!("    {}({})\n", vname, fields.join(", ")));
+                variants.push((vname, fields));
             } else {
                 let vname = to_clarity_variant_name(v.split('=').next().unwrap_or(v).trim());
-                self.out.push_str(&format!("    {}\n", vname));
+                variants.push((vname, Vec::new()));
             }
         }
-        self.out.push_str("}\n\n");
+        self.out
+            .push_str(&format_choice_decl(vis, &clarity_name, "", &variants));
         Some(rb + 1)
     }
 
@@ -835,20 +833,22 @@ impl RustMigrator {
         }
         let vis = if is_public { "pub " } else { "" };
         let async_kw = if is_async { "async " } else { "" };
-        let header = format_action_header(
+        let sig = format_action_signature(
             &format!("{}{}fn ", vis, async_kw),
             &clarity_name,
             "",
             &params,
             &ret_clause,
         );
-        self.out.push_str(&header);
-        self.out.push('\n');
-
         let translated =
             self.translate_block(body, &mut local_map, is_fallible, has_return_value, line);
-        self.out.push_str(&indent_lines(&translated, 4));
-        self.out.push_str("}\n\n");
+        self.out.push_str(&format_action_decl(
+            &sig,
+            &translated,
+            !has_return_value,
+            0,
+        ));
+        self.out.push('\n');
 
         let consumed = (rest.len() - cursor.len()) + rb + 1;
         Some(consumed)
@@ -940,9 +940,14 @@ impl RustMigrator {
                     };
 
                     let expr = if starts_with_kw(rhs, "if") {
-                        self.translate_if_chain(rhs, local_map, is_fallible, false, base_line)
-                            .map(|s| s.trim_end().to_string())
-                            .unwrap_or_else(|| self.translate_expr(rhs, local_map))
+                        let candidate = self.translate_expr(rhs, local_map);
+                        if candidate.starts_with("if ") {
+                            candidate
+                        } else {
+                            self.translate_if_chain(rhs, local_map, is_fallible, false, base_line)
+                                .map(|s| s.trim_end().to_string())
+                                .unwrap_or(candidate)
+                        }
                     } else if starts_with_kw(rhs, "match") {
                         self.translate_match(rhs, local_map, is_fallible, false, base_line)
                             .map(|s| s.trim_end().to_string())
@@ -1228,7 +1233,8 @@ impl RustMigrator {
                 let rhs = s[eq + 1..].trim();
                 let target = self.translate_expr(lhs, local_map);
                 let val = self.translate_expr(rhs, local_map);
-                out.push_str(&format!("{} = {}\n", target, val));
+                out.push_str(&format_assignment_stmt(&target, &val));
+                out.push('\n');
                 continue;
             }
 
@@ -1407,7 +1413,7 @@ impl RustMigrator {
         has_tail_return: bool,
         base_line: usize,
     ) -> Option<String> {
-        let mut out = String::new();
+        let mut branches: Vec<(Option<String>, String)> = Vec::new();
         let mut cursor = s.trim();
         let mut first = true;
 
@@ -1418,7 +1424,6 @@ impl RustMigrator {
                 let after_else = after_else.trim_start();
                 if let Some(after_if) = after_else.strip_prefix("if") {
                     cursor = after_if.trim_start();
-                    out.push_str(" else ");
                 } else {
                     let lb = after_else.find('{')?;
                     let rb = find_matching_delim(after_else, lb, b'{', b'}')?;
@@ -1429,14 +1434,11 @@ impl RustMigrator {
                         has_tail_return,
                         base_line,
                     );
-                    out.push_str(" else {\n");
-                    out.push_str(&indent_lines(&inner, 4));
-                    out.push_str("}\n");
-                    return Some(out);
+                    branches.push((None, inner));
+                    return Some(format_if_branch_chain(&branches));
                 }
             } else {
-                out.push('\n');
-                return Some(out);
+                return Some(format_if_branch_chain(&branches));
             }
 
             let lb = find_top_level(cursor, "{")?;
@@ -1449,16 +1451,12 @@ impl RustMigrator {
                 has_tail_return,
                 base_line,
             );
-
-            out.push_str(&format!("if {} {{\n", cond));
-            out.push_str(&indent_lines(&inner, 4));
-            out.push('}');
+            branches.push((Some(cond), inner));
 
             cursor = cursor[rb + 1..].trim_start();
             first = false;
             if cursor.is_empty() {
-                out.push('\n');
-                return Some(out);
+                return Some(format_if_branch_chain(&branches));
             }
         }
     }
@@ -1630,7 +1628,28 @@ impl RustMigrator {
             return self.translate_expr(inner, local_map);
         }
 
-        // Rust closure `[move] |a, b| expr` -> `with (a, b) { expr }`
+        // Compact `if cond { a } else { b }` expression -> single-line when short
+        if let Some(after_if) = s.strip_prefix("if ")
+            && !after_if.trim_start().starts_with("let ")
+            && let Some(lb) = find_top_level(after_if, "{")
+            && let Some(rb) = find_matching_delim(after_if, lb, b'{', b'}')
+        {
+            let rest = after_if[rb + 1..].trim_start();
+            if let Some(after_else) = rest.strip_prefix("else") {
+                let after_else = after_else.trim_start();
+                if after_else.starts_with('{')
+                    && let Some(erb) = find_matching_delim(after_else, 0, b'{', b'}')
+                    && after_else[erb + 1..].trim().is_empty()
+                {
+                    let cond = self.translate_expr(&after_if[..lb], local_map);
+                    let then_e = self.translate_expr(&after_if[lb + 1..rb], local_map);
+                    let else_e = self.translate_expr(&after_else[1..erb], local_map);
+                    return format_compact_if_expr(&cond, &then_e, &else_e);
+                }
+            }
+        }
+
+        // Rust closure `[move] |a, b| expr` -> `(a, b) => expr`
         if let Some(translated) = self.try_translate_rust_closure(s, local_map) {
             return translated;
         }

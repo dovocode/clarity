@@ -3,7 +3,7 @@
 **Clarity** (`.clarity`) is a statically type-safe, readable-at-a-glance programming language that compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies and `#![forbid(unsafe_code)]`.
 
 Design principles:
-- **Scannable at a glance (Balanced Clarity v2).** Use compact, universally recognized symbols for math, comparisons, types, and arrows (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `T?`, `T[]`, `T ! E`, `+=`, `0..n`) and keep plain English where words read cleaner than symbols (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
+- **Scannable at a glance (Balanced Clarity v3).** Use compact, universally recognized symbols for math, comparisons, types, guards, and arrows (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `|`, `T?`, `T[]`, `T ! E`, `+=`, `0..n`) and keep plain English where words read cleaner than symbols (`and`, `or`, `not`, `in`, `not in`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
 - **Single-token `camelCase` values & `PascalCase` types with native target casing.** Identifiers cannot contain spaces. Write `LineItem`, `OrderError`, `totalCents`, and `lookupOrderText`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
 - **Optional mixfix connector slots (`E307`).** Declare `fn applyDiscount(discount: Discount) to (amount: Int)` and call it as `applyDiscount(discount) to (subtotal)`.
 - **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `if` guards with compact `when pat => body` / `else => body` arms across all three targets.
@@ -32,16 +32,15 @@ pub record LineItem {
 
 pub type OrderId = Int
 
+pub choice Status = draft | open | paid | void
+
 pub choice Discount {
     none
     percentage(percent: Int)
     fixed(cents: Int)
 }
 
-pub fn applyTax(amount: Int) -> Int {
-    tax = (amount * 10) / 100
-    return amount + tax
-}
+pub fn applyTax(amount: Int) -> Int => amount + (amount * 10) / 100
 ```
 
 ### Naming Rules & Calls
@@ -70,16 +69,17 @@ pub fn applyTax(amount: Int) -> Int {
   - `value for ("coffee") in (counts)` -> `V?`
   - `counts contains "coffee"` -> `Bool`
   - `keys of (counts)` -> sorted `K[]`
-- Comparisons, logic & arithmetic:
-  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (plus `is empty`, `is not empty`, `contains`)
+- Comparisons, membership & arithmetic:
+  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (plus `is empty`, `is not empty`, `contains`, `x in xs`, `x not in xs`, `code in 200..300`, `n in 1..=10`)
   - State checks: `r is ok`, `r is error`, `opt is some`, `opt is none`
   - Logic: `and`, `or`, `not` (never `&&`, `||`, `!`)
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
 - Lambdas:
   - `(x) => x * 2`, `(x: Int) => x * 2`, `() => 42`, `(x) => { ... }`
 - Loops & conditionals:
-  - `if cond { ... } else if cond2 { ... } else { ... }`
-  - `tier = if total >= 3000 { "priority" } else { "standard" }`
+  - Single-line guards: `if items is empty => fail "empty"`, `else => succeed total`
+  - Blocks: `if cond { ... } else if cond2 { ... } else { ... }`
+  - Conditional expressions: `tier = if total >= 3000 { "priority" } else { "standard" }` (or `if urgent => 100 else 500`)
   - `for item in items { ... }`, `for key, val in map { ... }`
   - `for i in 0..10 { ... }` (exclusive), `for i in 0..=5 { ... }` (inclusive)
   - `while cond { ... }`, `break`, `continue`

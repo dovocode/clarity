@@ -66,6 +66,7 @@ pub enum TokenKind {
     GtEq,
     Arrow,
     FatArrow,
+    Pipe,
     Question,
     Bang,
     Plus,
@@ -347,6 +348,10 @@ impl<'a> Lexer<'a> {
                         "Unexpected '||' operator",
                         "Use 'or' for logical disjunction",
                     );
+                }
+                b'|' => {
+                    self.pos += 1;
+                    tokens.push(self.tok(TokenKind::Pipe, start, self.pos, newline_before));
                 }
                 b'"' => {
                     if let Some(t) = self.lex_string_start(newline_before) {

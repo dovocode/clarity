@@ -86,7 +86,8 @@ async fn main() {
 
 ## Key Features
 
-- **Readable-at-a-Glance Balanced Syntax**: Compact declarations (`pub`, `fn`, `async fn`, `stream fn`, `var`), scannable symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `+=`, `0..n`, `0..=n`), compact types (`Int`, `Float`, `Bool`, `Text`, `Void`, `T?`, `T[]`, `Map<K, V>`, `Set<T>`, `Stream<T>`, `T ! E`, `fn(A) -> B`), and plain-English clarity where words read best (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
+- **Readable-at-a-Glance Balanced Syntax**: Compact declarations (`pub`, `fn`, `async fn`, `stream fn`, `var`), single-line guards (`if cond => fail ...`), expression-bodied functions (`fn double(n: Int) -> Int => n * 2`), inline choices (`pub choice Status = draft | open | paid`), membership & range checks (`status in ["open", "paid"]`, `code in 200..300`, `key not in blocked`), scannable symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `+=`, `0..n`, `0..=n`), compact types (`Int`, `Float`, `Bool`, `Text`, `Void`, `T?`, `T[]`, `Map<K, V>`, `Set<T>`, `Stream<T>`, `T ! E`, `fn(A) -> B`), and plain-English clarity where words read best (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
+- **Low-Noise Semantic PR Diffs (`clarity diff`)**: Patience-anchored diffing, move-aware block folding (collapses reordered blocks and isolates 1-line edits), automatic deleted-file semantic summaries, zero-context import hunks, review-first file ordering (`Domain & Types` -> `Implementation` -> `Tests` -> `Deleted`), an At-a-Glance changed-symbol digest, and `--prod-only`, `--no-imports`, and `--full` focus flags.
 - **Automatic Target-Idiomatic Casing**: One canonical single-token name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
 - **Deep Pattern Matching**: Tabular `match` arms (`when pat if guard => body`, `else => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
 - **Flat, Panic-Free Error Handling**: `succeed`, `fail`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
@@ -106,7 +107,9 @@ cargo run -- migrate ./my-rust-crate --from rust --out ./my-clarity-crate
 
 # Review TypeScript, Go, or Rust code and Git diffs in Clarity syntax
 cargo run -- diff                          # working tree diff in Clarity syntax
-cargo run -- diff main...HEAD              # PR/branch diff in Clarity syntax
+cargo run -- diff main...HEAD              # PR/branch diff (review-ordered, move-folded, deleted-summarized)
+cargo run -- diff main...HEAD --prod-only --no-imports  # focus only on production logic changes
+cargo run -- diff main...HEAD --full       # raw uncollapsed Clarity diff
 cargo run -- diff --staged --format html --out review.html
 cargo run -- diff old.rs new.rs            # compare two files (or use with `git difftool -y -x 'clarity diff'`)
 cargo run -- review src/pricing.ts --side-by-side

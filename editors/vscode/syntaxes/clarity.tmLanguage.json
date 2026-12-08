@@ -137,7 +137,7 @@
         },
         {
           "name": "keyword.control.clarity",
-          "match": "\\b(?:if|else|match|check|when|where|while|break|continue|return|succeed|fail|throw|emit|await|wait|ignore|returning|emitting|through|via)\\b"
+          "match": "\\b(?:if|else|match|check|when|where|while|break|continue|return|succeed|fail|throw|emit|await|wait|ignore|returning|emitting|through|via|try|catch|finally|expect)\\b"
         }
       ]
     },
@@ -145,11 +145,11 @@
       "patterns": [
         {
           "name": "keyword.operator.word.clarity",
-          "match": "\\b(?:is\\s+not\\s+empty|is\\s+empty|is\\s+at\\s+least|is\\s+at\\s+most|is\\s+above|is\\s+below|is\\s+not|is\\s+ok|is\\s+error|is\\s+some|is\\s+none|is|contains|and|or|not)\\b"
+          "match": "\\b(?:is\\s+not\\s+empty|is\\s+empty|is\\s+at\\s+least|is\\s+at\\s+most|is\\s+above|is\\s+below|is\\s+not|is\\s+ok|is\\s+error|is\\s+some|is\\s+none|not\\s+in|is|contains|and|or|not|in)\\b"
         },
         {
           "name": "keyword.operator.comparison.clarity",
-          "match": "==|!=|<=|>=|<|>|->|=>|\\.\\.=|\\.\\.|\\?|!"
+          "match": "==|!=|<=|>=|<|>|->|=>|\\.\\.=|\\.\\.|\\||\\?|!"
         },
         {
           "name": "keyword.operator.assignment.clarity",

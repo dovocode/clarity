@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -53,7 +53,7 @@ fn print_usage() {
 USAGE:\n  \
   clarity init    <dir>\n  \
   clarity migrate <path> [--from ts|go|rust|auto] [--out <dir>] [--entry <file>] [--dry-run] [--verify] [--report]\n  \
-  clarity diff    [<range> | <old-file> <new-file>] [--staged] [--repo <dir>] [--from ts|go|rust] [--format text|markdown|html] [--out <file>] [--context <n>]\n  \
+  clarity diff    [<range> | <old-file> <new-file>] [--staged] [--repo <dir>] [--from ts|go|rust] [--format text|markdown|html] [--out <file>] [--context <n>] [--prod-only] [--no-imports] [--full]\n  \
   clarity review  <path|-> [--from ts|go|rust|auto] [--side-by-side] [--format text|markdown|html] [--out <file>] [--no-color]\n  \
   clarity lsp\n  \
   clarity check   <path> [--target ts|go|rust|all] [--clarity-only]\n  \
@@ -110,9 +110,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Failed to write clarity.toml: {}", e))?;
 
     let starter = r#"fn greet(name: Text) -> Text ! Text {
-    if name is empty {
-        fail "Name cannot be empty"
-    }
+    if name is empty => fail "Name cannot be empty"
     succeed "Hello, {name}!"
 }
 
@@ -336,6 +334,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             }
             "--color" => explicit_color = Some(true),
             "--no-color" => explicit_color = Some(false),
+            "--full" => options.full = true,
+            "--prod-only" | "--no-tests" => options.prod_only = true,
+            "--no-imports" | "--hide-imports" => options.hide_imports = true,
             arg if arg.starts_with('-') => {
                 return Err(format!("Unknown option '{}'", arg));
             }
@@ -375,7 +376,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Failed to write '{}': {}", out.display(), e))?;
         println!("Wrote Clarity diff -> {}", out.display());
     } else {
-        print!("{}", rendered);
+        let _ = io::stdout().write_all(rendered.as_bytes());
     }
     Ok(())
 }
@@ -426,6 +427,9 @@ fn cmd_review(args: &[String]) -> Result<(), String> {
             "--side-by-side" | "-s" => {
                 options.side_by_side = true;
             }
+            "--full" => options.full = true,
+            "--prod-only" | "--no-tests" => options.prod_only = true,
+            "--no-imports" | "--hide-imports" => options.hide_imports = true,
             "--diff" | "-d" => {
                 diff_mode = true;
                 if let Some(next) = args.get(i + 1)
@@ -532,7 +536,7 @@ fn cmd_review(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Failed to write '{}': {}", out.display(), e))?;
         println!("Wrote Clarity review -> {}", out.display());
     } else {
-        print!("{}", rendered);
+        let _ = io::stdout().write_all(rendered.as_bytes());
     }
 
     Ok(())

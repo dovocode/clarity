@@ -1363,3 +1363,65 @@ public to refreshLease (
         "E110",
     );
 }
+
+#[test]
+fn compiles_clarity_v3_compact_guards_arrow_fns_inline_choices_and_in_operators() {
+    let src = r#"
+pub choice SyncStatus = pending | synced | failed | needsReview
+
+pub record JobItem {
+    id: Text
+    type: Text
+    retries: Int
+}
+
+pub fn double(n: Int) -> Int => n * 2
+
+pub fn classify(status: Text, blocked: Text[]) -> Text ! Text {
+    if status is empty => fail "status is required"
+    if status in ["synced", "needsReview"] => succeed "done"
+    if status not in blocked => succeed "ready"
+    else => succeed "blocked"
+}
+
+pub fn checkChoice(step: SyncStatus) -> Int {
+    match step {
+        when synced | needsReview => return 1
+        else => return 0
+    }
+}
+
+pub fn pickDelay(urgent: Bool) -> Int => if urgent => 100 else 500
+"#;
+    let (_, checked) = compile_source("v3compact", src, &Target::all())
+        .expect("v3 compact syntax compiles across all targets");
+
+    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
+    let ts_file = ts
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("src/v3compact.ts"))
+        .expect("ts file");
+    assert!(ts_file.content.contains("export function double(n: number): number"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("return (n * 2);"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("clarityContainsList([\"synced\", \"needsReview\"], status)"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("!(clarityContainsList(blocked, status))"), "got:\n{}", ts_file.content);
+
+    let go = codegen::generate_for_target(&checked, Target::Go);
+    let go_file = go
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("v3compact.go"))
+        .expect("go file");
+    assert!(go_file.content.contains("func Double(n int64) int64"), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("func PickDelay(urgent bool) int64"), "got:\n{}", go_file.content);
+
+    let rs = codegen::generate_for_target(&checked, Target::Rust);
+    let rs_file = rs
+        .files
+        .iter()
+        .find(|f| f.content.contains("pub fn double"))
+        .expect("rs file");
+    assert!(rs_file.content.contains("pub enum SyncStatus"), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("pub fn pick_delay(urgent: bool) -> i64"), "got:\n{}", rs_file.content);
+}

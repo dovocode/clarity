@@ -16,9 +16,7 @@ pub choice BillingError {
 }
 
 pub fn calculateSubtotal(items: LineItem[]) -> Int ! BillingError {
-    if items is empty {
-        fail BillingError.emptyOrder
-    }
+    if items is empty => fail BillingError.emptyOrder
     var total = 0
     for item in items {
         total += item.cents * item.quantity
@@ -44,10 +42,7 @@ pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError 
     }
 }
 
-pub fn applyTax(amount: Int) -> Int {
-    tax = (amount * 10) / 100
-    return amount + tax
-}
+pub fn applyTax(amount: Int) -> Int => amount + (amount * 10) / 100
 
 pub fn describeError(err: BillingError) -> Text {
     match err {

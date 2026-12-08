@@ -5,12 +5,14 @@ use std::collections::{HashMap, HashSet};
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
     detect_mutated_vars, find_matching_delim, find_plain_assignment, find_top_level,
-    format_action_header, format_list_type, format_match_arm, format_optional_type, indent_lines,
-    line_number_at, rewrite_common_expr, simplify_clarity_idioms, split_block_statements,
-    split_top_level, strip_c_style_comments,
+    format_action_decl, format_action_signature, format_assignment_stmt, format_choice_decl,
+    format_compact_if_expr, format_if_branch_chain, format_list_type, format_match_arm,
+    format_optional_type, format_record_literal, indent_lines, line_number_at, rewrite_common_expr,
+    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
 };
 use crate::migrate::naming::{
-    to_clarity_action_name, to_clarity_type_name, to_clarity_value_name, to_clarity_variant_name,
+    to_clarity_action_name, to_clarity_member_name, to_clarity_type_name, to_clarity_value_name,
+    to_clarity_variant_name,
 };
 
 struct TsMigrator {
@@ -118,7 +120,8 @@ impl TsMigrator {
                 {
                     let end = find_stmt_end(rest);
                     let stmt = rest[..end].trim().trim_end_matches(';').trim();
-                    self.out.push_str(&format!("// {}\n", stmt));
+                    self.out.push_str(&format_ts_reexport(stmt));
+                    self.out.push('\n');
                     pos += end;
                     continue;
                 }
@@ -509,13 +512,12 @@ impl TsMigrator {
                 .iter()
                 .all(|v| (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
             {
+                let variants: Vec<(String, Vec<(String, String)>)> = variants_raw
+                    .into_iter()
+                    .map(|v| (to_clarity_variant_name(&unquote_js(v)), Vec::new()))
+                    .collect();
                 self.out
-                    .push_str(&format!("{}choice {} {{\n", vis, clarity_name));
-                for v in variants_raw {
-                    let vname = to_clarity_variant_name(&unquote_js(v));
-                    self.out.push_str(&format!("    {}\n", vname));
-                }
-                self.out.push_str("}\n\n");
+                    .push_str(&format_choice_decl(vis, &clarity_name, &gp, &variants));
                 return;
             }
 
@@ -624,18 +626,19 @@ impl TsMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
+        let variants: Vec<(String, Vec<(String, String)>)> = rest[open + 1..close]
+            .split(',')
+            .filter_map(|item| {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let vname = trimmed.split('=').next().unwrap_or(trimmed).trim();
+                Some((to_clarity_variant_name(vname), Vec::new()))
+            })
+            .collect();
         self.out
-            .push_str(&format!("{}choice {} {{\n", vis, clarity_name));
-        for item in rest[open + 1..close].split(',') {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let vname = trimmed.split('=').next().unwrap_or(trimmed).trim();
-            self.out
-                .push_str(&format!("    {}\n", to_clarity_variant_name(vname)));
-        }
-        self.out.push_str("}\n\n");
+            .push_str(&format_choice_decl(vis, &clarity_name, "", &variants));
         Some(close + 1)
     }
 
@@ -772,18 +775,21 @@ impl TsMigrator {
                     let ret_clause = ret_raw
                         .map(|r| map_ts_return_type(r, is_async, false, &self.ident_map))
                         .unwrap_or_default();
-                    let header = format_action_header(
+                    let sig = format_action_signature(
                         &format!("{}fn ", async_kw),
                         &mname,
                         "",
                         &params_clarity,
                         &format!("{}{}", ret_clause, handling),
                     );
-                    self.out.push_str(&indent_lines(&header, 4));
                     let translated_body =
                         self.translate_block(mbody, &mut local_map, false, false, None, line);
-                    self.out.push_str(&indent_lines(&translated_body, 8));
-                    self.out.push_str("    }\n");
+                    self.out.push_str(&format_action_decl(
+                        &sig,
+                        &translated_body,
+                        ret_clause.is_empty(),
+                        4,
+                    ));
                     pos += mod_offset + rb + 1;
                     continue;
                 }
@@ -1016,9 +1022,14 @@ impl TsMigrator {
         let ret_clause = ret_raw
             .map(|r| map_ts_return_type(r, is_async, is_generator, &sig_ident_map))
             .unwrap_or_default();
-        let ret_record_hint = ret_raw
-            .map(|r| map_ts_type(r, &sig_ident_map))
-            .filter(|t| self.known_records.contains(t));
+        let ret_record_hint = ret_raw.map(|r| map_ts_type(r, &sig_ident_map)).and_then(|t| {
+            let base = t.split('<').next().unwrap_or(&t).trim().to_string();
+            if self.known_records.contains(&base) {
+                Some(base)
+            } else {
+                None
+            }
+        });
 
         let vis = if is_public { "pub " } else { "" };
         let prefix = if is_generator {
@@ -1033,16 +1044,13 @@ impl TsMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let header = format_action_header(
+        let sig = format_action_signature(
             &format!("{}{}", vis, prefix),
             &clarity_name,
             &gp,
             &params_clarity,
             &ret_clause,
         );
-        self.out.push_str(&header);
-        self.out.push('\n');
-
         let translated = self.translate_block(
             body,
             &mut local_map,
@@ -1051,8 +1059,13 @@ impl TsMigrator {
             ret_record_hint.as_deref(),
             line,
         );
-        self.out.push_str(&indent_lines(&translated, 4));
-        self.out.push_str("}\n\n");
+        self.out.push_str(&format_action_decl(
+            &sig,
+            &translated,
+            ret_clause.is_empty() && !is_generator,
+            0,
+        ));
+        self.out.push('\n');
     }
 
     fn translate_params(&self, params_raw: &str) -> (Vec<(String, String)>, HashMap<String, String>) {
@@ -1067,7 +1080,21 @@ impl TsMigrator {
         let mut local_map = base_map.clone();
         let mut params = Vec::new();
         for p in split_top_level(params_raw, ',', true) {
-            let p = p.trim();
+            let mut p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            // Strip leading NestJS/TS parameter decorators like `@Param('id', ParseIntPipe)` or `@Body()`
+            while p.starts_with('@') {
+                let (_, consumed) = parse_ts_decorator(p);
+                p = p[consumed..].trim_start();
+            }
+            // Strip parameter modifiers (`readonly`, `private`, `public`, `protected`)
+            for kw in ["readonly ", "private ", "public ", "protected "] {
+                if let Some(rest) = p.strip_prefix(kw) {
+                    p = rest.trim_start();
+                }
+            }
             if p.is_empty() {
                 continue;
             }
@@ -1223,7 +1250,15 @@ impl TsMigrator {
                     let expr = self.translate_expr(rhs, local_map, rec_hint);
                     local_map.insert(raw_var.to_string(), cname.clone());
                     let mut_kw = if is_mut { "var " } else { "" };
-                    if let Some(ty) = ty_ann {
+                    let redundant_ty = ty_ann.as_deref().is_some_and(|ty| {
+                        expr.starts_with(&format!("{} {{", ty))
+                            || (ty == "Int" && expr.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+                            || (ty == "Bool" && matches!(expr.as_str(), "true" | "false"))
+                            || (ty == "Text" && expr.starts_with('"') && expr.ends_with('"'))
+                    });
+                    if let Some(ty) = ty_ann
+                        && !redundant_ty
+                    {
                         out.push_str(&format!("{}{}: {} = {}\n", mut_kw, cname, ty, expr));
                     } else {
                         out.push_str(&format!("{}{} = {}\n", mut_kw, cname, expr));
@@ -1484,7 +1519,8 @@ impl TsMigrator {
                 let rhs = s[eq + 1..].trim();
                 let target = self.translate_expr(lhs, local_map, None);
                 let val = self.translate_expr(rhs, local_map, None);
-                out.push_str(&format!("{} = {}\n", target, val));
+                out.push_str(&format_assignment_stmt(&target, &val));
+                out.push('\n');
                 continue;
             }
 
@@ -1506,7 +1542,7 @@ impl TsMigrator {
         ret_record_hint: Option<&str>,
         base_line: usize,
     ) -> Option<String> {
-        let mut out = String::new();
+        let mut branches: Vec<(Option<String>, String)> = Vec::new();
         let mut cursor = s.trim();
         let mut first = true;
 
@@ -1517,33 +1553,38 @@ impl TsMigrator {
                 let after_else = after_else.trim_start();
                 if let Some(after_if) = after_else.strip_prefix("if") {
                     cursor = after_if.trim_start();
-                    out.push_str(" else ");
                 } else {
-                    let lb = after_else.find('{')?;
-                    let rb = find_matching_delim(after_else, lb, b'{', b'}')?;
-                    let inner = self.translate_block(
-                        &after_else[lb + 1..rb],
-                        local_map,
-                        is_generator,
-                        is_fallible,
-                        ret_record_hint,
-                        base_line,
-                    );
-                    out.push_str(" else {\n");
-                    out.push_str(&indent_lines(&inner, 4));
-                    out.push_str("}\n");
-                    return Some(out);
+                    let inner = if after_else.starts_with('{') {
+                        let rb = find_matching_delim(after_else, 0, b'{', b'}')?;
+                        self.translate_block(
+                            &after_else[1..rb],
+                            local_map,
+                            is_generator,
+                            is_fallible,
+                            ret_record_hint,
+                            base_line,
+                        )
+                    } else {
+                        self.translate_block(
+                            after_else,
+                            local_map,
+                            is_generator,
+                            is_fallible,
+                            ret_record_hint,
+                            base_line,
+                        )
+                    };
+                    branches.push((None, inner));
+                    return Some(format_if_branch_chain(&branches));
                 }
             } else {
-                out.push('\n');
-                return Some(out);
+                return Some(format_if_branch_chain(&branches));
             }
 
             let lp = cursor.find('(')?;
             let rp = find_matching_delim(cursor, lp, b'(', b')')?;
             let cond = self.translate_expr(&cursor[lp + 1..rp], local_map, None);
             let after_cond = cursor[rp + 1..].trim_start();
-            // Braceless single-statement `if (cond) return x;`
             if !after_cond.starts_with('{') {
                 let inner = self.translate_block(
                     after_cond,
@@ -1553,10 +1594,8 @@ impl TsMigrator {
                     ret_record_hint,
                     base_line,
                 );
-                out.push_str(&format!("if {} {{\n", cond));
-                out.push_str(&indent_lines(&inner, 4));
-                out.push_str("}\n");
-                return Some(out);
+                branches.push((Some(cond), inner));
+                return Some(format_if_branch_chain(&branches));
             }
             let lb = after_cond.find('{')?;
             let rb = find_matching_delim(after_cond, lb, b'{', b'}')?;
@@ -1568,16 +1607,12 @@ impl TsMigrator {
                 ret_record_hint,
                 base_line,
             );
-
-            out.push_str(&format!("if {} {{\n", cond));
-            out.push_str(&indent_lines(&inner, 4));
-            out.push('}');
+            branches.push((Some(cond), inner));
 
             cursor = after_cond[rb + 1..].trim_start();
             first = false;
             if cursor.is_empty() {
-                out.push('\n');
-                return Some(out);
+                return Some(format_if_branch_chain(&branches));
             }
         }
     }
@@ -1798,10 +1833,17 @@ impl TsMigrator {
             return String::new();
         }
 
+        // Collapse line-broken optional chaining `(...)\n  ?.prop` and method chains before translating
+        let owned_collapsed;
+        if s.contains('\n') && (s.contains("?.") || s.contains(" as ")) {
+            owned_collapsed = collapse_multiline_chain_noise(s);
+            s = owned_collapsed.trim();
+        }
+
         // Strip trailing TS `as const`, `as Type`, `satisfies Type` at top level
         if let Some(pos) = find_top_level(s, " as ") {
             let after = s[pos + 4..].trim();
-            if !after.contains(' ') || after == "const" || after.starts_with('{') {
+            if !after.contains('?') && !after.contains("&&") && !after.contains("||") {
                 s = s[..pos].trim();
             }
         }
@@ -1823,18 +1865,20 @@ impl TsMigrator {
             return translated;
         }
 
-        // `Promise.all(x)` / `Promise.allSettled(x)` / `Promise.race(x)`
-        if let Some(rest) = s
-            .strip_prefix("Promise.all(")
-            .or_else(|| s.strip_prefix("Promise.allSettled("))
-            && let Some(inner) = rest.strip_suffix(')')
-        {
-            return format!(
-                "wait for all ({})",
-                self.translate_expr(inner.trim(), local_map, None)
-            );
+        // `Promise.all(x)` / `Promise.allSettled(x)` / `Promise.race(x)` (only when whole expr is the call!)
+        for prefix in ["Promise.all(", "Promise.allSettled("] {
+            if let Some(rest) = s.strip_prefix(prefix)
+                && find_matching_delim(s, prefix.len() - 1, b'(', b')') == Some(s.len() - 1)
+                && let Some(inner) = rest.strip_suffix(')')
+            {
+                return format!(
+                    "wait for all ({})",
+                    self.translate_expr(inner.trim(), local_map, None)
+                );
+            }
         }
         if let Some(rest) = s.strip_prefix("Promise.race(")
+            && find_matching_delim(s, "Promise.race(".len() - 1, b'(', b')') == Some(s.len() - 1)
             && let Some(inner) = rest.strip_suffix(')')
         {
             return format!(
@@ -1843,13 +1887,14 @@ impl TsMigrator {
             );
         }
 
-        // `Object.keys(x)` / `Object.values(x)` / `Object.entries(x)`
+        // `Object.keys(x)` / `Object.values(x)` / `Object.entries(x)` (only when whole expr is the call!)
         for (prefix, label) in [
             ("Object.keys(", "keys of"),
             ("Object.values(", "values of"),
             ("Object.entries(", "entries of"),
         ] {
             if let Some(rest) = s.strip_prefix(prefix)
+                && find_matching_delim(s, prefix.len() - 1, b'(', b')') == Some(s.len() - 1)
                 && let Some(inner) = rest.strip_suffix(')')
             {
                 return format!(
@@ -1885,11 +1930,33 @@ impl TsMigrator {
             }
         }
 
-        // `x instanceof Foo` -> `x is Foo`
+        // Ternary `cond ? a : b` -> `if cond { a } else { b }`
+        // Checked BEFORE `instanceof`, `&&`, and array/object helpers so
+        // `error instanceof Error ? error.message : String(error)` splits cleanly first.
+        if let Some(q) = find_top_level(s, "?")
+            && s.as_bytes().get(q + 1) != Some(&b'?')
+            && s.as_bytes().get(q + 1) != Some(&b'.')
+        {
+            let rest_after_q = &s[q + 1..];
+            if let Some(c) = find_top_level(rest_after_q, ":") {
+                let cond = self.translate_expr(&s[..q], local_map, None);
+                let then_e = self.translate_expr(&rest_after_q[..c], local_map, record_hint);
+                let else_e = self.translate_expr(&rest_after_q[c + 1..], local_map, record_hint);
+                return format_compact_if_expr(&cond, &then_e, &else_e);
+            }
+        }
+
+        // `x instanceof Foo` -> `x is Foo` (only when RHS is a pure type, not part of `&&`/`||` chain)
         if let Some(pos) = find_top_level(s, " instanceof ") {
-            let lhs = self.translate_expr(&s[..pos], local_map, None);
-            let rhs = map_ts_type(s[pos + " instanceof ".len()..].trim(), local_map);
-            return format!("{} is {}", lhs, rhs);
+            let rhs_raw = s[pos + " instanceof ".len()..].trim();
+            if find_top_level(rhs_raw, "&&").is_none()
+                && find_top_level(rhs_raw, "||").is_none()
+                && find_top_level(rhs_raw, "?").is_none()
+            {
+                let lhs = self.translate_expr(&s[..pos], local_map, None);
+                let rhs = map_ts_type(rhs_raw, local_map);
+                return format!("{} is {}", lhs, rhs);
+            }
         }
 
         // Array literal `[a, b, ...]` -> recursively translate elements (including objects & arrows)
@@ -1898,7 +1965,6 @@ impl TsMigrator {
             && find_matching_delim(s, 0, b'[', b']') == Some(s.len() - 1)
         {
             let inner = &s[1..s.len() - 1];
-            let multiline = s.contains('\n');
             let mut elems = Vec::new();
             for item in split_top_level(inner, ',', false) {
                 let item = item.trim();
@@ -1914,30 +1980,34 @@ impl TsMigrator {
             if elems.is_empty() {
                 return "[]".to_string();
             }
-            if multiline {
-                return format!("[\n{}\n]", elems.join(",\n"));
+            let has_nl = elems.iter().any(|e| e.contains('\n'));
+            let single = format!("[{}]", elems.join(", "));
+            if !has_nl && elems.len() <= 4 && single.len() <= 96 {
+                return single;
             }
-            return format!("[{}]", elems.join(", "));
+            if s.contains('\n') || has_nl || single.len() > 96 {
+                return format!("[\n{},\n]", elems.join(",\n"));
+            }
+            return single;
         }
 
-        // Object literal `{ title, cents: 100 }` (with optional record hint -> `Line Item { ... }`)
+        // Object literal `{ title, cents: 100 }` (with optional record hint -> `LineItem { ... }`)
         if s.starts_with('{')
             && s.ends_with('}')
             && find_matching_delim(s, 0, b'{', b'}') == Some(s.len() - 1)
             && looks_like_ts_object_literal(&s[1..s.len() - 1])
         {
             let inner = &s[1..s.len() - 1];
-            let multiline = s.contains('\n');
-            let mut fields = Vec::new();
+            let mut fields: Vec<(Option<String>, String)> = Vec::new();
             for pair in split_top_level(inner, ',', false) {
                 let pair = pair.trim();
                 if pair.is_empty() {
                     continue;
                 }
                 if pair.starts_with("...") {
-                    fields.push(format!(
-                        "...{}",
-                        self.translate_expr(pair[3..].trim(), local_map, None)
+                    fields.push((
+                        None,
+                        format!("...{}", self.translate_expr(pair[3..].trim(), local_map, None)),
                     ));
                 } else if let Some((k, v)) = split_colon_top_level(pair) {
                     let k_trim = k.trim();
@@ -1947,39 +2017,38 @@ impl TsMigrator {
                     {
                         self.translate_expr(k_trim, local_map, None)
                     } else {
-                        to_clarity_value_name(k_trim)
+                        to_clarity_member_name(k_trim)
                     };
-                    fields.push(format!(
-                        "{}: {}",
-                        formatted_key,
-                        self.translate_expr(v.trim(), local_map, None)
-                    ));
+                    let val = self.translate_expr(v.trim(), local_map, None);
+                    fields.push((Some(formatted_key), val));
                 } else {
-                    fields.push(self.translate_expr(pair, local_map, None));
+                    fields.push((None, self.translate_expr(pair, local_map, None)));
                 }
             }
-            let prefix = record_hint.map(|r| format!("{} ", r)).unwrap_or_default();
+            if let Some(rec) = record_hint {
+                return format_record_literal(rec, &fields);
+            }
             if fields.is_empty() {
-                return format!("{}{{}}", prefix);
+                return "{}".to_string();
             }
-            if multiline {
-                return format!("{}{{\n{}\n}}", prefix, fields.join(",\n"));
+            let rendered: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| match k {
+                    Some(key) if key == v => key.clone(),
+                    Some(key) => format!("{}: {}", key, v),
+                    None => v.clone(),
+                })
+                .collect();
+            let has_nl = rendered.iter().any(|f| f.contains('\n'));
+            let single = format!("{{ {} }}", rendered.join(", "));
+            let keep_inline = !has_nl
+                && ((rendered.len() <= 3 && single.len() <= 104)
+                    || (rendered.len() == 4 && single.len() <= 108)
+                    || (!s.contains('\n') && single.len() <= 118));
+            if !keep_inline {
+                return format!("{{\n{},\n}}", rendered.join(",\n"));
             }
-            return format!("{}{{ {} }}", prefix, fields.join(", "));
-        }
-
-        // Ternary `cond ? a : b` -> `if cond { a } else { b }`
-        if let Some(q) = find_top_level(s, "?")
-            && s.as_bytes().get(q + 1) != Some(&b'?')
-            && s.as_bytes().get(q + 1) != Some(&b'.')
-        {
-            let rest_after_q = &s[q + 1..];
-            if let Some(c) = find_top_level(rest_after_q, ":") {
-                let cond = self.translate_expr(&s[..q], local_map, None);
-                let then_e = self.translate_expr(&rest_after_q[..c], local_map, record_hint);
-                let else_e = self.translate_expr(&rest_after_q[c + 1..], local_map, record_hint);
-                return format!("if {} {{ {} }} else {{ {} }}", cond, then_e, else_e);
-            }
+            return single;
         }
 
         // `x.length === 0` / `x.length == 0` -> `x is empty`
@@ -2020,54 +2089,45 @@ impl TsMigrator {
             {
                 let recv = self.translate_expr(&s[..pos], local_map, None);
                 let args_inner = &s[pos + method.len()..s.len() - 1];
-                let multiline = args_inner.contains('\n');
                 let args: Vec<String> = split_top_level(args_inner, ',', false)
                     .into_iter()
                     .map(str::trim)
                     .filter(|a| !a.is_empty())
                     .map(|a| self.translate_expr(a, local_map, None))
                     .collect();
-                let mname = to_clarity_value_name(method.trim_start_matches('.').trim_end_matches('('));
-                if multiline {
-                    return format!("{}.{}(\n{}\n)", recv, mname, args.join(",\n"));
-                }
-                return format!("{}.{}({})", recv, mname, args.join(", "));
+                let mname = to_clarity_member_name(method.trim_start_matches('.').trim_end_matches('('));
+                return format_call_with_args(&format!("{}.{}", recv, mname), &args);
             }
         }
 
-        // Readable Jest/Vitest expectations: `expect(x).toEqual(y)` -> `expect (x) to equal (y)`
-        // Checked before the generic arrow-call handler so multiline/arrow expectations like
-        // `expect(xs.filter((c) => ...)).toEqual(...)` translate cleanly too.
+        // Readable Jest/Vitest expectations: `expect(x).toEqual(y)` -> `expect(x) to equal y`
         if let Some(expect_clarity) = self.try_translate_expect_expr(s, local_map) {
             return expect_clarity;
         }
 
-        // Generic call containing an inline arrow callback (`this.requestToken().pipe(tap(token => { ... }))`, etc.)
+        // Generic call containing an inline arrow callback (`new Promise((resolve) => { ... })`, `this.requestToken().pipe(tap((token) => { ... }))`, etc.)
         if s.contains("=>") && s.ends_with(')') {
             if let Some(lp) = find_call_open_paren(s) {
                 let callee_raw = s[..lp].trim();
                 let args_inner = &s[lp + 1..s.len() - 1];
                 if !callee_raw.is_empty() && !callee_raw.ends_with("=>") {
                     let callee = self.translate_expr(callee_raw, local_map, None);
-                    let multiline = args_inner.contains('\n');
                     let args: Vec<String> = split_top_level(args_inner, ',', false)
                         .into_iter()
                         .map(str::trim)
                         .filter(|a| !a.is_empty())
                         .map(|a| self.translate_expr(a, local_map, None))
                         .collect();
-                    if multiline {
-                        return format!("{}(\n{}\n)", callee, args.join(",\n"));
-                    }
-                    return format!("{}({})", callee, args.join(", "));
+                    return format_call_with_args(&callee, &args);
                 }
             }
         }
 
-        // `map.get(k)` -> `value for (k) in (map)`
+        // `map.get(k)` -> `value for (k) in (map)` (skip DI/HTTP receivers like `module.get(Service)` or `axios.get(url)`)
         if let Some((lhs, rhs)) = s.split_once(".get(")
             && let Some(arg) = rhs.strip_suffix(')')
             && !lhs.contains(' ')
+            && !is_non_map_get_call(lhs.trim(), arg.trim())
         {
             return format!(
                 "value for ({}) in ({})",
@@ -2076,16 +2136,24 @@ impl TsMigrator {
             );
         }
 
-        // `map.has(k)` / `arr.includes(k)` -> `col contains k`
+        // `map.has(k)` / `arr.includes(k)` -> `col contains k` (and `!arr.includes(k)` -> `k not in col`)
         if let Some((lhs, rhs)) = s
             .split_once(".has(")
             .or_else(|| s.split_once(".includes("))
             && let Some(arg) = rhs.strip_suffix(')')
             && !lhs.contains(' ')
         {
+            let lhs_t = lhs.trim();
+            if let Some(neg_col) = lhs_t.strip_prefix('!') {
+                return format!(
+                    "{} not in {}",
+                    self.translate_expr(arg.trim(), local_map, None),
+                    self.translate_expr(neg_col.trim(), local_map, None)
+                );
+            }
             return format!(
                 "{} contains {}",
-                self.translate_expr(lhs.trim(), local_map, None),
+                self.translate_expr(lhs_t, local_map, None),
                 self.translate_expr(arg.trim(), local_map, None)
             );
         }
@@ -2149,18 +2217,19 @@ impl TsMigrator {
         } else {
             format!("{} ", modifiers.join(" "))
         };
+        let arg_str = args.join(", ");
         let phrase = match matcher {
-            "toBe" => format!("to be ({})", args.join(", ")),
-            "toEqual" | "toStrictEqual" => format!("to equal ({})", args.join(", ")),
-            "toMatchObject" => format!("to match ({})", args.join(", ")),
-            "toContain" => format!("to contain ({})", args.join(", ")),
-            "toHaveLength" => format!("to have length ({})", args.join(", ")),
+            "toBe" => format!("to be {}", arg_str),
+            "toEqual" | "toStrictEqual" => format!("to equal {}", arg_str),
+            "toMatchObject" => format!("to match {}", arg_str),
+            "toContain" => format!("to contain {}", arg_str),
+            "toHaveLength" => format!("to have length {}", arg_str),
             "toHaveBeenCalled" => "to be called".to_string(),
             "toHaveBeenCalledOnce" => "to be called once".to_string(),
-            "toHaveBeenCalledTimes" => format!("to be called ({}) times", args.join(", ")),
-            "toHaveBeenCalledWith" => format!("to be called with ({})", args.join(", ")),
-            "toHaveBeenNthCalledWith" => format!("to be called nth with ({})", args.join(", ")),
-            "toHaveBeenLastCalledWith" => format!("to be last called with ({})", args.join(", ")),
+            "toHaveBeenCalledTimes" => format!("to be called {} times", arg_str),
+            "toHaveBeenCalledWith" => format!("to be called with ({})", arg_str),
+            "toHaveBeenNthCalledWith" => format!("to be called nth with ({})", arg_str),
+            "toHaveBeenLastCalledWith" => format!("to be last called with ({})", arg_str),
             "toBeDefined" => "to be defined".to_string(),
             "toBeUndefined" | "toBeNull" => "to be none".to_string(),
             "toBeTruthy" => "to be truthy".to_string(),
@@ -2169,24 +2238,24 @@ impl TsMigrator {
                 if args.is_empty() {
                     "to throw".to_string()
                 } else {
-                    format!("to throw ({})", args.join(", "))
+                    format!("to throw {}", arg_str)
                 }
             }
-            "toBeGreaterThan" => format!("to be above ({})", args.join(", ")),
-            "toBeGreaterThanOrEqual" => format!("to be at least ({})", args.join(", ")),
-            "toBeLessThan" => format!("to be below ({})", args.join(", ")),
-            "toBeLessThanOrEqual" => format!("to be at most ({})", args.join(", ")),
+            "toBeGreaterThan" => format!("to be > {}", arg_str),
+            "toBeGreaterThanOrEqual" => format!("to be >= {}", arg_str),
+            "toBeLessThan" => format!("to be < {}", arg_str),
+            "toBeLessThanOrEqual" => format!("to be <= {}", arg_str),
             _ => {
                 let words = crate::migrate::naming::split_identifier_words(matcher).join(" ");
                 if args.is_empty() {
                     words
                 } else {
-                    format!("{} ({})", words, args.join(", "))
+                    format!("{} {}", words, arg_str)
                 }
             }
         };
         let _ = after_kw;
-        Some(format!("expect ({}) {}{}", subject, mod_prefix, phrase))
+        Some(format!("expect({}) {}{}", subject, mod_prefix, phrase))
     }
 
     fn try_translate_inline_arrow(
@@ -2295,28 +2364,39 @@ impl TsMigrator {
             for st in &stmts {
                 rendered_stmts.push(self.translate_inline_stmt(st.trim(), &mut arrow_map));
             }
-            if after_arrow.contains('\n') || rendered_stmts.len() > 1 {
-                return Some(format!("{} {{\n{}\n}}", header, rendered_stmts.join("\n")));
-            }
             if rendered_stmts.len() == 1
                 && let Some(ret_expr) = rendered_stmts[0].strip_prefix("return ")
                 && !ret_expr.contains('\n')
+                && header.len() + ret_expr.len() <= 108
             {
                 return Some(format!("{} {}", header, ret_expr));
+            }
+            if after_arrow.contains('\n')
+                || rendered_stmts.len() > 1
+                || rendered_stmts.iter().any(|l| l.contains('\n'))
+            {
+                return Some(format!("{} {{\n{}\n}}", header, rendered_stmts.join("\n")));
             }
             return Some(format!("{} {{ {} }}", header, rendered_stmts.join("; ")));
         }
 
+        // Expression-bodied arrow: preserve expression semantics (never drop `return` into a bare block!)
         let body_translated = self.translate_expr(after_arrow, &arrow_map, None);
-        if body_translated.contains('\n') {
-            Some(format!("{} {{\n{}\n}}", header, body_translated))
-        } else {
-            Some(format!("{} {}", header, body_translated))
-        }
+        Some(format!("{} {}", header, body_translated))
     }
 
     fn translate_inline_stmt(&self, s: &str, local_map: &mut HashMap<String, String>) -> String {
         let s = s.trim().trim_end_matches(';').trim();
+        if starts_with_keyword(s, "if") {
+            if let Some(rendered) = self.translate_inline_if(s, local_map) {
+                return rendered.trim_end_matches('\n').to_string();
+            }
+        }
+        if starts_with_keyword(s, "for") {
+            if let Some(rendered) = self.translate_inline_for(s, local_map) {
+                return rendered.trim_end_matches('\n').to_string();
+            }
+        }
         if let Some(rest) = s
             .strip_prefix("const ")
             .or_else(|| s.strip_prefix("let "))
@@ -2355,12 +2435,108 @@ impl TsMigrator {
             };
             return format!("throw {}", payload);
         }
+        for op in ["+=", "-=", "*=", "/="] {
+            if let Some((lhs, rhs)) = s.split_once(op) {
+                let target = self.translate_expr(lhs.trim(), local_map, None);
+                let val = self.translate_expr(rhs.trim(), local_map, None);
+                return format!("{} {} {}", target, op, val);
+            }
+        }
         if let Some(eq) = find_plain_assignment(s) {
             let lhs = self.translate_expr(s[..eq].trim(), local_map, None);
             let rhs = self.translate_expr(s[eq + 1..].trim(), local_map, None);
-            return format!("{} = {}", lhs, rhs);
+            return format_assignment_stmt(&lhs, &rhs);
         }
         self.translate_expr(s, local_map, None)
+    }
+
+    fn translate_inline_if(&self, s: &str, local_map: &mut HashMap<String, String>) -> Option<String> {
+        let mut branches: Vec<(Option<String>, String)> = Vec::new();
+        let mut cursor = s.trim();
+        let mut first = true;
+        loop {
+            if first {
+                cursor = cursor.strip_prefix("if")?.trim_start();
+            } else if let Some(after_else) = cursor.strip_prefix("else") {
+                let after_else = after_else.trim_start();
+                if let Some(after_if) = after_else.strip_prefix("if") {
+                    cursor = after_if.trim_start();
+                } else {
+                    let body_raw = if after_else.starts_with('{') {
+                        let rb = find_matching_delim(after_else, 0, b'{', b'}')?;
+                        &after_else[1..rb]
+                    } else {
+                        after_else
+                    };
+                    let inner: Vec<String> = split_block_statements(body_raw)
+                        .into_iter()
+                        .map(|st| self.translate_inline_stmt(&st, local_map))
+                        .collect();
+                    branches.push((None, inner.join("\n")));
+                    return Some(format_if_branch_chain(&branches));
+                }
+            } else {
+                return Some(format_if_branch_chain(&branches));
+            }
+            let lp = cursor.find('(')?;
+            let rp = find_matching_delim(cursor, lp, b'(', b')')?;
+            let cond = self.translate_expr(&cursor[lp + 1..rp], local_map, None);
+            let after_cond = cursor[rp + 1..].trim_start();
+            let (body_raw, rest_after) = if after_cond.starts_with('{') {
+                let rb = find_matching_delim(after_cond, 0, b'{', b'}')?;
+                (&after_cond[1..rb], after_cond[rb + 1..].trim_start())
+            } else {
+                (after_cond, "")
+            };
+            let inner: Vec<String> = split_block_statements(body_raw)
+                .into_iter()
+                .map(|st| self.translate_inline_stmt(&st, local_map))
+                .collect();
+            branches.push((Some(cond), inner.join("\n")));
+            cursor = rest_after;
+            first = false;
+            if cursor.is_empty() {
+                return Some(format_if_branch_chain(&branches));
+            }
+        }
+    }
+
+    fn translate_inline_for(&self, s: &str, local_map: &mut HashMap<String, String>) -> Option<String> {
+        let rest = s.strip_prefix("for")?.trim_start();
+        let (is_await, rest) = if let Some(after) = rest.strip_prefix("await") {
+            (true, after.trim_start())
+        } else {
+            (false, rest)
+        };
+        let lp = rest.find('(')?;
+        let rp = find_matching_delim(rest, lp, b'(', b')')?;
+        let header = rest[lp + 1..rp].trim();
+        let after_rp = rest[rp + 1..].trim_start();
+        let lb = after_rp.find('{')?;
+        let rb = find_matching_delim(after_rp, lb, b'{', b'}')?;
+        let body = &after_rp[lb + 1..rb];
+        if let Some((lhs, rhs)) = header.split_once(" of ") {
+            let raw_var = lhs
+                .trim()
+                .strip_prefix("const ")
+                .or_else(|| lhs.trim().strip_prefix("let "))
+                .or_else(|| lhs.trim().strip_prefix("var "))
+                .unwrap_or(lhs.trim())
+                .trim();
+            let cvar = to_clarity_value_name(raw_var);
+            let iter_expr = self.translate_expr(rhs.trim(), local_map, None);
+            local_map.insert(raw_var.to_string(), cvar.clone());
+            let inner: Vec<String> = split_block_statements(body)
+                .into_iter()
+                .map(|st| self.translate_inline_stmt(&st, local_map))
+                .collect();
+            let kw = if is_await { "await for" } else { "for" };
+            let mut out = format!("{} {} in {} {{\n", kw, cvar, iter_expr);
+            out.push_str(&indent_lines(&inner.join("\n"), 4));
+            out.push_str("}\n");
+            return Some(out);
+        }
+        None
     }
 
     fn translate_try_catch(
@@ -2383,8 +2559,9 @@ impl TsMigrator {
             ret_record_hint,
             base_line,
         );
-        let mut out = String::from("// try (consider 'or fail' / 'match' in Clarity)\n");
-        out.push_str(&try_body);
+        let mut out = String::from("try {\n");
+        out.push_str(&indent_lines(&try_body, 4));
+        out.push('}');
 
         let mut after_try = rest[rb + 1..].trim_start();
         if let Some(after_catch) = after_try.strip_prefix("catch") {
@@ -2412,9 +2589,17 @@ impl TsMigrator {
                     ret_record_hint,
                     base_line,
                 );
-                out.push_str(&format!("// on error ({}):\n", err_var));
-                for line in catch_body.lines() {
-                    out.push_str(&format!("//     {}\n", line));
+                let catch_lines: Vec<&str> = catch_body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if catch_lines.len() == 1 && catch_lines[0].len() <= 80 {
+                    out.push_str(&format!(" catch ({}) => {}", err_var, catch_lines[0]));
+                } else {
+                    out.push_str(&format!(" catch ({}) {{\n", err_var));
+                    out.push_str(&indent_lines(&catch_body, 4));
+                    out.push('}');
                 }
                 after_try = cur[crb + 1..].trim_start();
             }
@@ -2432,12 +2617,12 @@ impl TsMigrator {
                     ret_record_hint,
                     base_line,
                 );
-                out.push_str("// finally:\n");
-                for line in fin_body.lines() {
-                    out.push_str(&format!("//     {}\n", line));
-                }
+                out.push_str(" finally {\n");
+                out.push_str(&indent_lines(&fin_body, 4));
+                out.push('}');
             }
         }
+        out.push('\n');
         Some(out)
     }
 
@@ -2602,7 +2787,7 @@ pub fn map_ts_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         return map_ts_template_literal_type(&t[1..t.len() - 1], ident_map);
     }
 
-    // `(typeof xs)[number]` / `typeof xs[number]` -> `item of xs`
+    // `(typeof xs)[number]` / `Type['objects'][number]` -> `item of ...`
     if let Some(base_arr) = t.strip_suffix("[number]") {
         let mut inner = base_arr.trim();
         if inner.starts_with('(')
@@ -2611,21 +2796,37 @@ pub fn map_ts_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         {
             inner = inner[1..inner.len() - 1].trim();
         }
-        let target = inner.strip_prefix("typeof ").map(str::trim).unwrap_or(inner);
-        let name = ident_map
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| to_clarity_value_name(target));
-        return format!("item of {}", name);
+        if let Some(target) = inner.strip_prefix("typeof ").map(str::trim) {
+            let name = format_dotted_value_ref(target, ident_map);
+            return format!("item of {}", name);
+        }
+        let base_ty = map_ts_type(inner, ident_map);
+        return format!("item of {}", base_ty);
     }
 
-    // `typeof foo` -> `type of foo`
+    // Indexed access type: `AxiosRequestConfig['signal']`, `PaymentSyncResult['syncStatus']`, `Parameters<typeof fn>[0]`
+    if t.ends_with(']')
+        && let Some(lb) = find_trailing_index_bracket(t)
+        && lb > 0
+    {
+        let base_raw = t[..lb].trim();
+        let idx_raw = t[lb + 1..t.len() - 1].trim();
+        if !base_raw.is_empty() && !idx_raw.is_empty() {
+            let base_mapped = map_ts_type(base_raw, ident_map);
+            if (idx_raw.starts_with('\'') && idx_raw.ends_with('\''))
+                || (idx_raw.starts_with('"') && idx_raw.ends_with('"'))
+            {
+                let prop = to_clarity_member_name(&unquote_js(idx_raw));
+                return format!("{}.{}", base_mapped, prop);
+            }
+            return format!("{}[{}]", base_mapped, idx_raw);
+        }
+    }
+
+    // `typeof foo` / `typeof vi.fn` -> `type of foo` / `type of vi.fn`
     if let Some(rest) = t.strip_prefix("typeof ") {
         let r = rest.trim();
-        let name = ident_map
-            .get(r)
-            .cloned()
-            .unwrap_or_else(|| to_clarity_value_name(r));
+        let name = format_dotted_value_ref(r, ident_map);
         return format!("type of {}", name);
     }
 
@@ -3345,4 +3546,131 @@ fn truncate_snippet(s: &str) -> String {
     } else {
         one_line
     }
+}
+
+fn format_ts_reexport(stmt: &str) -> String {
+    let compact: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = compact
+        .replace(", }", " }")
+        .replace(",}", " }");
+    if let Some(rest) = compact.strip_prefix("export ") {
+        let rest = rest.trim();
+        if let Some((left, right)) = rest.split_once(" from ") {
+            let clean_mod = unquote_js(right.trim());
+            let items = left.trim().strip_prefix("type ").unwrap_or(left.trim()).trim();
+            return format!("pub use {} from \"{}\"", items, clean_mod);
+        }
+    }
+    format!("// {}", compact)
+}
+
+fn format_dotted_value_ref(raw: &str, ident_map: &HashMap<String, String>) -> String {
+    if let Some(mapped) = ident_map.get(raw) {
+        return mapped.clone();
+    }
+    if raw.contains('.') {
+        return raw
+            .split('.')
+            .enumerate()
+            .map(|(i, seg)| {
+                let s = seg.trim();
+                if i == 0 {
+                    ident_map
+                        .get(s)
+                        .cloned()
+                        .unwrap_or_else(|| to_clarity_value_name(s))
+                } else {
+                    to_clarity_member_name(s)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+    }
+    to_clarity_value_name(raw)
+}
+
+fn find_trailing_index_bracket(t: &str) -> Option<usize> {
+    let bytes = t.as_bytes();
+    if bytes.last() != Some(&b']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b']' => depth += 1,
+            b'[' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collapse_multiline_chain_noise(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let lines: Vec<&str> = s.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if idx > 0 && (trimmed.starts_with("?.") || trimmed.starts_with('.')) {
+            out.push_str(trimmed);
+        } else {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    out.replace(" | null)", "?)")
+        .replace(" | undefined)", "?)")
+        .replace(" | null | undefined)", "?)")
+}
+
+fn format_call_with_args(callee: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return format!("{}()", callee);
+    }
+    if args.len() == 1 {
+        return format!("{}({})", callee, args[0]);
+    }
+    let has_nl = args.iter().any(|a| a.contains('\n'));
+    let single = format!("{}({})", callee, args.join(", "));
+    if !has_nl && single.len() <= 108 {
+        return single;
+    }
+    if args.len() == 2 && args[0].contains("=>") && !args[1].contains('\n') && args[1].len() <= 30 {
+        return format!("{}({}, {})", callee, args[0], args[1]);
+    }
+    format!("{}(\n{},\n)", callee, args.join(",\n"))
+}
+
+fn is_non_map_get_call(lhs: &str, arg: &str) -> bool {
+    let lower_lhs = lhs.to_ascii_lowercase();
+    let last_seg = lower_lhs.rsplit('.').next().unwrap_or(&lower_lhs);
+    if matches!(
+        last_seg,
+        "module"
+            | "app"
+            | "http"
+            | "axios"
+            | "client"
+            | "router"
+            | "reflector"
+            | "config"
+            | "configservice"
+            | "httpservice"
+            | "axiosinstance"
+    ) || last_seg.ends_with("service")
+        || last_seg.ends_with("client")
+        || last_seg.ends_with("adapter")
+        || last_seg.ends_with("module")
+        || last_seg.ends_with("instance")
+    {
+        return true;
+    }
+    arg.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

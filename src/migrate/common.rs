@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::migrate::naming::{escape_braces_in_quoted_body, to_clarity_value_name};
+use crate::migrate::naming::{
+    escape_braces_in_quoted_body, to_clarity_member_name, to_clarity_value_name,
+};
 
 /// Returns 1-based line number for a byte offset in `src`.
 pub fn line_number_at(src: &str, offset: usize) -> usize {
@@ -916,6 +918,18 @@ pub fn rewrite_common_expr_with_opts(
             }
         }
 
+        // Preserve generic type arguments on TS/Rust calls and type assertions
+        // (e.g. `vi.fn<AxiosAdapter>(...)`, `Partial<Payment>`, `Record<string, unknown>`)
+        // instead of treating `<` / `>` as comparison operators.
+        if b == b'<'
+            && let Some((generic_rendered, next_i)) =
+                scan_generic_type_args(expr, i, ident_map, convert_unknown_idents)
+        {
+            out.push_str(&generic_rendered);
+            i = next_i;
+            continue;
+        }
+
         // Preserve JSX/TSX tags (`<Tag ...>`, `</Tag>`, `<>`, `</>`) while translating `{...}` expressions inside them
         if b == b'<'
             && let Some((jsx_rendered, next_i)) =
@@ -938,11 +952,15 @@ pub fn rewrite_common_expr_with_opts(
                 continue;
             }
             b'!' => {
-                // Keep Rust macro suffix `!` (e.g. `format!`, `vec!`, `print!`) intact
-                let prev_is_ident = i > 0
-                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if prev_is_ident {
-                    out.push('!');
+                // Keep Rust macro suffix `!` (e.g. `format!`, `vec!`, `print!`) intact;
+                // strip TypeScript postfix non-null assertions (`rows()[0]!`, `x!.foo`, `val!`).
+                let prev_is_postfix = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b')' | b']'));
+                if prev_is_postfix {
+                    if allow_rust_try {
+                        out.push('!');
+                    }
                 } else {
                     if !out.is_empty() && !out.ends_with([' ', '(', '[']) {
                         out.push(' ');
@@ -1007,19 +1025,20 @@ pub fn rewrite_common_expr_with_opts(
             let prev_char = expr[..start].chars().next_back();
             let is_member_access = prev_char == Some('.') || expr[..start].ends_with("::");
 
-            if let Some(mapped) = ident_map.get(word) {
+            if is_member_access {
+                out.push_str(&to_clarity_member_name(word));
+            } else if let Some(mapped) = ident_map.get(word) {
                 out.push_str(mapped);
             } else {
                 match word {
                     "true" | "false" | "none" | "some" | "ok" | "error" | "print" | "new"
-                    | "is" | "and" | "or" | "not" | "if" | "else" | "await" => out.push_str(word),
+                    | "is" | "and" | "or" | "not" | "if" | "else" | "await" | "in" => {
+                        out.push_str(word)
+                    }
                     "null" | "undefined" | "nil" | "None" => out.push_str("none"),
                     "Some" => out.push_str("some"),
                     "Ok" => out.push_str("ok"),
                     "Err" => out.push_str("error"),
-                    _ if is_member_access => {
-                        out.push_str(&to_clarity_value_name(word));
-                    }
                     _ if convert_unknown_idents => {
                         out.push_str(&to_clarity_value_name(word));
                     }
@@ -1170,7 +1189,464 @@ pub fn simplify_clarity_idioms(s: &str) -> String {
             search_from = rp + 1;
         }
     }
+    out = collapse_duplicate_none_checks(&out);
+    out = collapse_negated_contains(&out);
+    out = collapse_repeated_eq_chains(&out);
+    out = strip_inline_trailing_commas(&out);
     out
+}
+
+/// Simplifies `x = x * 2` -> `x *= 2`, `x = x + y` -> `x += y`, etc.
+pub fn format_assignment_stmt(target: &str, val: &str) -> String {
+    let t = target.trim();
+    let v = val.trim();
+    if is_simple_expr_token(t) {
+        for (op, assign_op) in [(" + ", "+="), (" - ", "-="), (" * ", "*="), (" / ", "/=")] {
+            let prefix = format!("{}{}", t, op);
+            if let Some(rhs) = v.strip_prefix(&prefix) {
+                let rhs = rhs.trim();
+                // Keep operator precedence safe for `*` / `/` (only collapse if rhs has no top-level `+`/`-`)
+                let safe = match assign_op {
+                    "*=" | "/=" => {
+                        find_top_level(rhs, " + ").is_none() && find_top_level(rhs, " - ").is_none()
+                    }
+                    _ => true,
+                };
+                if safe && !rhs.is_empty() && !rhs.contains('\n') {
+                    return format!("{} {} {}", t, assign_op, rhs);
+                }
+            }
+        }
+    }
+    format!("{} = {}", t, v)
+}
+
+fn collapse_duplicate_none_checks(s: &str) -> String {
+    let mut out = s.to_string();
+    for (op, join) in [(" == none", " or "), (" != none", " and ")] {
+        let mut search = 0usize;
+        while let Some(rel) = out[search..].find(op) {
+            let pos = search + rel;
+            let lhs = extract_left_simple_expr(&out[..pos]);
+            let after = &out[pos + op.len()..];
+            let dup = format!("{}{}{}", join, lhs, op);
+            if !lhs.is_empty() && after.starts_with(&dup) {
+                out.replace_range(pos + op.len()..pos + op.len() + dup.len(), "");
+            }
+            search = pos + op.len();
+        }
+    }
+    out
+}
+
+fn collapse_negated_contains(s: &str) -> String {
+    let mut out = s.to_string();
+    let mut search = 0usize;
+    while let Some(rel) = out[search..].find("not ") {
+        let pos = search + rel;
+        let prev_ok = pos == 0
+            || (!out.as_bytes()[pos - 1].is_ascii_alphanumeric() && out.as_bytes()[pos - 1] != b'_');
+        if !prev_ok {
+            search = pos + 4;
+            continue;
+        }
+        let after_not = &out[pos + 4..];
+        if let Some(c_pos) = find_top_level(after_not, " contains ") {
+            let col = after_not[..c_pos].trim();
+            if is_simple_expr_token(col) {
+                let item_rest = &after_not[c_pos + " contains ".len()..];
+                let item_end = find_simple_operand_end(item_rest);
+                let item = item_rest[..item_end].trim();
+                if !item.is_empty() {
+                    let repl = format!("{} not in {}", item, col);
+                    let total_end = pos + 4 + c_pos + " contains ".len() + item_end;
+                    out.replace_range(pos..total_end, &repl);
+                    search = pos + repl.len();
+                    continue;
+                }
+            }
+        }
+        search = pos + 4;
+    }
+    out
+}
+
+fn collapse_repeated_eq_chains(s: &str) -> String {
+    let mut out = fold_chain_op(s, " or ", " == ", " in ");
+    out = fold_chain_op(&out, " and ", " != ", " not in ");
+    out = fold_range_checks(&out);
+    out
+}
+
+/// Folds `x >= low and x < high` -> `x in low..high` and `x >= low and x <= high` -> `x in low..=high`.
+fn fold_range_checks(s: &str) -> String {
+    let parts = split_top_level_str(s, " and ");
+    if parts.len() < 2 {
+        return s.to_string();
+    }
+    let mut rebuilt = Vec::new();
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < parts.len() {
+        if i + 1 < parts.len()
+            && let Some((lhs1, low)) = split_simple_cmp(parts[i], " >= ")
+        {
+            if let Some((lhs2, high)) = split_simple_cmp(parts[i + 1], " < ")
+                && lhs1 == lhs2
+            {
+                rebuilt.push(format!("{} in {}..{}", lhs1, low, high));
+                changed = true;
+                i += 2;
+                continue;
+            }
+            if let Some((lhs2, high)) = split_simple_cmp(parts[i + 1], " <= ")
+                && lhs1 == lhs2
+            {
+                rebuilt.push(format!("{} in {}..={}", lhs1, low, high));
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
+        rebuilt.push(parts[i].to_string());
+        i += 1;
+    }
+    if changed {
+        rebuilt.join(" and ")
+    } else {
+        s.to_string()
+    }
+}
+
+fn fold_chain_op(s: &str, join: &str, cmp: &str, result_op: &str) -> String {
+    let parts = split_top_level_str(s, join);
+    if parts.len() < 2 {
+        return s.to_string();
+    }
+    let mut rebuilt: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < parts.len() {
+        if let Some((lhs, rhs)) = split_simple_cmp(parts[i], cmp) {
+            let mut vals = vec![rhs.to_string()];
+            let mut j = i + 1;
+            while j < parts.len() {
+                if let Some((next_lhs, next_rhs)) = split_simple_cmp(parts[j], cmp)
+                    && next_lhs == lhs
+                {
+                    vals.push(next_rhs.to_string());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if vals.len() >= 2 {
+                rebuilt.push(format!("{}{}[{}]", lhs, result_op, vals.join(", ")));
+                changed = true;
+                i = j;
+                continue;
+            }
+        }
+        rebuilt.push(parts[i].to_string());
+        i += 1;
+    }
+    if changed {
+        rebuilt.join(join)
+    } else {
+        s.to_string()
+    }
+}
+
+fn split_simple_cmp<'a>(part: &'a str, cmp: &str) -> Option<(&'a str, &'a str)> {
+    let trimmed = part.trim();
+    let pos = find_top_level(trimmed, cmp)?;
+    let lhs = trimmed[..pos].trim();
+    let rhs = trimmed[pos + cmp.len()..].trim();
+    if is_simple_expr_token(lhs) && is_simple_literal_or_ident(rhs) {
+        Some((lhs, rhs))
+    } else {
+        None
+    }
+}
+
+fn split_top_level_str<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut cur = s;
+    while let Some(pos) = find_top_level(cur, sep) {
+        parts.push(&s[start..start + pos]);
+        start += pos + sep.len();
+        cur = &s[start..];
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn extract_left_simple_expr(before: &str) -> &str {
+    let trimmed = before.trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'?') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &trimmed[start..]
+}
+
+fn is_simple_expr_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(' ')
+        && !s.contains('\n')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'?' | b'[' | b']'))
+}
+
+fn is_simple_literal_or_ident(s: &str) -> bool {
+    if s.is_empty() || s.contains('\n') {
+        return false;
+    }
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        return true;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'_' || b == b'-') {
+        return true;
+    }
+    is_simple_expr_token(s)
+}
+
+fn find_simple_operand_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'"' {
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return i + 1;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b' ' | b',' | b';' | b'\n' | b'}' if paren == 0 && bracket == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn strip_inline_trailing_commas(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push_str(&s[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b')' {
+                i = j;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scan_generic_type_args(
+    expr: &str,
+    start: usize,
+    ident_map: &HashMap<String, String>,
+    convert_unknown_idents: bool,
+) -> Option<(String, usize)> {
+    let bytes = expr.as_bytes();
+    if bytes.get(start) != Some(&b'<') || start == 0 {
+        return None;
+    }
+    let prev = bytes[start - 1];
+    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
+        return None;
+    }
+    let next_b = *bytes.get(start + 1)?;
+    if !(next_b.is_ascii_alphabetic() || matches!(next_b, b'{' | b'[' | b'(' | b'"' | b'\'')) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut i = start;
+    let mut close = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' | b'\'' | b'`' => {
+                let q = b;
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b'<' if paren == 0 && brace == 0 && bracket == 0 => depth += 1,
+            b'>' if paren == 0 && brace == 0 && bracket == 0 => {
+                if i > 0 && bytes[i - 1] == b'=' {
+                } else {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+            }
+            b';' | b'\n' if brace == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let close = close?;
+    let inner = expr[start + 1..close].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if inner.contains("&&") || inner.contains("||") || inner.contains("==") || inner.contains("!=") {
+        return None;
+    }
+    let after = bytes.get(close + 1).copied();
+    let valid_after = after.is_none_or(|b| {
+        matches!(
+            b,
+            b'(' | b')' | b',' | b']' | b'}' | b';' | b'.' | b' ' | b'\t' | b'\n' | b'\r' | b'?'
+        )
+    });
+    if !valid_after {
+        return None;
+    }
+    let first_tok = inner
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    let looks_like_type = after == Some(b'(')
+        || first_tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || matches!(
+            first_tok,
+            "string"
+                | "number"
+                | "boolean"
+                | "unknown"
+                | "any"
+                | "void"
+                | "never"
+                | "typeof"
+                | "keyof"
+        )
+        || inner.starts_with('{')
+        || inner.starts_with('[');
+    if !looks_like_type {
+        return None;
+    }
+    let mapped_args: Vec<String> = split_top_level(inner, ',', true)
+        .into_iter()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| match a {
+            "string" => "Text".to_string(),
+            "number" | "bigint" => "Int".to_string(),
+            "boolean" => "Bool".to_string(),
+            "unknown" | "any" => "Any".to_string(),
+            "void" => "Void".to_string(),
+            _ => {
+                if let Some(m) = ident_map.get(a) {
+                    m.clone()
+                } else if a.contains('<') {
+                    rewrite_common_expr_with_opts(a, ident_map, convert_unknown_idents, false)
+                } else {
+                    a.to_string()
+                }
+            }
+        })
+        .collect();
+    Some((format!("<{}>", mapped_args.join(", ")), close + 1))
 }
 
 /// Formats a postfix optional type (`T?`), wrapping compound types like `A or B`
@@ -1220,7 +1696,12 @@ pub fn format_match_arm(pattern: &str, guard: Option<&str>, body: &str) -> Strin
     }
     if non_empty.len() == 1 {
         let one = non_empty[0];
-        if !has_unquoted_brace(one) && head.len() + one.len() <= 96 {
+        let inline_safe = !has_unquoted_brace(one)
+            || one.starts_with("return if ")
+            || one.starts_with("if ")
+            || one.starts_with("return {")
+            || one.starts_with("succeed ");
+        if inline_safe && head.len() + one.len() <= 116 {
             return format!("    {} => {}\n", head, one);
         }
     }
@@ -1254,8 +1735,175 @@ fn has_unquoted_brace(s: &str) -> bool {
     false
 }
 
-/// Formats a record literal with field shorthand (`worker id: worker id` -> `worker id`)
-/// and vertical multi-line layout when there are 3+ fields or the single-line form is long.
+/// Formats a `choice` declaration: compact single-line `pub choice Status = a | b | c`
+/// for tag-only choices with <= 6 variants (<= 96 chars), or multi-line `{ ... }` otherwise.
+pub fn format_choice_decl(
+    vis: &str,
+    name: &str,
+    generics: &str,
+    variants: &[(String, Vec<(String, String)>)],
+) -> String {
+    let all_unit = variants.iter().all(|(_, fields)| fields.is_empty());
+    if all_unit && !variants.is_empty() && variants.len() <= 6 {
+        let names: Vec<&str> = variants.iter().map(|(v, _)| v.as_str()).collect();
+        let single = format!("{}choice {}{} = {}", vis, name, generics, names.join(" | "));
+        if single.len() <= 96 {
+            return format!("{}\n\n", single);
+        }
+    }
+    let mut out = format!("{}choice {}{} {{\n", vis, name, generics);
+    for (v, fields) in variants {
+        if fields.is_empty() {
+            out.push_str(&format!("    {}\n", v));
+        } else {
+            let fs: Vec<String> = fields.iter().map(|(k, ty)| format!("{}: {}", k, ty)).collect();
+            out.push_str(&format!("    {}({})\n", v, fs.join(", ")));
+        }
+    }
+    out.push_str("}\n\n");
+    out
+}
+
+/// Formats an `if` / `else if` / `else` chain cleanly using single-line `if cond => stmt`
+/// guards whenever every branch is a compact single statement (<= 112 chars).
+pub fn format_if_branch_chain(branches: &[(Option<String>, String)]) -> String {
+    if branches.is_empty() {
+        return String::new();
+    }
+    let compact_lines: Option<Vec<String>> = branches
+        .iter()
+        .enumerate()
+        .map(|(idx, (cond_opt, body))| {
+            let lines: Vec<&str> = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.len() != 1 {
+                return None;
+            }
+            let stmt = lines[0];
+            if stmt.starts_with("if ")
+                || stmt.starts_with("match ")
+                || stmt.starts_with("for ")
+                || stmt.starts_with("while ")
+                || stmt.starts_with("try ")
+            {
+                return None;
+            }
+            let head = match (idx, cond_opt) {
+                (0, Some(c)) => format!("if {}", c),
+                (_, Some(c)) => format!("else if {}", c),
+                (_, None) => "else".to_string(),
+            };
+            let full = format!("{} => {}", head, stmt);
+            if full.len() <= 112 {
+                Some(full)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if let Some(lines) = compact_lines {
+        return format!("{}\n", lines.join("\n"));
+    }
+
+    let mut out = String::new();
+    for (idx, (cond_opt, body)) in branches.iter().enumerate() {
+        match (idx, cond_opt) {
+            (0, Some(c)) => out.push_str(&format!("if {} {{\n", c)),
+            (_, Some(c)) => out.push_str(&format!(" else if {} {{\n", c)),
+            (_, None) => out.push_str(" else {\n"),
+        }
+        out.push_str(&indent_lines(body, 4));
+        out.push('}');
+    }
+    out.push('\n');
+    out
+}
+
+/// Formats a compact inline `if cond { a } else { b }` expression when both branches
+/// fit on a single line, or multi-line blocks when nested/long.
+pub fn format_compact_if_expr(cond: &str, then_expr: &str, else_expr: &str) -> String {
+    let t = then_expr.trim();
+    let e = else_expr.trim();
+    if !t.contains('\n') && !e.contains('\n') {
+        let single = format!("if {} {{ {} }} else {{ {} }}", cond.trim(), t, e);
+        if single.len() <= 116 {
+            return single;
+        }
+    }
+    format!(
+        "if {} {{\n{}\n}} else {{\n{}\n}}",
+        cond.trim(),
+        indent_lines(t, 4).trim_end_matches('\n'),
+        indent_lines(e, 4).trim_end_matches('\n')
+    )
+}
+
+/// Formats a full function/method declaration, collapsing single-expression bodies
+/// to compact `fn name(...) -> T => expr` when they fit cleanly on one line.
+pub fn format_action_decl(
+    signature_no_brace: &str,
+    body: &str,
+    is_void: bool,
+    indent: usize,
+) -> String {
+    let non_empty: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !signature_no_brace.contains('\n') && non_empty.len() == 1 {
+        let one = non_empty[0];
+        let arrow_rhs = if let Some(expr) = one.strip_prefix("return ") {
+            if !expr.starts_with("if ") || expr.len() <= 80 {
+                Some(expr.to_string())
+            } else {
+                None
+            }
+        } else if one.starts_with("succeed ")
+            || one.starts_with("fail ")
+            || one.starts_with("emit ")
+            || one.starts_with("throw ")
+        {
+            Some(one.to_string())
+        } else if is_void
+            && !one.starts_with("if ")
+            && !one.starts_with("match ")
+            && !one.starts_with("for ")
+            && !one.starts_with("while ")
+            && !one.starts_with("var ")
+            && !one.starts_with("try ")
+            && !has_unquoted_brace(one)
+        {
+            Some(one.to_string())
+        } else {
+            None
+        };
+        if let Some(rhs) = arrow_rhs {
+            let candidate = format!("{} => {}", signature_no_brace, rhs);
+            if candidate.len() + indent <= 118 {
+                let pad = " ".repeat(indent);
+                return format!("{}{}\n", pad, candidate);
+            }
+        }
+    }
+    let header = format!("{} {{", signature_no_brace);
+    let mut out = if indent > 0 {
+        indent_lines(&header, indent)
+    } else {
+        format!("{}\n", header)
+    };
+    out.push_str(&indent_lines(body, indent + 4));
+    out.push_str(&format!("{}}}\n", " ".repeat(indent)));
+    out
+}
+
+/// Formats a record literal with field shorthand (`workerId: workerId` -> `workerId`),
+/// compact single-line layout for short records, and trailing commas on multi-line
+/// layouts so appending a field never creates a fake diff on the prior line.
 pub fn format_record_literal(type_name: &str, raw_fields: &[(Option<String>, String)]) -> String {
     let rendered: Vec<String> = raw_fields
         .iter()
@@ -1269,15 +1917,16 @@ pub fn format_record_literal(type_name: &str, raw_fields: &[(Option<String>, Str
         return format!("{} {{}}", type_name);
     }
     let single = format!("{} {{ {} }}", type_name, rendered.join(", "));
-    if rendered.len() >= 3 || single.len() > 80 || rendered.iter().any(|f| f.contains('\n')) {
+    let has_nl = rendered.iter().any(|f| f.contains('\n'));
+    let keep_inline = !has_nl
+        && ((rendered.len() <= 3 && single.len() <= 104)
+            || (rendered.len() == 4 && single.len() <= 108));
+    if !keep_inline {
         let mut out = format!("{} {{\n", type_name);
-        for (idx, field) in rendered.iter().enumerate() {
+        for field in &rendered {
             out.push_str("    ");
             out.push_str(field);
-            if idx + 1 < rendered.len() {
-                out.push(',');
-            }
-            out.push('\n');
+            out.push_str(",\n");
         }
         out.push('}');
         out
@@ -1286,9 +1935,9 @@ pub fn format_record_literal(type_name: &str, raw_fields: &[(Option<String>, Str
     }
 }
 
-/// Formats an action/function signature header, wrapping parameters onto separate lines when
-/// the single-line header exceeds 100 characters and has 4+ parameters.
-pub fn format_action_header(
+/// Formats an action/function signature (WITHOUT trailing ` {`), wrapping parameters onto
+/// separate lines with trailing commas when the single-line signature exceeds 100 chars and has 4+ params.
+pub fn format_action_signature(
     prefix: &str,
     name: &str,
     generics: &str,
@@ -1300,7 +1949,7 @@ pub fn format_action_header(
         .map(|(k, ty)| format!("{}: {}", k, ty))
         .collect();
     let single = format!(
-        "{}{}{}({}){} {{",
+        "{}{}{}({}){}",
         prefix,
         name,
         generics,
@@ -1309,19 +1958,30 @@ pub fn format_action_header(
     );
     if params.len() >= 4 && single.len() > 100 {
         let mut out = format!("{}{}{}(\n", prefix, name, generics);
-        for (idx, p) in params_inline.iter().enumerate() {
+        for p in &params_inline {
             out.push_str("    ");
             out.push_str(p);
-            if idx + 1 < params_inline.len() {
-                out.push(',');
-            }
-            out.push('\n');
+            out.push_str(",\n");
         }
-        out.push_str(&format!("){} {{", suffix));
+        out.push_str(&format!("){}", suffix));
         out
     } else {
         single
     }
+}
+
+/// Formats an action/function signature header with trailing ` {`.
+pub fn format_action_header(
+    prefix: &str,
+    name: &str,
+    generics: &str,
+    params: &[(String, String)],
+    suffix: &str,
+) -> String {
+    format!(
+        "{} {{",
+        format_action_signature(prefix, name, generics, params, suffix)
+    )
 }
 
 fn scan_jsx_tag(
@@ -1718,9 +2378,10 @@ fn clean_clarity_line(line: &str) -> String {
     }
 
     let trimmed = out.trim_end();
-    if let Some(without_semi) = trimmed.strip_suffix(';') {
-        without_semi.trim_end().to_string()
+    let without_semi = if let Some(s) = trimmed.strip_suffix(';') {
+        s.trim_end()
     } else {
-        trimmed.to_string()
-    }
+        trimmed
+    };
+    strip_inline_trailing_commas(without_semi)
 }
