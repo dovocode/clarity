@@ -285,18 +285,24 @@ impl<'a> RustModuleEmitter<'a> {
             Type::Map(k, v) | Type::Result(k, v) => {
                 self.type_contains_external(k) || self.type_contains_external(v)
             }
-            Type::Record { module_id, name } => self
-                .program
-                .record_def(*module_id, name)
-                .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.type_contains_external(ft))),
-            Type::Choice { module_id, name } => self
-                .program
-                .choice_def(*module_id, name)
-                .is_some_and(|c| {
-                    c.variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|(_, ft)| self.type_contains_external(ft)))
-                }),
+            Type::Record { module_id, name, type_args } => {
+                type_args.iter().any(|t| self.type_contains_external(t))
+                    || self
+                        .program
+                        .record_def(*module_id, name)
+                        .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.type_contains_external(ft)))
+            }
+            Type::Choice { module_id, name, type_args } => {
+                type_args.iter().any(|t| self.type_contains_external(t))
+                    || self
+                        .program
+                        .choice_def(*module_id, name)
+                        .is_some_and(|c| {
+                            c.variants
+                                .iter()
+                                .any(|v| v.fields.iter().any(|(_, ft)| self.type_contains_external(ft)))
+                        })
+            }
             _ => false,
         }
     }
@@ -333,6 +339,20 @@ impl<'a> RustModuleEmitter<'a> {
         // External Rust wrappers
         self.emit_external_wrappers();
 
+        // Type aliases
+        for alias in &self.module.type_aliases {
+            self.out.push('\n');
+            let vis = if alias.public { "pub " } else { "" };
+            let tparams = format_rs_type_params(&alias.type_params);
+            self.out.push_str(&format!(
+                "{}type {}{} = {};\n",
+                vis,
+                to_pascal_case(&alias.name),
+                tparams,
+                self.rs_type(&alias.target)
+            ));
+        }
+
         // Records
         for rec in &self.module.records {
             self.out.push('\n');
@@ -340,8 +360,13 @@ impl<'a> RustModuleEmitter<'a> {
             if !rec.fields.iter().any(|(_, ft)| self.type_contains_external(ft)) {
                 self.out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
             }
-            self.out
-                .push_str(&format!("{}struct {} {{\n", vis, to_pascal_case(&rec.name)));
+            let tparams = format_rs_type_params(&rec.type_params);
+            self.out.push_str(&format!(
+                "{}struct {}{} {{\n",
+                vis,
+                to_pascal_case(&rec.name),
+                tparams
+            ));
             for (fname, fty) in &rec.fields {
                 self.out.push_str(&format!(
                     "    pub {}: {},\n",
@@ -363,8 +388,13 @@ impl<'a> RustModuleEmitter<'a> {
             if !has_ext {
                 self.out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
             }
-            self.out
-                .push_str(&format!("{}enum {} {{\n", vis, to_pascal_case(&ch.name)));
+            let tparams = format_rs_type_params(&ch.type_params);
+            self.out.push_str(&format!(
+                "{}enum {}{} {{\n",
+                vis,
+                to_pascal_case(&ch.name),
+                tparams
+            ));
             for var in &ch.variants {
                 let vname = to_pascal_case(&var.name);
                 if var.fields.is_empty() {
@@ -402,10 +432,12 @@ impl<'a> RustModuleEmitter<'a> {
             } else {
                 format!(" -> {}", self.rs_type(&func.return_type))
             };
+            let tparams = format_rs_type_params(&func.type_params);
             self.out.push_str(&format!(
-                "{}fn {}({}){} {{\n",
+                "{}fn {}{}({}){} {{\n",
                 vis,
                 rs_ident(&func.name),
+                tparams,
                 params,
                 ret
             ));
@@ -524,12 +556,13 @@ impl<'a> RustModuleEmitter<'a> {
 
     fn rs_type(&self, ty: &Type) -> String {
         match ty {
-            Type::Text => "String".to_string(),
+            Type::Text | Type::TemplateLiteral(_) => "String".to_string(),
             Type::Whole => "i64".to_string(),
             Type::Decimal => "f64".to_string(),
             Type::Flag => "bool".to_string(),
             Type::Nothing => "()".to_string(),
             Type::ClassRef => "()".to_string(),
+            Type::TypeParam(name) => name.clone(),
             Type::Future(inner) => self.rs_type(inner),
             Type::Stream(inner) => {
                 format!("crate::clarity_runtime::Stream<{}>", self.rs_type(inner))
@@ -540,15 +573,31 @@ impl<'a> RustModuleEmitter<'a> {
             Type::Result(ok_t, err_t) => {
                 format!("Result<{}, {}>", self.rs_type(ok_t), self.rs_type(err_t))
             }
-            Type::Record { module_id, name }
-            | Type::Choice { module_id, name }
-            | Type::Class { module_id, name } => self.qualified_type_path(*module_id, name),
-            Type::External { module_id, name } => self
-                .program
-                .external_type_def(*module_id, name)
-                .and_then(|d| d.target_types.get(&Target::Rust))
-                .map(|spec| spec.target_type.clone())
-                .unwrap_or_else(|| rs_ident(name)),
+            Type::Record { module_id, name, type_args }
+            | Type::Choice { module_id, name, type_args }
+            | Type::Class { module_id, name, type_args } => {
+                let base = self.qualified_type_path(*module_id, name);
+                if type_args.is_empty() {
+                    base
+                } else {
+                    let args: Vec<String> = type_args.iter().map(|t| self.rs_type(t)).collect();
+                    format!("{}<{}>", base, args.join(", "))
+                }
+            }
+            Type::External { module_id, name, type_args } => {
+                let base = self
+                    .program
+                    .external_type_def(*module_id, name)
+                    .and_then(|d| d.target_types.get(&Target::Rust))
+                    .map(|spec| spec.target_type.clone())
+                    .unwrap_or_else(|| rs_ident(name));
+                if type_args.is_empty() {
+                    base
+                } else {
+                    let args: Vec<String> = type_args.iter().map(|t| self.rs_type(t)).collect();
+                    format!("{}<{}>", base, args.join(", "))
+                }
+            }
             Type::Function { params, ret } => {
                 let ps: Vec<String> = params.iter().map(|t| self.rs_type(t)).collect();
                 format!("fn({}) -> {}", ps.join(", "), self.rs_type(ret))
@@ -849,6 +898,14 @@ impl<'a> RustModuleEmitter<'a> {
                     self.out.push_str(&format!("{}return {};\n", pad, val));
                 } else {
                     self.out.push_str(&format!("{}return;\n", pad));
+                }
+            }
+            CheckedStmtKind::Throw(e) => {
+                let val = self.emit_expr(e);
+                if matches!(e.ty, Type::Text) {
+                    self.out.push_str(&format!("{}panic!(\"{{}}\", {});\n", pad, val));
+                } else {
+                    self.out.push_str(&format!("{}panic!(\"{{:?}}\", {});\n", pad, val));
                 }
             }
             CheckedStmtKind::Yield(e) => {
@@ -1670,7 +1727,7 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
                 count_var_uses_in_expr(stream, counts);
                 count_var_uses_in_stmts(body, counts);
             }
-            CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) => {
+            CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) | CheckedStmtKind::Throw(e) => {
                 count_var_uses_in_expr(e, counts);
             }
             CheckedStmtKind::Return(Some(e)) => count_var_uses_in_expr(e, counts),
@@ -1816,6 +1873,14 @@ fn is_rust_static_path(expr: &CheckedExpr) -> bool {
         CheckedExprKind::HostSymbol { .. } => true,
         CheckedExprKind::HostMember { target_expr, .. } => is_rust_static_path(target_expr),
         _ => false,
+    }
+}
+
+fn format_rs_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
     }
 }
 

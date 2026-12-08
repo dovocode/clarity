@@ -146,6 +146,7 @@ pub struct ExternalParam {
 pub struct TypeAliasDecl {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub target: TypeExpr,
     pub span: Span,
 }
@@ -154,6 +155,7 @@ pub struct TypeAliasDecl {
 pub struct RecordDecl {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -169,6 +171,7 @@ pub struct FieldDecl {
 pub struct ChoiceDecl {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -209,6 +212,7 @@ pub struct DecoratorCall {
 pub struct ClassDecl {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub decorators: Vec<DecoratorCall>,
     pub injected_fields: Vec<ClassInjectedField>,
     pub methods: Vec<ClassMethodDecl>,
@@ -243,6 +247,7 @@ pub struct FunctionDecl {
     pub is_async: bool,
     pub is_generator: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub phrase_slots: Vec<Vec<String>>,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<TypeExpr>,
@@ -285,8 +290,19 @@ pub struct TypeExpr {
 }
 
 #[derive(Debug, Clone)]
+pub enum TemplateTypePart {
+    Literal(String),
+    Type(TypeExpr),
+}
+
+#[derive(Debug, Clone)]
 pub enum TypeExprKind {
     Named(String),
+    Generic {
+        name: String,
+        args: Vec<TypeExpr>,
+    },
+    TemplateLiteral(Vec<TemplateTypePart>),
     List(Box<TypeExpr>),
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Optional(Box<TypeExpr>),
@@ -378,6 +394,7 @@ pub enum StmtKind {
         arms: Vec<TargetMatchArm>,
     },
     Return(Option<Expr>),
+    Throw(Expr),
     Yield(Expr),
     YieldAll(Expr),
     Stop,

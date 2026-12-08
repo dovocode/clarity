@@ -278,7 +278,7 @@ pub fn expand_or_patterns(pat: &CheckedPattern) -> Vec<CheckedPattern> {
 
 pub fn stmts_always_return(stmts: &[CheckedStmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
-        CheckedStmtKind::Return(_) => true,
+        CheckedStmtKind::Return(_) | CheckedStmtKind::Throw(_) => true,
         CheckedStmtKind::If {
             then_stmts,
             else_stmts: Some(es),

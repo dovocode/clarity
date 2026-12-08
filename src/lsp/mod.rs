@@ -917,6 +917,9 @@ impl LspServer {
             ("or fails with", "Fallible Result return type"),
             ("succeed with", "Return ok(value) from a fallible action"),
             ("fail with", "Return error(err) from a fallible action"),
+            ("throw", "Throw an exception (backwards compatibility; prefer 'fail with')"),
+            ("for any", "Declare generic type parameters on an action"),
+            ("text like", "TypeScript-compatible template literal type"),
             ("or fail", "Propagate error from a fallible expression"),
             ("or fail with", "Convert none/error into a custom failure"),
             ("or default", "Provide fallback value for optional/Result"),
@@ -1623,6 +1626,8 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "check" => Some("**`check <expr> { when ... }`** — Exhaustive pattern matching (`E310`) with dead-arm detection (`E311`), nested patterns, `or`-patterns, and `where` guards."),
         "succeed" => Some("**`succeed with <value>`** — Return a successful `ok(value)` result from a fallible `... or fails with ...` action."),
         "fail" => Some("**`fail with <error>`** — Return an `error(err)` result from a fallible `... or fails with ...` action."),
+        "throw" => Some("**`throw <value>`** — Throw an exception (emits `throw` in TypeScript, `panic` in Go/Rust). Undesired in idiomatic Clarity, but supported for backwards compatibility; prefer `fail with` and `... or fails with ...`."),
+        "like" => Some("**`text like \"/api/{Version}/{Whole}\"`** — Template literal type. Emits a native template literal type in TypeScript and `string`/`String` in Go/Rust."),
         "mutable" => Some("**`mutable name = expr`** — Declares a mutable local variable. Update explicitly with `set`, `add`, `subtract`, `increase`, `decrease`, `append`, or `remove`."),
         "emit" => Some("**`emit <value>`** — Yield the next value from a `stream to` lazy async generator."),
         "print" => Some("**`print(value)`** — Built-in output function across TypeScript, Go, and Rust."),
@@ -1658,6 +1663,30 @@ fn find_clarity_project_root(file_path: &Path) -> Option<PathBuf> {
 fn format_type_expr(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeExprKind::Named(n) => display_ident(n),
+        TypeExprKind::Generic { name, args } => {
+            let base = display_ident(name);
+            if args.len() == 1 {
+                format!("{} of {}", base, format_type_expr(&args[0]))
+            } else {
+                let ps: Vec<String> = args.iter().map(format_type_expr).collect();
+                format!("{} of ({})", base, ps.join(", "))
+            }
+        }
+        TypeExprKind::TemplateLiteral(parts) => {
+            let mut out = String::from("text like \"");
+            for p in parts {
+                match p {
+                    crate::ast::TemplateTypePart::Literal(s) => out.push_str(s),
+                    crate::ast::TemplateTypePart::Type(t) => {
+                        out.push('{');
+                        out.push_str(&format_type_expr(t));
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+            out
+        }
         TypeExprKind::List(inner) => format!("List of {}", format_type_expr(inner)),
         TypeExprKind::Map(k, v) => {
             format!("Map of {} to {}", format_type_expr(k), format_type_expr(v))

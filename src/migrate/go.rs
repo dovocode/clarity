@@ -252,10 +252,10 @@ impl<'a> GoMigrator<'a> {
                 };
                 if let Some(ty) = ty_opt {
                     self.out
-                        .push_str(&format!("// {}constant {}: {} = {}\n", vis, cname, ty, val));
+                        .push_str(&format!("{}constant {}: {} = {}\n", vis, cname, ty, val));
                 } else {
                     self.out
-                        .push_str(&format!("// {}constant {} = {}\n", vis, cname, val));
+                        .push_str(&format!("{}constant {} = {}\n", vis, cname, val));
                 }
             } else if let Some(n) = iota_idx {
                 let next_n = n + 1;
@@ -266,12 +266,12 @@ impl<'a> GoMigrator<'a> {
                 let vis = if is_go_exported(raw_name) { "public " } else { "" };
                 if let Some(ref ty) = last_ty {
                     self.out.push_str(&format!(
-                        "// {}constant {}: {} = {}\n",
+                        "{}constant {}: {} = {}\n",
                         vis, cname, ty, next_n
                     ));
                 } else {
                     self.out
-                        .push_str(&format!("// {}constant {} = {}\n", vis, cname, next_n));
+                        .push_str(&format!("{}constant {} = {}\n", vis, cname, next_n));
                 }
             }
         }
@@ -1700,6 +1700,28 @@ pub fn map_go_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         other => {
             if let Some(mapped) = ident_map.get(other) {
                 mapped.clone()
+            } else if let Some(lb) = other.find('[')
+                && other.ends_with(']')
+            {
+                let base_raw = other[..lb].trim();
+                let base = ident_map
+                    .get(base_raw)
+                    .cloned()
+                    .unwrap_or_else(|| to_clarity_type_name(base_raw));
+                let inner = &other[lb + 1..other.len() - 1];
+                let args: Vec<String> = split_top_level(inner, ',', true)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| map_go_type(a, ident_map))
+                    .collect();
+                if args.is_empty() {
+                    base
+                } else if args.len() == 1 {
+                    format!("{} of {}", base, args[0])
+                } else {
+                    format!("{} of ({})", base, args.join(", "))
+                }
             } else {
                 to_clarity_type_name(other)
             }

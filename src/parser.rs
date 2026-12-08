@@ -284,6 +284,9 @@ impl Parser {
             if stop_words.contains(&next.as_str()) {
                 break;
             }
+            if next == "for" && self.check_ident_at(1, "any") {
+                break;
+            }
             let tok = self.advance();
             span = span.merge(tok.span);
             if let TokenKind::Ident(w) = tok.kind {
@@ -933,9 +936,52 @@ impl Parser {
 
     // --- Records, Type Aliases, Choices, Classes ---
 
+    fn parse_optional_decl_type_params(&mut self) -> Vec<String> {
+        let mut params = Vec::new();
+        if !self.peek().newline_before && self.eat_ident("of") {
+            if self.eat(&TokenKind::LParen) {
+                while !self.check(&TokenKind::RParen) && !matches!(self.peek().kind, TokenKind::Eof) {
+                    if let Some((tp, _)) = self.expect_ident("type parameter") {
+                        params.push(tp);
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::RParen, "')'");
+            } else if let Some((tp, _)) = self.expect_ident("type parameter") {
+                params.push(tp);
+            }
+        }
+        params
+    }
+
+    fn parse_optional_for_any_type_params(&mut self) -> Vec<String> {
+        let mut params = Vec::new();
+        if !self.peek().newline_before && self.check_ident("for") && self.check_ident_at(1, "any") {
+            self.advance(); // for
+            self.advance(); // any
+            if self.eat(&TokenKind::LParen) {
+                while !self.check(&TokenKind::RParen) && !matches!(self.peek().kind, TokenKind::Eof) {
+                    if let Some((tp, _)) = self.expect_ident("type parameter") {
+                        params.push(tp);
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::RParen, "')'");
+            } else if let Some((tp, _)) = self.expect_ident("type parameter") {
+                params.push(tp);
+            }
+        }
+        params
+    }
+
     fn parse_record_decl(&mut self, public: bool) -> Option<RecordDecl> {
         let start = self.expect(&TokenKind::Record, "'record'")?.span;
-        let (name, _) = self.parse_spaced_name("record name", &[])?;
+        let (name, _) = self.parse_spaced_name("record name", &["of"])?;
+        let type_params = self.parse_optional_decl_type_params();
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !matches!(self.peek().kind, TokenKind::Eof) {
@@ -953,6 +999,7 @@ impl Parser {
         Some(RecordDecl {
             public,
             name,
+            type_params,
             fields,
             span: start.merge(end),
         })
@@ -960,12 +1007,14 @@ impl Parser {
 
     fn parse_type_alias_decl(&mut self, public: bool) -> Option<TypeAliasDecl> {
         let start = self.expect_ident_word("type")?;
-        let (name, _) = self.parse_spaced_name("type alias name", &[])?;
+        let (name, _) = self.parse_spaced_name("type alias name", &["of"])?;
+        let type_params = self.parse_optional_decl_type_params();
         self.expect(&TokenKind::Assign, "'='")?;
         let target = self.parse_type_expr()?;
         Some(TypeAliasDecl {
             public,
             name,
+            type_params,
             span: start.merge(target.span),
             target,
         })
@@ -973,7 +1022,8 @@ impl Parser {
 
     fn parse_choice_decl(&mut self, public: bool) -> Option<ChoiceDecl> {
         let start = self.expect(&TokenKind::Choice, "'choice'")?.span;
-        let (name, _) = self.parse_spaced_name("choice name", &[])?;
+        let (name, _) = self.parse_spaced_name("choice name", &["of"])?;
+        let type_params = self.parse_optional_decl_type_params();
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) && !matches!(self.peek().kind, TokenKind::Eof) {
@@ -1006,6 +1056,7 @@ impl Parser {
         Some(ChoiceDecl {
             public,
             name,
+            type_params,
             variants,
             span: start.merge(end),
         })
@@ -1044,7 +1095,8 @@ impl Parser {
         decorators: Vec<DecoratorCall>,
     ) -> Option<ClassDecl> {
         let start = self.expect(&TokenKind::Class, "'class'")?.span;
-        let (name, _) = self.parse_spaced_name("class name", &[])?;
+        let (name, _) = self.parse_spaced_name("class name", &["of"])?;
+        let type_params = self.parse_optional_decl_type_params();
         self.expect(&TokenKind::LBrace, "'{'")?;
 
         let mut injected_fields = Vec::new();
@@ -1128,6 +1180,7 @@ impl Parser {
         Some(ClassDecl {
             public,
             name,
+            type_params,
             decorators,
             injected_fields,
             methods,
@@ -1153,7 +1206,7 @@ impl Parser {
         }
         self.expect_ident_word("to")?;
 
-        let (name, phrase_slots, params) = self.parse_action_phrase_signature()?;
+        let (name, type_params, phrase_slots, params) = self.parse_action_phrase_signature_with_generics()?;
         let return_type = if is_generator {
             self.expect_ident_word("emitting")?;
             let item_ty = self.parse_type_expr()?;
@@ -1174,6 +1227,7 @@ impl Parser {
             is_async: is_async_kw || is_generator,
             is_generator,
             name,
+            type_params,
             phrase_slots,
             params,
             return_type,
@@ -1183,8 +1237,16 @@ impl Parser {
     }
 
     fn parse_action_phrase_signature(&mut self) -> Option<(String, Vec<Vec<String>>, Vec<ParamDecl>)> {
+        let (name, _, phrase_slots, params) = self.parse_action_phrase_signature_with_generics()?;
+        Some((name, phrase_slots, params))
+    }
+
+    fn parse_action_phrase_signature_with_generics(
+        &mut self,
+    ) -> Option<(String, Vec<String>, Vec<Vec<String>>, Vec<ParamDecl>)> {
         let stop = &["returning", "emitting"];
         let (first_words, _) = self.parse_spaced_words("action name", stop)?;
+        let type_params = self.parse_optional_for_any_type_params();
         let mut phrase_slots = vec![first_words];
         let mut params = Vec::new();
 
@@ -1224,7 +1286,7 @@ impl Parser {
         }
 
         let name = canonicalize_phrase_head(&phrase_slots[0], !params.is_empty());
-        Some((name, phrase_slots, params))
+        Some((name, type_params, phrase_slots, params))
     }
 
     // --- Plain-English Types ---
@@ -1318,7 +1380,74 @@ impl Parser {
             });
         }
 
+        // Template literal type: `text like "/api/{Version}/{Whole}"`
+        if self.check_ident("text") && self.check_ident_at(1, "like") {
+            self.advance(); // text
+            self.advance(); // like
+            match self.peek().kind.clone() {
+                TokenKind::StringLit(lit) => {
+                    let end = self.advance().span;
+                    return Some(TypeExpr {
+                        span: start.merge(end),
+                        kind: TypeExprKind::TemplateLiteral(vec![TemplateTypePart::Literal(lit)]),
+                    });
+                }
+                TokenKind::StringStart(first) => {
+                    self.advance();
+                    let mut parts = Vec::new();
+                    if !first.is_empty() {
+                        parts.push(TemplateTypePart::Literal(first));
+                    }
+                    loop {
+                        let inner_ty = self.parse_type_expr()?;
+                        parts.push(TemplateTypePart::Type(inner_ty));
+                        match self.peek().kind.clone() {
+                            TokenKind::StringMid(mid) => {
+                                self.advance();
+                                if !mid.is_empty() {
+                                    parts.push(TemplateTypePart::Literal(mid));
+                                }
+                            }
+                            TokenKind::StringEnd(end_s) => {
+                                let end_span = self.advance().span;
+                                if !end_s.is_empty() {
+                                    parts.push(TemplateTypePart::Literal(end_s));
+                                }
+                                return Some(TypeExpr {
+                                    span: start.merge(end_span),
+                                    kind: TypeExprKind::TemplateLiteral(parts),
+                                });
+                            }
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E110",
+                                    format!(
+                                        "Expected closing '}}' in template literal type, found {:?}",
+                                        other
+                                    ),
+                                    self.peek().span,
+                                ));
+                                return None;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E110",
+                        format!(
+                            "Expected string template after 'text like', found {:?}",
+                            other
+                        ),
+                        self.peek().span,
+                    ));
+                    return None;
+                }
+            }
+        }
+
         // Spaced named type (`Whole`, `Decimal`, `Boolean`, `Text`, `Nothing`, `Line Item`, `Order Error`)
+        // Optionally followed by generic type arguments: `Page of Invoice` or `Pair of (Text, Whole)`.
         let (name, span) = self.parse_spaced_name(
             "type name",
             &[
@@ -1333,6 +1462,30 @@ impl Parser {
                 "of",
             ],
         )?;
+        if !self.peek().newline_before && self.eat_ident("of") {
+            let mut args = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                while !self.check(&TokenKind::RParen) && !matches!(self.peek().kind, TokenKind::Eof) {
+                    args.push(self.parse_type_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let end = self.expect(&TokenKind::RParen, "')'")?.span;
+                return Some(TypeExpr {
+                    span: span.merge(end),
+                    kind: TypeExprKind::Generic { name, args },
+                });
+            } else {
+                let single = self.parse_base_type_expr()?;
+                let end = single.span;
+                args.push(single);
+                return Some(TypeExpr {
+                    span: span.merge(end),
+                    kind: TypeExprKind::Generic { name, args },
+                });
+            }
+        }
         Some(TypeExpr {
             kind: TypeExprKind::Named(name),
             span,
@@ -1472,6 +1625,16 @@ impl Parser {
             return Some(Stmt {
                 span: start.merge(expr.span),
                 kind: StmtKind::Return(Some(expr)),
+            });
+        }
+
+        // 7b. `throw expr` (backwards-compatibility escape hatch for exceptions)
+        if self.check_ident("throw") {
+            let throw_tok = self.advance();
+            let expr = self.parse_expr()?;
+            return Some(Stmt {
+                span: throw_tok.span.merge(expr.span),
+                kind: StmtKind::Throw(expr),
             });
         }
 

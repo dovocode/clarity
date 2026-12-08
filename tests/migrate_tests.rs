@@ -389,7 +389,7 @@ export function doubleValue(n: number): number {
 }
 
 #[test]
-fn records_warnings_and_todos_for_unsupported_constructs() {
+fn records_warnings_for_throws_and_todos_for_unsupported_constructs() {
     let ts_res = migrate_source(
         SourceLanguage::TypeScript,
         r#"
@@ -399,10 +399,15 @@ export function risky(x: number): number {
     }
     return x;
 }
+
+namespace Legacy {
+    export const x = 1;
+}
 "#,
     );
     assert!(!ts_res.warnings.is_empty());
-    assert!(ts_res.clarity_code.contains("TODO(clarity-migrate)"));
+    assert!(ts_res.clarity_code.contains("throw \"negative\""), "got:\n{}", ts_res.clarity_code);
+    assert!(ts_res.clarity_code.contains("TODO(clarity-migrate)"), "got:\n{}", ts_res.clarity_code);
 }
 
 #[test]
@@ -440,7 +445,7 @@ pub fn summarize(opt: Option<i64>, pairs: Vec<(usize, String)>) -> String {
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("// public constant max items: Whole = 100"), "got:\n{}", code);
+    assert!(code.contains("public constant max items: Whole = 100"), "got:\n{}", code);
     assert!(code.contains("returning optional Mode"), "got:\n{}", code);
     assert!(code.contains("some(Mode.fast)"), "got:\n{}", code);
     assert!(code.contains("pairs: List of (Whole, Text)"), "got:\n{}", code);
@@ -641,7 +646,7 @@ export async function processUsers(
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("// public constant max retries: Whole = 3"), "got:\n{}", code);
+    assert!(code.contains("public constant max retries: Whole = 3"), "got:\n{}", code);
     assert!(code.contains("public to double (x: Text)"), "got:\n{}", code);
     assert!(code.contains("scores: List of (Text, Whole)"), "got:\n{}", code);
     assert!(code.contains("tags: Set of Text"), "got:\n{}", code);
@@ -713,9 +718,9 @@ func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal 
     );
 
     let code = &go.clarity_code;
-    assert!(code.contains("// public constant state pending: State = 0"), "got:\n{}", code);
-    assert!(code.contains("// public constant state running: State = 1"), "got:\n{}", code);
-    assert!(code.contains("// public constant state done: State = 2"), "got:\n{}", code);
+    assert!(code.contains("public constant state pending: State = 0"), "got:\n{}", code);
+    assert!(code.contains("public constant state running: State = 1"), "got:\n{}", code);
+    assert!(code.contains("public constant state done: State = 2"), "got:\n{}", code);
     assert!(code.contains("// public interface Job Runner"), "got:\n{}", code);
     assert!(code.contains("x: Whole\n    y: Whole"), "got:\n{}", code);
     assert!(code.contains("// embeds base model"), "got:\n{}", code);
@@ -734,5 +739,189 @@ func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal 
     assert!(code.contains("when msg from ch {"), "got:\n{}", code);
     assert!(code.contains("when receive from done {"), "got:\n{}", code);
 }
+
+#[test]
+fn handles_ts_test_suites_generics_chained_consts_and_param_decorators() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+import jobConfig from "./configs/job.config.js";
+export type { RequestConfig } from "./retry.js";
+
+export const StatusSchema = z
+    .enum(["issued", "due", "paid"])
+    .describe("invoice status");
+
+export function toCustomerInvoices<
+    T extends { billingState: string; dueAt: string | null }
+>(invoices: readonly T[]): (Omit<T, "billingState"> & { status: string })[] {
+    return invoices;
+}
+
+@Injectable()
+export class TokenService {
+    constructor(
+        @Inject(jobConfig.KEY) private readonly config: ConfigType,
+    ) {}
+}
+
+describe("TokenService", () => {
+    beforeEach(() => {
+        resetClock();
+    });
+
+    it("reuses cached tokens", async () => {
+        const first = await fetchToken();
+        expect(first).toBeDefined();
+    });
+});
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(code.contains("from \"./configs/job.config\" use { job config }"), "got:\n{}", code);
+    assert!(code.contains("// export type { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
+    assert!(code.contains("public constant status schema = z"), "got:\n{}", code);
+    assert!(code.contains("public to to_customer_invoices for any T (invoices: List of T)"), "got:\n{}", code);
+    assert!(code.contains("needs config: Config Type"), "got:\n{}", code);
+    assert!(code.contains("suite \"TokenService\" {"), "got:\n{}", code);
+    assert!(code.contains("before each {"), "got:\n{}", code);
+    assert!(code.contains("async test \"reuses cached tokens\" {"), "got:\n{}", code);
+    assert!(!code.contains("TODO(clarity-migrate)"), "got:\n{}", code);
+}
+
+#[test]
+fn supports_tsx_migration_and_preserves_jsx_tags() {
+    let dir = temp_dir("tsx_migrate");
+    fs::write(dir.join("package.json"), r#"{"name": "portal-ui"}"#).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/StatusBadge.tsx"),
+        r#"
+export type Status = "issued" | "due" | "paid";
+
+export default function StatusBadge({ status, count }: { status: Status; count: number }) {
+    const label = count > 0 ? `${status} (${count})` : status;
+    return (
+        <span className={status === "due" ? "badge-warn" : "badge-ok"}>
+            <>
+                {label}
+            </>
+        </span>
+    );
+}
+"#,
+    )
+    .unwrap();
+
+    let res = migrate_path(
+        &dir,
+        &MigrateOptions {
+            from: None,
+            entry: None,
+            dry_run: true,
+            verify: false,
+            write_report: false,
+        },
+    )
+    .expect("tsx migration succeeds");
+
+    assert_eq!(res.files.len(), 1, "expected 1 migrated tsx file, skipped: {:?}", res.skipped_files);
+    let clarity = &res.files[0].content;
+    assert!(clarity.contains("public choice Status"), "got:\n{}", clarity);
+    assert!(clarity.contains("<span className={"), "got:\n{}", clarity);
+    assert!(clarity.contains("status is \"due\""), "got:\n{}", clarity);
+    assert!(clarity.contains("<>"), "got:\n{}", clarity);
+    assert!(clarity.contains("</>"), "got:\n{}", clarity);
+    assert!(clarity.contains("</span>"), "got:\n{}", clarity);
+    assert!(!clarity.contains("is below span"), "got:\n{}", clarity);
+    assert!(clarity.contains("if count is above 0"), "got:\n{}", clarity);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_ts_generics_template_literal_types_and_formats_nested_arrows_neatly() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export type ApiRoute<V extends string> = `/api/${V}/${number}`;
+export interface Page<T> {
+    items: T[];
+    total: number;
+}
+export function wrap<T>(item: T): Page<T> {
+    return { items: [item], total: 1 };
+}
+export function fetchToken(): Observable<TokenResponse> {
+    return requestToken().pipe(
+        tap(token => {
+            this.cachedToken = { token, refreshAt: Date.now() + (token.expires_in - 60) * 1000 };
+        }),
+    );
+}
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(code.contains("public type Api Route of V = text like \"/api/{V}/{Whole}\""), "got:\n{}", code);
+    assert!(code.contains("public record Page of T {"), "got:\n{}", code);
+    assert!(code.contains("public to wrap for any T (item: T) returning Page of T {"), "got:\n{}", code);
+    assert!(code.contains("returning Observable of Token Response {"), "got:\n{}", code);
+    assert!(code.contains("            with (token) {\n                set this.cached token to { token, refresh_at: Date.now() + (token.expires_in - 60) * 1000 }\n            }"), "got:\n{}", code);
+    assert!(!code.contains("=>"), "got:\n{}", code);
+    assert!(!code.contains(";"), "got:\n{}", code);
+}
+
+#[test]
+fn translates_ts_switch_blocks_arrays_destructured_arrows_and_utility_types_cleanly() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export const STATUSES = ["pending", "failed", "synced"] as const;
+export type Status = (typeof STATUSES)[number];
+export type Terminal = Extract<Status, "failed" | "synced">;
+
+export const COLUMNS = [
+    {
+        key: "id",
+        cell: (row: { id: string }) => row.id,
+    },
+];
+
+export async function nextStep(
+    status: Status,
+    names: ReadonlyMap<string, string>,
+    items: readonly { billingState: string; id: string }[],
+): Promise<string> {
+    const filtered = items.flatMap(({ billingState, ...rest }) =>
+        billingState === "draft" ? [] : [rest],
+    );
+    const loaded = loadItems(await fetchAll(names));
+    switch (status) {
+        case "failed": {
+            return loaded ? "retry" : "wait";
+        }
+        default: {
+            return filtered.length > 0 ? "ok" : "empty";
+        }
+    }
+}
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(code.contains("public constant statuses = [\"pending\", \"failed\", \"synced\"]"), "got:\n{}", code);
+    assert!(code.contains("public type Status = item of statuses"), "got:\n{}", code);
+    assert!(code.contains("public type Terminal = Extract of (Status, \"failed\" or \"synced\")"), "got:\n{}", code);
+    assert!(code.contains("cell: with (row) { row.id }"), "got:\n{}", code);
+    assert!(code.contains("names: Map of Text to Text"), "got:\n{}", code);
+    assert!(code.contains("with ({ billing state, ...rest })"), "got:\n{}", code);
+    assert!(code.contains("if billing state is \"draft\""), "got:\n{}", code);
+    assert!(code.contains("loadItems(wait for fetchAll(names))"), "got:\n{}", code);
+    assert!(code.contains("when \"failed\" {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
+    assert!(!code.contains("=>"), "got:\n{}", code);
+    assert!(!code.contains("await "), "got:\n{}", code);
+}
+
 
 

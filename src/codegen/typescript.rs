@@ -527,12 +527,31 @@ impl<'a> TsModuleEmitter<'a> {
         // External TypeScript package imports.
         self.emit_external_imports_and_wrappers();
 
+        // Type aliases (including generic aliases & template literal types)
+        for alias in &self.module.type_aliases {
+            self.out.push('\n');
+            let kw = if alias.public { "export type" } else { "type" };
+            let tparams = format_ts_type_params(&alias.type_params);
+            self.out.push_str(&format!(
+                "{} {}{} = {};\n",
+                kw,
+                ts_ident(&alias.name),
+                tparams,
+                self.ts_type(&alias.target)
+            ));
+        }
+
         // Records
         for rec in &self.module.records {
             self.out.push('\n');
             let kw = if rec.public { "export interface" } else { "interface" };
-            self.out
-                .push_str(&format!("{} {} {{\n", kw, ts_ident(&rec.name)));
+            let tparams = format_ts_type_params(&rec.type_params);
+            self.out.push_str(&format!(
+                "{} {}{} {{\n",
+                kw,
+                ts_ident(&rec.name),
+                tparams
+            ));
             for (fname, fty) in &rec.fields {
                 self.out.push_str(&format!(
                     "  readonly {}: {};\n",
@@ -547,8 +566,13 @@ impl<'a> TsModuleEmitter<'a> {
         for ch in &self.module.choices {
             self.out.push('\n');
             let kw = if ch.public { "export type" } else { "type" };
-            self.out
-                .push_str(&format!("{} {} =\n", kw, ts_ident(&ch.name)));
+            let tparams = format_ts_type_params(&ch.type_params);
+            self.out.push_str(&format!(
+                "{} {}{} =\n",
+                kw,
+                ts_ident(&ch.name),
+                tparams
+            ));
             for (idx, var) in ch.variants.iter().enumerate() {
                 let mut fields = vec![format!("readonly kind: {}", escape_string_literal(&var.name))];
                 for (fname, fty) in &var.fields {
@@ -574,7 +598,9 @@ impl<'a> TsModuleEmitter<'a> {
             }
             self.mark_span(cls.span);
             let kw = if cls.public { "export class" } else { "class" };
-            self.out.push_str(&format!("{} {} {{\n", kw, ts_ident(&cls.name)));
+            let tparams = format_ts_type_params(&cls.type_params);
+            self.out
+                .push_str(&format!("{} {}{} {{\n", kw, ts_ident(&cls.name), tparams));
             if !cls.injected_fields.is_empty() {
                 if let Some(first_f) = cls.injected_fields.first() {
                     self.mark_span(first_f.span);
@@ -675,12 +701,14 @@ impl<'a> TsModuleEmitter<'a> {
             } else {
                 format!(": {}", self.ts_type(&func.return_type))
             };
+            let tparams = format_ts_type_params(&func.type_params);
             self.out.push_str(&format!(
-                "{}{}function{} {}({}){} {{\n",
+                "{}{}function{} {}{}({}){} {{\n",
                 kw,
                 async_kw,
                 gen_star,
                 ts_ident(&func.name),
+                tparams,
                 params,
                 ret_ann
             ));
@@ -977,10 +1005,28 @@ impl<'a> TsModuleEmitter<'a> {
     fn ts_type(&self, ty: &Type) -> String {
         match ty {
             Type::Text => "string".to_string(),
+            Type::TemplateLiteral(parts) => {
+                let mut out = String::from("`");
+                for part in parts {
+                    match part {
+                        CheckedTemplateTypePart::Literal(s) => {
+                            out.push_str(&s.replace('\\', "\\\\").replace('`', "\\`").replace("${", "\\${"));
+                        }
+                        CheckedTemplateTypePart::Type(t) => {
+                            out.push_str("${");
+                            out.push_str(&self.ts_type(t));
+                            out.push('}');
+                        }
+                    }
+                }
+                out.push('`');
+                out
+            }
             Type::Whole | Type::Decimal => "number".to_string(),
             Type::Flag => "boolean".to_string(),
             Type::Nothing => "void".to_string(),
             Type::ClassRef => "new (...args: never[]) => unknown".to_string(),
+            Type::TypeParam(name) => name.clone(),
             Type::Future(inner) => format!("Promise<{}>", self.ts_type(inner)),
             Type::Stream(inner) => format!("AsyncIterable<{}>", self.ts_type(inner)),
             Type::List(inner) => format!("Array<{}>", self.ts_type(inner)),
@@ -989,15 +1035,31 @@ impl<'a> TsModuleEmitter<'a> {
             Type::Result(ok_t, err_t) => {
                 format!("Result<{}, {}>", self.ts_type(ok_t), self.ts_type(err_t))
             }
-            Type::Record { name, .. } | Type::Choice { name, .. } | Type::Class { name, .. } => {
-                ts_ident(name)
+            Type::Record { name, type_args, .. }
+            | Type::Choice { name, type_args, .. }
+            | Type::Class { name, type_args, .. } => {
+                let base = ts_ident(name);
+                if type_args.is_empty() {
+                    base
+                } else {
+                    let args: Vec<String> = type_args.iter().map(|t| self.ts_type(t)).collect();
+                    format!("{}<{}>", base, args.join(", "))
+                }
             }
-            Type::External { module_id, name } => self
-                .program
-                .external_type_def(*module_id, name)
-                .and_then(|d| d.target_types.get(&Target::TypeScript))
-                .map(|spec| spec.target_type.clone())
-                .unwrap_or_else(|| ts_ident(name)),
+            Type::External { module_id, name, type_args } => {
+                let base = self
+                    .program
+                    .external_type_def(*module_id, name)
+                    .and_then(|d| d.target_types.get(&Target::TypeScript))
+                    .map(|spec| spec.target_type.clone())
+                    .unwrap_or_else(|| ts_ident(name));
+                if type_args.is_empty() {
+                    base
+                } else {
+                    let args: Vec<String> = type_args.iter().map(|t| self.ts_type(t)).collect();
+                    format!("{}<{}>", base, args.join(", "))
+                }
+            }
             Type::Function { params, ret } => {
                 let ps = params
                     .iter()
@@ -1298,6 +1360,15 @@ impl<'a> TsModuleEmitter<'a> {
                     self.out.push_str(&format!("{}return {};\n", pad, val));
                 } else {
                     self.out.push_str(&format!("{}return;\n", pad));
+                }
+            }
+            CheckedStmtKind::Throw(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                if matches!(e.ty, Type::Text) {
+                    self.out.push_str(&format!("{}throw new Error({});\n", pad, val));
+                } else {
+                    self.out.push_str(&format!("{}throw {};\n", pad, val));
                 }
             }
             CheckedStmtKind::Yield(e) => {
@@ -2027,17 +2098,40 @@ fn collect_module_external_local_types(
     }
 }
 
+fn format_ts_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
+    }
+}
+
 fn collect_local_types_in_type(
     ty: &Type,
     self_id: usize,
     out: &mut BTreeMap<usize, BTreeSet<String>>,
 ) {
     match ty {
-        Type::Record { module_id, name }
-        | Type::Choice { module_id, name }
-        | Type::Class { module_id, name } => {
+        Type::Record { module_id, name, type_args }
+        | Type::Choice { module_id, name, type_args }
+        | Type::Class { module_id, name, type_args } => {
             if *module_id != self_id {
                 out.entry(*module_id).or_default().insert(name.clone());
+            }
+            for ta in type_args {
+                collect_local_types_in_type(ta, self_id, out);
+            }
+        }
+        Type::External { type_args, .. } => {
+            for ta in type_args {
+                collect_local_types_in_type(ta, self_id, out);
+            }
+        }
+        Type::TemplateLiteral(parts) => {
+            for p in parts {
+                if let CheckedTemplateTypePart::Type(t) = p {
+                    collect_local_types_in_type(t, self_id, out);
+                }
             }
         }
         Type::List(t) | Type::Optional(t) | Type::Future(t) | Type::Stream(t) => {
@@ -2136,7 +2230,7 @@ fn collect_local_types_in_stmts(
                 collect_local_types_in_expr(stream, self_id, out);
                 collect_local_types_in_stmts(body, self_id, out);
             }
-            CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) => {
+            CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) | CheckedStmtKind::Throw(e) => {
                 collect_local_types_in_expr(e, self_id, out);
             }
             CheckedStmtKind::Return(opt) => {

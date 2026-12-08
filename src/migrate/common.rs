@@ -888,6 +888,16 @@ pub fn rewrite_common_expr(
             }
         }
 
+        // Preserve JSX/TSX tags (`<Tag ...>`, `</Tag>`, `<>`, `</>`) while translating `{...}` expressions inside them
+        if b == b'<'
+            && let Some((jsx_rendered, next_i)) =
+                scan_jsx_tag(expr, i, ident_map, convert_unknown_idents)
+        {
+            out.push_str(&jsx_rendered);
+            i = next_i;
+            continue;
+        }
+
         match b {
             b'>' => {
                 push_spaced_op(&mut out, "is above");
@@ -945,6 +955,7 @@ pub fn rewrite_common_expr(
                 match word {
                     "true" | "false" | "none" | "some" | "ok" | "error" | "print" | "new"
                     | "is" | "and" | "or" | "not" | "if" | "else" => out.push_str(word),
+                    "await" if !is_member_access => out.push_str("wait for"),
                     "null" | "undefined" | "nil" | "None" => out.push_str("none"),
                     "Some" => out.push_str("some"),
                     "Ok" => out.push_str("ok"),
@@ -961,8 +972,8 @@ pub fn rewrite_common_expr(
             continue;
         }
 
-        // Avoid double spaces introduced after spaced operators
-        if b == b' ' && out.ends_with(' ') {
+        // Avoid stray leading spaces right after a newline and double spaces after spaced operators
+        if (b == b' ' || b == b'\t') && (out.ends_with(' ') || out.ends_with('\n')) {
             i += 1;
             continue;
         }
@@ -973,6 +984,126 @@ pub fn rewrite_common_expr(
     }
 
     out.trim().to_string()
+}
+
+fn scan_jsx_tag(
+    expr: &str,
+    start: usize,
+    ident_map: &HashMap<String, String>,
+    convert_unknown_idents: bool,
+) -> Option<(String, usize)> {
+    let bytes = expr.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let next_b = *bytes.get(start + 1)?;
+    let is_closing = next_b == b'/';
+    let is_fragment_open = next_b == b'>';
+    if !is_closing && !is_fragment_open && !next_b.is_ascii_alphabetic() {
+        return None;
+    }
+
+    // Disambiguate from `<` comparison: after an identifier/number/`)`/`]`, `<` is comparison/generic,
+    // except after keywords like `return`, `yield`, `await`, `else`, `case`, `default`.
+    let before = expr[..start].trim_end();
+    if let Some(prev_ch) = before.chars().next_back() {
+        if prev_ch == ')' || prev_ch == ']' || prev_ch.is_ascii_digit() {
+            return None;
+        }
+        if prev_ch.is_ascii_alphanumeric() || prev_ch == '_' {
+            let last_word = before
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if !matches!(
+                last_word,
+                "return" | "yield" | "await" | "else" | "case" | "default" | "throw"
+            ) {
+                return None;
+            }
+        }
+    }
+
+    if is_fragment_open {
+        return Some(("<>".to_string(), start + 2));
+    }
+
+    if is_closing {
+        // `</>` or `</Tag.Name>`
+        let mut i = start + 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.' | b':'))
+        {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'>') {
+            return Some((expr[start..=i].to_string(), i + 1));
+        }
+        return None;
+    }
+
+    // Opening or self-closing JSX tag `<Tag attr="v" expr={...} />`
+    let mut i = start + 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.' | b':'))
+    {
+        i += 1;
+    }
+    // After tag name must be whitespace, `>`, or `/`
+    if !matches!(bytes.get(i), Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')) {
+        return None;
+    }
+
+    let mut out = String::from(&expr[start..i]);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let qstart = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&expr[qstart..i]);
+            continue;
+        }
+        if b == b'{' {
+            let close = find_matching_delim(expr, i, b'{', b'}')?;
+            let inner = &expr[i + 1..close];
+            let rewritten = rewrite_common_expr(inner, ident_map, convert_unknown_idents);
+            out.push('{');
+            out.push_str(&rewritten);
+            out.push('}');
+            i = close + 1;
+            continue;
+        }
+        if b == b'>' {
+            out.push('>');
+            return Some((out, i + 1));
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'>') {
+            out.push_str("/>");
+            return Some((out, i + 2));
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
 }
 
 fn push_spaced_op(out: &mut String, op: &str) {
@@ -1034,4 +1165,202 @@ pub fn indent_lines(text: &str, spaces: usize) -> String {
         }
     }
     out
+}
+
+/// Formats migrated Clarity code with consistent 4-space delimiter-aware indentation,
+/// clean spacing, no stray trailing semicolons, and normalized blank lines.
+pub fn format_clarity_code(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    // Stack of `(open_delim, base_indent_of_opening_line)` so multiple delimiters opened on
+    // one line (e.g. `tap(with (token) {`) indent the body by a single 4-space level and
+    // align `})` cleanly with `tap(...)`.
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut prev_blank = true;
+
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out.push('\n');
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let cur_indent = stack.last().map(|&(_, base)| base + 1).unwrap_or(0);
+
+        // Full-line comments align to the current block indent and never mutate the delimiter stack.
+        if trimmed.starts_with("//") {
+            let comment = normalize_comment_line(trimmed);
+            out.push_str(&"    ".repeat(cur_indent));
+            out.push_str(&comment);
+            out.push('\n');
+            continue;
+        }
+
+        let cleaned = clean_clarity_line(trimmed);
+        let bytes = cleaned.as_bytes();
+
+        // Determine how many leading closing delimiters start this line (`}`, `)`, `]`, `}),`, `} else {`, etc.)
+        let mut lead_idx = 0usize;
+        let mut line_indent = cur_indent;
+        while lead_idx < bytes.len() {
+            let b = bytes[lead_idx];
+            if matches!(b, b'}' | b')' | b']') {
+                if let Some(popped) = pop_matching_delim(&mut stack, b) {
+                    line_indent = popped;
+                } else {
+                    line_indent = line_indent.saturating_sub(1);
+                }
+                lead_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Emit this line with exact 4-space indentation
+        out.push_str(&"    ".repeat(line_indent));
+        out.push_str(&cleaned);
+        out.push('\n');
+
+        // Scan the remainder of the line (outside strings and `//` comments) to update the delimiter stack
+        let mut i = lead_idx;
+        let mut in_string = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            match b {
+                b'{' | b'(' | b'[' => {
+                    stack.push((b, line_indent));
+                }
+                b'}' | b')' | b']' => {
+                    pop_matching_delim(&mut stack, b);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    // Trim excess trailing blank lines while keeping a single trailing newline
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn pop_matching_delim(stack: &mut Vec<(u8, usize)>, close: u8) -> Option<usize> {
+    let expected = match close {
+        b'}' => b'{',
+        b')' => b'(',
+        b']' => b'[',
+        _ => return None,
+    };
+    if let Some(pos) = stack.iter().rposition(|&(open, _)| open == expected) {
+        let (_, base) = stack[pos];
+        stack.truncate(pos);
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn normalize_comment_line(line: &str) -> String {
+    // Collapse accidental `//  foo` produced by joining already-indented continuation lines,
+    // while preserving intentional 4-space indented comment blocks (`//     code`).
+    if let Some(rest) = line.strip_prefix("//  ")
+        && !rest.starts_with(' ')
+    {
+        return format!("// {}", rest);
+    }
+    line.to_string()
+}
+
+/// Cleans a single non-comment Clarity line: strips trailing `;` outside strings/comments
+/// and collapses accidental multiple spaces outside strings/comments.
+fn clean_clarity_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch1 = line[i..].chars().next().unwrap();
+                out.push(ch1);
+                i += ch1.len_utf8();
+                let ch2 = line[i..].chars().next().unwrap();
+                out.push(ch2);
+                i += ch2.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            // Strip any stray semicolon immediately before a trailing comment (`foo; // note`)
+            let trimmed_code = out.trim_end();
+            if let Some(without_semi) = trimmed_code.strip_suffix(';') {
+                let mut rebuilt = without_semi.trim_end().to_string();
+                if !rebuilt.is_empty() {
+                    rebuilt.push(' ');
+                }
+                out = rebuilt;
+            }
+            out.push_str(&line[i..]);
+            return out;
+        }
+        if b == b' ' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let trimmed = out.trim_end();
+    if let Some(without_semi) = trimmed.strip_suffix(';') {
+        without_semi.trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }

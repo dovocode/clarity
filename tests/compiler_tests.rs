@@ -1121,3 +1121,117 @@ to pick returning Whole {
     assert_err_code("to f (x: Int) returning Whole { return x }", &Target::all(), "E301");
     assert_err_code("to f (x: Bool) returning Boolean { return x }", &Target::all(), "E301");
 }
+
+#[test]
+fn supports_throwing_exceptions_across_all_targets_for_backwards_compatibility() {
+    let src = r#"
+public record Not Found Error {
+    code: Whole
+    message: Text
+}
+
+public to require positive (x: Whole) returning Whole {
+    if x is below 0 {
+        throw "Value must be non-negative"
+    }
+    if x is 0 {
+        throw Not Found Error { code: 404, message: "Missing" }
+    }
+    return x
+}
+"#;
+    let (_, checked) = compile_source("throws", src, &Target::all()).expect("throw compiles");
+
+    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
+    let ts_file = ts
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("src/throws.ts"))
+        .expect("ts file");
+    assert!(ts_file.content.contains("throw new Error(\"Value must be non-negative\");"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("throw ({ code: 404, message: \"Missing\" });"), "got:\n{}", ts_file.content);
+
+    let go = codegen::generate_for_target(&checked, Target::Go);
+    let go_file = go
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("throws.go"))
+        .expect("go file");
+    assert!(go_file.content.contains("panic(\"Value must be non-negative\")"), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("panic(NotFoundError{Code: int64(404), Message: \"Missing\"})"), "got:\n{}", go_file.content);
+
+    let rs = codegen::generate_for_target(&checked, Target::Rust);
+    let rs_file = rs
+        .files
+        .iter()
+        .find(|f| f.content.contains("pub fn require_positive"))
+        .expect("rs file");
+    assert!(rs_file.content.contains("panic!(\"{}\", \"Value must be non-negative\".to_string());"), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("panic!(\"{:?}\", NotFoundError { code: 404_i64, message: \"Missing\".to_string() });"), "got:\n{}", rs_file.content);
+}
+
+#[test]
+fn supports_generics_and_template_literal_types_across_all_targets() {
+    let src = r#"
+public type Api Path = text like "/api/v{Whole}/{Text}"
+public type Prefixed of T = text like "item:{T}"
+
+public record Page of T {
+    items: List of T
+    total: Whole
+}
+
+public choice Either of (L, R) {
+    left(value: L)
+    right(value: R)
+}
+
+public to first page of for any T (item: T) returning Page of T {
+    return Page { items: [item], total: 1 }
+}
+
+public to build route (version: Whole, slug: Text) returning Api Path {
+    return "/api/v{version}/{slug}"
+}
+
+public to demo returning Whole {
+    page = first page of (42)
+    return page.total
+}
+"#;
+    let (_, checked) = compile_source("generics", src, &Target::all()).expect("generics + template literal types compile");
+
+    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
+    let ts_file = ts
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("src/generics.ts"))
+        .expect("ts file");
+    assert!(ts_file.content.contains("export type ApiPath = `/api/v${number}/${string}`;"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export type Prefixed<T> = `item:${T}`;"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export interface Page<T> {"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export type Either<L, R> ="), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export function firstPage<T>(item: T): Page<T>"), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("const page: Page<number> = firstPage(42);"), "got:\n{}", ts_file.content);
+
+    let go = codegen::generate_for_target(&checked, Target::Go);
+    let go_file = go
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("generics.go"))
+        .expect("go file");
+    assert!(go_file.content.contains("type ApiPath = string"), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("type Page[T any] struct {"), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("type Either[L any, R any] interface {"), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("func FirstPage[T any](item T) Page[T]"), "got:\n{}", go_file.content);
+
+    let rs = codegen::generate_for_target(&checked, Target::Rust);
+    let rs_file = rs
+        .files
+        .iter()
+        .find(|f| f.content.contains("pub struct Page<T>"))
+        .expect("rs file");
+    assert!(rs_file.content.contains("pub type ApiPath = String;"), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("pub enum Either<L, R> {"), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("pub fn first_page<T>(item: T) -> Page<T>"), "got:\n{}", rs_file.content);
+}

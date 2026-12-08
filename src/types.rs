@@ -8,13 +8,21 @@ use crate::diagnostics::Span;
 use crate::project::ProjectConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CheckedTemplateTypePart {
+    Literal(String),
+    Type(Type),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Text,
+    TemplateLiteral(Vec<CheckedTemplateTypePart>),
     Whole,
     Decimal,
     Flag,
     Nothing,
     ClassRef,
+    TypeParam(String),
     Future(Box<Type>),
     Stream(Box<Type>),
     List(Box<Type>),
@@ -24,18 +32,22 @@ pub enum Type {
     Record {
         module_id: usize,
         name: String,
+        type_args: Vec<Type>,
     },
     Choice {
         module_id: usize,
         name: String,
+        type_args: Vec<Type>,
     },
     Class {
         module_id: usize,
         name: String,
+        type_args: Vec<Type>,
     },
     External {
         module_id: usize,
         name: String,
+        type_args: Vec<Type>,
     },
     /// Inferred value/type originating from a target host dependency (npm, Go module, Cargo crate).
     Host {
@@ -53,7 +65,10 @@ pub enum Type {
 
 impl Type {
     pub fn is_valid_map_key(&self) -> bool {
-        matches!(self, Type::Text | Type::Whole | Type::Flag)
+        matches!(
+            self,
+            Type::Text | Type::TemplateLiteral(_) | Type::Whole | Type::Flag
+        )
     }
 
     pub fn is_copy_in_rust(&self) -> bool {
@@ -63,7 +78,12 @@ impl Type {
     pub fn is_printable_scalar(&self) -> bool {
         matches!(
             self,
-            Type::Text | Type::Whole | Type::Decimal | Type::Flag | Type::Host { .. }
+            Type::Text
+                | Type::TemplateLiteral(_)
+                | Type::Whole
+                | Type::Decimal
+                | Type::Flag
+                | Type::Host { .. }
         )
     }
 
@@ -74,6 +94,14 @@ impl Type {
                 t.contains_unknown()
             }
             Type::Map(k, v) | Type::Result(k, v) => k.contains_unknown() || v.contains_unknown(),
+            Type::Record { type_args, .. }
+            | Type::Choice { type_args, .. }
+            | Type::Class { type_args, .. }
+            | Type::External { type_args, .. } => type_args.iter().any(Type::contains_unknown),
+            Type::TemplateLiteral(parts) => parts.iter().any(|p| match p {
+                CheckedTemplateTypePart::Literal(_) => false,
+                CheckedTemplateTypePart::Type(t) => t.contains_unknown(),
+            }),
             Type::Function { params, ret } => {
                 params.iter().any(Type::contains_unknown) || ret.contains_unknown()
             }
@@ -86,21 +114,46 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Type::Text => write!(f, "Text"),
+            Type::TemplateLiteral(parts) => {
+                write!(f, "text like \"")?;
+                for p in parts {
+                    match p {
+                        CheckedTemplateTypePart::Literal(s) => write!(f, "{}", s)?,
+                        CheckedTemplateTypePart::Type(t) => write!(f, "{{{}}}", t)?,
+                    }
+                }
+                write!(f, "\"")
+            }
             Type::Whole => write!(f, "Whole"),
             Type::Decimal => write!(f, "Decimal"),
             Type::Flag => write!(f, "Boolean"),
             Type::Nothing => write!(f, "Nothing"),
             Type::ClassRef => write!(f, "ClassRef"),
+            Type::TypeParam(name) => write!(f, "{}", name),
             Type::Future(t) => write!(f, "Future of {}", t),
             Type::Stream(t) => write!(f, "Stream of {}", t),
             Type::List(t) => write!(f, "List of {}", t),
             Type::Map(k, v) => write!(f, "Map of {} to {}", k, v),
             Type::Optional(t) => write!(f, "optional {}", t),
             Type::Result(ok, err) => write!(f, "{} or fails with {}", ok, err),
-            Type::Record { name, .. }
-            | Type::Choice { name, .. }
-            | Type::Class { name, .. }
-            | Type::External { name, .. } => write!(f, "{}", name.replace('_', " ")),
+            Type::Record { name, type_args, .. }
+            | Type::Choice { name, type_args, .. }
+            | Type::Class { name, type_args, .. }
+            | Type::External { name, type_args, .. } => {
+                let display_name = name.replace('_', " ");
+                if type_args.is_empty() {
+                    write!(f, "{}", display_name)
+                } else if type_args.len() == 1 {
+                    write!(f, "{} of {}", display_name, type_args[0])
+                } else {
+                    let args = type_args
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(f, "{} of ({})", display_name, args)
+                }
+            }
             Type::Host { target, go_type } => {
                 if let Some(gt) = go_type {
                     write!(f, "Host({}:{})", target.as_str(), gt)
@@ -183,6 +236,7 @@ pub struct CheckedModule {
     pub external_types: BTreeMap<String, CheckedExternalType>,
     pub external_decorators: BTreeMap<String, CheckedExternalDecorator>,
     pub external_callables: BTreeMap<String, CheckedExternalCallable>,
+    pub type_aliases: Vec<CheckedTypeAlias>,
     pub records: Vec<CheckedRecord>,
     pub choices: Vec<CheckedChoice>,
     pub classes: Vec<CheckedClass>,
@@ -275,9 +329,18 @@ pub struct ExternalTargetBinding {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckedTypeAlias {
+    pub public: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub target: Type,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedRecord {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<(String, Type)>,
 }
 
@@ -285,6 +348,7 @@ pub struct CheckedRecord {
 pub struct CheckedChoice {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<CheckedVariant>,
 }
 
@@ -305,6 +369,7 @@ pub struct CheckedDecoratorCall {
 pub struct CheckedClass {
     pub public: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub decorators: Vec<CheckedDecoratorCall>,
     pub injected_fields: Vec<CheckedClassField>,
     pub methods: Vec<CheckedClassMethod>,
@@ -345,6 +410,7 @@ pub struct CheckedFunction {
     pub is_async: bool,
     pub is_generator: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<(String, Type)>,
     pub return_type: Type,
     pub inferred_return_type: bool,
@@ -449,6 +515,7 @@ pub enum CheckedStmtKind {
         arms: Vec<CheckedMatchArm>,
     },
     Return(Option<CheckedExpr>),
+    Throw(CheckedExpr),
     Yield(CheckedExpr),
     YieldAll(CheckedExpr),
     Stop,

@@ -824,11 +824,10 @@ fn render_reviews_html(reviews: &[FileReview], opts: &ReviewOptions) -> String {
         for (idx, r) in reviews.iter().enumerate() {
             let lang_slug = r.language.as_str();
             body.push_str(&format!(
-                "<a class=\"nav-item\" href=\"#file-{}\" data-nav-file=\"file-{}\" data-lang=\"{}\">\
+                "<button type=\"button\" class=\"nav-item\" data-nav-file=\"file-{}\" data-lang=\"{}\">\
                  <span class=\"lang-dot lang-{}\"></span>\
                  <span class=\"nav-path\" title=\"{}\">{}</span>\
-                 </a>\n",
-                idx,
+                 </button>\n",
                 idx,
                 lang_slug,
                 lang_slug,
@@ -1083,12 +1082,11 @@ fn render_diffs_html(diffs: &[FileDiffReview]) -> String {
         for (idx, d) in diffs.iter().enumerate() {
             let lang_slug = d.language.as_str();
             body.push_str(&format!(
-                "<a class=\"nav-item\" href=\"#file-{}\" data-nav-file=\"file-{}\" data-lang=\"{}\">\
+                "<button type=\"button\" class=\"nav-item\" data-nav-file=\"file-{}\" data-lang=\"{}\">\
                  <span class=\"lang-dot lang-{}\"></span>\
                  <span class=\"nav-path\" title=\"{}\">{}</span>\
                  <span class=\"nav-stats\"><span class=\"add-stat\">+{}</span> <span class=\"rem-stat\">-{}</span></span>\
-                 </a>\n",
-                idx,
+                 </button>\n",
                 idx,
                 lang_slug,
                 lang_slug,
@@ -1557,10 +1555,13 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
   }}
   .file-nav {{ display: flex; flex-direction: column; gap: 2px; }}
   .nav-item {{
+    appearance: none; border: 0; background: transparent; width: 100%; text-align: left;
+    font: inherit; cursor: pointer;
     display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 7px;
     text-decoration: none; color: var(--text); font-size: 0.81rem;
   }}
   .nav-item:hover {{ background: var(--surface-2); }}
+  .nav-item.active {{ background: var(--accent-soft); color: var(--accent); }}
   .nav-item.is-viewed {{ opacity: 0.52; text-decoration: line-through; }}
   .nav-item.hidden {{ display: none; }}
   .nav-path {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }}
@@ -1573,7 +1574,9 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
   .file {{
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
     overflow: hidden; box-shadow: var(--shadow); scroll-margin-top: 76px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }}
+  .file.is-focused {{ border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow); }}
   .file.hidden {{ display: none; }}
   .file.is-collapsed .file-body {{ display: none; }}
   .file.is-collapsed .collapse-btn {{ transform: rotate(-90deg); }}
@@ -1825,11 +1828,31 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
   if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
 
   let focusIdx = -1;
+  const focusSection = (sec) => {{
+    if (!sec) return;
+    if (sec.classList.contains('is-collapsed')) sec.classList.remove('is-collapsed');
+    document.querySelectorAll('.nav-item.active').forEach((n) => n.classList.remove('active'));
+    const nav = document.querySelector('[data-nav-file="' + sec.id + '"]');
+    if (nav) nav.classList.add('active');
+    document.querySelectorAll('.file.is-focused').forEach((f) => f.classList.remove('is-focused'));
+    sec.classList.add('is-focused');
+    setTimeout(() => sec.classList.remove('is-focused'), 1400);
+    const visible = Array.from(document.querySelectorAll('.file:not(.hidden)'));
+    const idx = visible.indexOf(sec);
+    if (idx >= 0) focusIdx = idx;
+    sec.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+  }};
+  document.querySelectorAll('.nav-item[data-nav-file]').forEach((btn) => {{
+    btn.addEventListener('click', () => {{
+      const sec = document.getElementById(btn.dataset.navFile);
+      focusSection(sec);
+    }});
+  }});
   const jumpFile = (delta) => {{
     const visible = Array.from(document.querySelectorAll('.file:not(.hidden)'));
     if (!visible.length) return;
     focusIdx = Math.max(0, Math.min(visible.length - 1, focusIdx + delta));
-    visible[focusIdx].scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+    focusSection(visible[focusIdx]);
   }};
 
   document.addEventListener('keydown', (e) => {{
@@ -1850,7 +1873,7 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
 
   // Lightweight intraline diff + syntax highlighting (zero external dependencies)
   const KW = {{
-    clarity: new Set(['public','record','choice','class','type','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','in','if','else','check','when','where','anything','while','each','from','through','return','succeed','fail','emit','wait','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field']),
+    clarity: new Set(['public','record','choice','class','type','constant','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','any','like','text','item','in','if','else','check','when','where','anything','while','each','from','through','return','succeed','fail','throw','emit','wait','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field','suite','test','before','after']),
     rust: new Set(['pub','fn','struct','enum','impl','trait','match','let','mut','const','static','mod','use','if','else','for','in','while','loop','return','break','continue','async','await','where','type','as','ref','move','unsafe','extern','macro_rules','true','false','self','Self']),
     typescript: new Set(['export','import','from','default','interface','type','enum','class','abstract','extends','implements','function','async','await','yield','const','let','var','if','else','for','of','in','while','do','switch','case','break','continue','return','try','catch','finally','throw','new','typeof','instanceof','as','satisfies','readonly','public','private','protected','static','true','false','null','undefined']),
     go: new Set(['package','import','type','struct','interface','func','var','const','if','else','for','range','switch','case','default','select','return','break','continue','defer','go','chan','map','make','append','delete','len','true','false','nil','iota'])
@@ -1969,12 +1992,12 @@ fn truncate_col(s: &str, max: usize) -> String {
 
 fn language_from_path(path: &Path) -> Option<SourceLanguage> {
     let name = path.file_name()?.to_str()?;
-    if name.ends_with(".d.ts") || name.ends_with(".tsx") {
+    if name.ends_with(".d.ts") {
         return None;
     }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "ts" | "mts" | "cts" => Some(SourceLanguage::TypeScript),
+        "ts" | "tsx" | "mts" | "cts" => Some(SourceLanguage::TypeScript),
         "go" => Some(SourceLanguage::Go),
         "rs" => Some(SourceLanguage::Rust),
         _ => None,

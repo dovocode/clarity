@@ -170,11 +170,13 @@ impl MigrationResult {
 
 /// Migrates a single source string of `language` into Clarity source code.
 pub fn migrate_source(language: SourceLanguage, source: &str) -> MigratedSource {
-    match language {
+    let mut res = match language {
         SourceLanguage::TypeScript => typescript::migrate_typescript_source(source),
         SourceLanguage::Go => go::migrate_go_source(source, None),
         SourceLanguage::Rust => rust::migrate_rust_source(source),
-    }
+    };
+    res.clarity_code = common::format_clarity_code(&res.clarity_code);
+    res
 }
 
 /// Detects the primary source language of a file or project directory.
@@ -336,11 +338,12 @@ fn migrate_directory(
         let full_path = root.join(rel_path);
         let raw = fs::read_to_string(&full_path)
             .map_err(|e| format!("Failed to read '{}': {}", full_path.display(), e))?;
-        let res = match language {
+        let mut res = match language {
             SourceLanguage::TypeScript => typescript::migrate_typescript_source(&raw),
             SourceLanguage::Go => go::migrate_go_source(&raw, go_module_opt),
             SourceLanguage::Rust => rust::migrate_rust_source(&raw),
         };
+        res.clarity_code = common::format_clarity_code(&res.clarity_code);
         let target_path = map_source_rel_to_clarity(rel_path);
         let file_warnings: Vec<MigrationWarning> = res
             .warnings
@@ -439,7 +442,7 @@ fn map_source_rel_to_clarity(rel: &Path) -> PathBuf {
 fn language_from_extension(path: &Path) -> Option<SourceLanguage> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "ts" | "mts" | "cts" => Some(SourceLanguage::TypeScript),
+        "ts" | "tsx" | "mts" | "cts" => Some(SourceLanguage::TypeScript),
         "go" => Some(SourceLanguage::Go),
         "rs" => Some(SourceLanguage::Rust),
         _ => None,
@@ -524,12 +527,12 @@ fn collect_language_files(
                     skipped.push((rel, "TypeScript declaration file (.d.ts)".to_string()));
                     continue;
                 }
-                if name_str.ends_with(".test.ts") || name_str.ends_with(".spec.ts") {
+                if name_str.ends_with(".test.ts")
+                    || name_str.ends_with(".spec.ts")
+                    || name_str.ends_with(".test.tsx")
+                    || name_str.ends_with(".spec.tsx")
+                {
                     skipped.push((rel, "Test file (migrate tests separately)".to_string()));
-                    continue;
-                }
-                if name_str.ends_with(".tsx") {
-                    skipped.push((rel, "JSX/TSX UI file (not supported by Clarity)".to_string()));
                     continue;
                 }
                 if matches!(language_from_extension(&path), Some(SourceLanguage::TypeScript)) {

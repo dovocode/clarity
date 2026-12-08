@@ -258,6 +258,8 @@ fn git_diff_review_works_for_working_tree_staged_and_commit_range_via_cli() {
     assert!(html.contains("toggle-theme"));
     assert!(html.contains("viewed-cb"));
     assert!(html.contains("hl-add"));
+    assert!(html.contains("nav-item[data-nav-file]"));
+    assert!(!html.contains("<a class=\"nav-item\""));
 }
 
 #[test]

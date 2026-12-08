@@ -19,6 +19,7 @@ struct ExportedFunctionSig {
     public: bool,
     is_async: bool,
     is_generator: bool,
+    type_params: Vec<String>,
     phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
@@ -42,7 +43,7 @@ struct ClassSig {
 
 #[derive(Debug, Clone)]
 struct ModuleExports {
-    aliases: HashMap<String, (bool, Type)>,
+    aliases: HashMap<String, (bool, Vec<String>, Type)>,
     records: HashMap<String, (bool, CheckedRecord)>,
     choices: HashMap<String, (bool, CheckedChoice)>,
     classes: HashMap<String, ClassSig>,
@@ -58,7 +59,10 @@ struct LocalBinding {
 
 #[derive(Debug, Clone)]
 enum ResolvedTypeRef {
-    Alias(Type),
+    Alias {
+        type_params: Vec<String>,
+        target: Type,
+    },
     Record { module_id: usize, name: String },
     Choice { module_id: usize, name: String },
     Class { module_id: usize, name: String },
@@ -71,6 +75,7 @@ struct ImportedFunctionRef {
     name: String,
     is_async: bool,
     is_generator: bool,
+    type_params: Vec<String>,
     phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
@@ -232,7 +237,7 @@ impl<'a> ProjectChecker<'a> {
                         local_name,
                         kind: ImportedSymbolKind::Choice,
                     });
-                } else if let Some((public, alias_ty)) = src_exports.aliases.get(&item.name) {
+                } else if let Some((public, alias_params, alias_ty)) = src_exports.aliases.get(&item.name) {
                     if !public {
                         self.diagnostics.push(Diagnostic::error(
                             "E205",
@@ -243,9 +248,13 @@ impl<'a> ProjectChecker<'a> {
                             item.span,
                         ));
                     }
-                    scope
-                        .types
-                        .insert(local_name.clone(), ResolvedTypeRef::Alias(alias_ty.clone()));
+                    scope.types.insert(
+                        local_name.clone(),
+                        ResolvedTypeRef::Alias {
+                            type_params: alias_params.clone(),
+                            target: alias_ty.clone(),
+                        },
+                    );
                     scope.local_imports.push(CheckedLocalImport {
                         source_module_id: src_id,
                         source_module_name: src_mod_name.clone(),
@@ -282,6 +291,7 @@ impl<'a> ProjectChecker<'a> {
                     public,
                     is_async,
                     is_generator,
+                    type_params,
                     phrase_slots,
                     params,
                     ret,
@@ -305,6 +315,7 @@ impl<'a> ProjectChecker<'a> {
                             name: item.name.clone(),
                             is_async: *is_async,
                             is_generator: *is_generator,
+                            type_params: type_params.clone(),
                             phrase_slots: phrase_slots.clone(),
                             params: params.clone(),
                             ret: ret.clone(),
@@ -507,11 +518,23 @@ impl<'a> ProjectChecker<'a> {
         // 1c. Resolve aliases.
         let mut exported_aliases = HashMap::new();
         for alias in &m.aliases {
-            let resolved = resolve_type_expr(&scope, &mut self.diagnostics, &alias.target);
-            scope
-                .types
-                .insert(alias.name.clone(), ResolvedTypeRef::Alias(resolved.clone()));
-            exported_aliases.insert(alias.name.clone(), (alias.public, resolved));
+            let resolved = resolve_type_expr_with_params(
+                &scope,
+                &alias.type_params,
+                &mut self.diagnostics,
+                &alias.target,
+            );
+            scope.types.insert(
+                alias.name.clone(),
+                ResolvedTypeRef::Alias {
+                    type_params: alias.type_params.clone(),
+                    target: resolved.clone(),
+                },
+            );
+            exported_aliases.insert(
+                alias.name.clone(),
+                (alias.public, alias.type_params.clone(), resolved),
+            );
         }
 
         // 1d. Resolve record fields.
@@ -527,12 +550,18 @@ impl<'a> ProjectChecker<'a> {
                         f.span,
                     ));
                 }
-                let ty = resolve_type_expr(&scope, &mut self.diagnostics, &f.ty);
+                let ty = resolve_type_expr_with_params(
+                    &scope,
+                    &rec.type_params,
+                    &mut self.diagnostics,
+                    &f.ty,
+                );
                 fields.push((f.name.clone(), ty));
             }
             let checked_rec = CheckedRecord {
                 public: rec.public,
                 name: rec.name.clone(),
+                type_params: rec.type_params.clone(),
                 fields,
             };
             scope.records.insert(rec.name.clone(), checked_rec.clone());
@@ -554,7 +583,12 @@ impl<'a> ProjectChecker<'a> {
                 }
                 let mut fields = Vec::new();
                 for f in &v.fields {
-                    let ty = resolve_type_expr(&scope, &mut self.diagnostics, &f.ty);
+                    let ty = resolve_type_expr_with_params(
+                        &scope,
+                        &ch.type_params,
+                        &mut self.diagnostics,
+                        &f.ty,
+                    );
                     fields.push((f.name.clone(), ty));
                 }
                 variants.push(CheckedVariant {
@@ -565,6 +599,7 @@ impl<'a> ProjectChecker<'a> {
             let checked_choice = CheckedChoice {
                 public: ch.public,
                 name: ch.name.clone(),
+                type_params: ch.type_params.clone(),
                 variants,
             };
             scope.choices.insert(ch.name.clone(), checked_choice.clone());
@@ -772,11 +807,24 @@ impl<'a> ProjectChecker<'a> {
             for p in &func.params {
                 params.push((
                     p.name.clone(),
-                    resolve_type_expr(&scope, &mut self.diagnostics, &p.ty),
+                    resolve_type_expr_with_params(
+                        &scope,
+                        &func.type_params,
+                        &mut self.diagnostics,
+                        &p.ty,
+                    ),
                 ));
             }
             let (ret, inferred_ret) = match &func.return_type {
-                Some(rt) => (resolve_type_expr(&scope, &mut self.diagnostics, rt), false),
+                Some(rt) => (
+                    resolve_type_expr_with_params(
+                        &scope,
+                        &func.type_params,
+                        &mut self.diagnostics,
+                        rt,
+                    ),
+                    false,
+                ),
                 None => (Type::Unknown, true),
             };
             scope.functions.insert(
@@ -786,6 +834,7 @@ impl<'a> ProjectChecker<'a> {
                     name: func.name.clone(),
                     is_async: func.is_async,
                     is_generator: func.is_generator,
+                    type_params: func.type_params.clone(),
                     phrase_slots: func.phrase_slots.clone(),
                     params: params.clone(),
                     ret: ret.clone(),
@@ -798,6 +847,7 @@ impl<'a> ProjectChecker<'a> {
                     public: func.public,
                     is_async: func.is_async,
                     is_generator: func.is_generator,
+                    type_params: func.type_params.clone(),
                     phrase_slots: func.phrase_slots.clone(),
                     params,
                     ret,
@@ -904,6 +954,7 @@ impl<'a> ProjectChecker<'a> {
             checked_classes.push(CheckedClass {
                 public: cls.public,
                 name: cls.name.clone(),
+                type_params: cls.type_params.clone(),
                 decorators: checked_decs,
                 injected_fields: checked_fields,
                 methods: checked_methods,
@@ -1059,6 +1110,7 @@ impl<'a> ProjectChecker<'a> {
                 is_async: func.is_async,
                 is_generator: func.is_generator,
                 name: func.name.clone(),
+                type_params: func.type_params.clone(),
                 params: func_ref.params,
                 return_type: final_ret,
                 inferred_return_type: func_ref.inferred_ret,
@@ -1083,6 +1135,21 @@ impl<'a> ProjectChecker<'a> {
             })
             .collect();
 
+        let type_aliases = m
+            .aliases
+            .iter()
+            .filter_map(|a| {
+                self.exports[mod_idx]
+                    .aliases
+                    .get(&a.name)
+                    .map(|(public, type_params, target)| CheckedTypeAlias {
+                        public: *public,
+                        name: a.name.clone(),
+                        type_params: type_params.clone(),
+                        target: target.clone(),
+                    })
+            })
+            .collect();
         let records = m
             .records
             .iter()
@@ -1103,6 +1170,7 @@ impl<'a> ProjectChecker<'a> {
             external_types: self.scopes[mod_idx].external_types.clone(),
             external_decorators: self.scopes[mod_idx].external_decorators.clone(),
             external_callables: self.scopes[mod_idx].external_callables.clone(),
+            type_aliases,
             records,
             choices,
             classes: checked_classes,
@@ -1112,7 +1180,10 @@ impl<'a> ProjectChecker<'a> {
 
     fn verify_type_available_for_targets(&mut self, ty: &Type, targets: &[Target], span: Span) {
         match ty {
-            Type::External { module_id, name } => {
+            Type::External { module_id, name, type_args } => {
+                for ta in type_args {
+                    self.verify_type_available_for_targets(ta, targets, span);
+                }
                 if let Some(ext_ty) = self.scopes[*module_id].external_types.get(name) {
                     for &t in targets {
                         if !ext_ty.target_types.contains_key(&t) {
@@ -1379,25 +1450,33 @@ impl<'a> ProjectChecker<'a> {
                 (PatCtor::Ok, vec![(**ok).clone()]),
                 (PatCtor::Error, vec![(**err).clone()]),
             ]),
-            Type::Choice { module_id, name } => {
+            Type::Choice { module_id, name, type_args } => {
                 let ch = self.lookup_choice(*module_id, name)?;
+                let subst = build_type_bindings(&ch.type_params, type_args);
                 Some(
                     ch.variants
                         .iter()
                         .map(|v| {
                             (
                                 PatCtor::Variant(v.name.clone()),
-                                v.fields.iter().map(|(_, t)| t.clone()).collect(),
+                                v.fields
+                                    .iter()
+                                    .map(|(_, t)| substitute_type(t, &subst))
+                                    .collect(),
                             )
                         })
                         .collect(),
                 )
             }
-            Type::Record { module_id, name } => {
+            Type::Record { module_id, name, type_args } => {
                 let rec = self.lookup_record(*module_id, name)?;
+                let subst = build_type_bindings(&rec.type_params, type_args);
                 Some(vec![(
                     PatCtor::Record(name.clone()),
-                    rec.fields.iter().map(|(_, t)| t.clone()).collect(),
+                    rec.fields
+                        .iter()
+                        .map(|(_, t)| substitute_type(t, &subst))
+                        .collect(),
                 )])
             }
             Type::List(elem) => Some(vec![
@@ -1588,18 +1667,24 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             Type::External { .. } | Type::Stream(_) => true,
             Type::List(t) | Type::Optional(t) => self.is_affine_type(t),
             Type::Map(k, v) | Type::Result(k, v) => self.is_affine_type(k) || self.is_affine_type(v),
-            Type::Record { module_id, name } => self
-                .checker
-                .lookup_record(*module_id, name)
-                .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.is_affine_type(ft))),
-            Type::Choice { module_id, name } => self
-                .checker
-                .lookup_choice(*module_id, name)
-                .is_some_and(|c| {
-                    c.variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|(_, ft)| self.is_affine_type(ft)))
-                }),
+            Type::Record { module_id, name, type_args } => {
+                type_args.iter().any(|t| self.is_affine_type(t))
+                    || self
+                        .checker
+                        .lookup_record(*module_id, name)
+                        .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.is_affine_type(ft)))
+            }
+            Type::Choice { module_id, name, type_args } => {
+                type_args.iter().any(|t| self.is_affine_type(t))
+                    || self
+                        .checker
+                        .lookup_choice(*module_id, name)
+                        .is_some_and(|c| {
+                            c.variants
+                                .iter()
+                                .any(|v| v.fields.iter().any(|(_, ft)| self.is_affine_type(ft)))
+                        })
+            }
             _ => false,
         }
     }
@@ -2288,6 +2373,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
             }
+            StmtKind::Throw(expr) => {
+                let ce = self.check_expr(expr, None);
+                CheckedStmtKind::Throw(ce)
+            }
             StmtKind::Yield(expr) => {
                 let Some(expected_item) = self.yield_type.clone() else {
                     self.checker.diagnostics.push(
@@ -2919,7 +3008,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             PatternKind::None => match subject_ty {
                 Type::Optional(_) | Type::Unknown => CheckedPattern::None,
-                Type::Choice { module_id, name } => {
+                Type::Choice { module_id, name, .. } => {
                     if let Some(choice) = self.checker.lookup_choice(*module_id, name).cloned()
                         && let Some(variant) = choice.variants.iter().find(|v| v.name == "none")
                     {
@@ -3013,14 +3102,18 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if let Type::Choice {
                     module_id,
                     name: choice_name,
+                    type_args,
                 } = subject_ty
                     && let Some(choice) = self.checker.lookup_choice(*module_id, choice_name).cloned()
                     && let Some(variant) = choice.variants.iter().find(|v| &v.name == name)
                 {
+                    let subst = build_type_bindings(&choice.type_params, type_args);
                     let fields = variant
                         .fields
                         .iter()
-                        .map(|(fn_, ft)| (fn_.clone(), ft.clone(), CheckedPattern::Wildcard))
+                        .map(|(fn_, ft)| {
+                            (fn_.clone(), substitute_type(ft, &subst), CheckedPattern::Wildcard)
+                        })
                         .collect();
                     return CheckedPattern::Variant {
                         module_id: *module_id,
@@ -3051,6 +3144,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 let Type::Choice {
                     module_id,
                     name: subj_choice,
+                    type_args,
                 } = subject_ty
                 else {
                     self.checker.diagnostics.push(Diagnostic::error(
@@ -3113,16 +3207,18 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             pat.span,
                         ));
                     }
+                    let subst = build_type_bindings(&choice.type_params, type_args);
                     variant
                         .fields
                         .iter()
                         .enumerate()
                         .map(|(i, (fn_, ft))| {
+                            let concrete_ft = substitute_type(ft, &subst);
                             let sub = args
                                 .get(i)
-                                .map(|a| self.check_pattern(a, ft, bindings))
+                                .map(|a| self.check_pattern(a, &concrete_ft, bindings))
                                 .unwrap_or(CheckedPattern::Wildcard);
-                            (fn_.clone(), ft.clone(), sub)
+                            (fn_.clone(), concrete_ft, sub)
                         })
                         .collect()
                 };
@@ -3137,6 +3233,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 let Type::Record {
                     module_id,
                     name: subj_rec,
+                    ..
                 } = subject_ty
                 else {
                     self.checker.diagnostics.push(Diagnostic::error(
@@ -3658,6 +3755,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     .lookup_record(module_id, &rec_name)
                     .expect("record exists")
                     .clone();
+                let mut type_bindings: HashMap<String, Type> = match expected {
+                    Some(Type::Record {
+                        module_id: em,
+                        name: en,
+                        type_args,
+                    }) if *em == module_id && en == &rec_name => {
+                        build_type_bindings(&rec.type_params, type_args)
+                    }
+                    _ => HashMap::new(),
+                };
                 let mut provided = HashMap::new();
                 for (fname, fexpr, fspan) in fields {
                     if provided.contains_key(fname) {
@@ -3668,7 +3775,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ));
                         continue;
                     }
-                    let Some((_, expected_fty)) = rec.fields.iter().find(|(n, _)| n == fname)
+                    let Some((_, raw_fty)) = rec.fields.iter().find(|(n, _)| n == fname)
                     else {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E308",
@@ -3677,8 +3784,18 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ));
                         continue;
                     };
-                    let mut cexpr = self.check_expr(fexpr, Some(expected_fty));
-                    if !types_compatible(expected_fty, &cexpr.ty) {
+                    let substituted_fty = substitute_type(raw_fty, &type_bindings);
+                    let exp_hint = if type_contains_param(&substituted_fty) {
+                        None
+                    } else {
+                        Some(&substituted_fty)
+                    };
+                    let mut cexpr = self.check_expr(fexpr, exp_hint);
+                    if !rec.type_params.is_empty() {
+                        bind_type_params(raw_fty, &cexpr.ty, &mut type_bindings);
+                    }
+                    let expected_fty = substitute_type(raw_fty, &type_bindings);
+                    if !types_compatible(&expected_fty, &cexpr.ty) {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
@@ -3688,7 +3805,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             fexpr.span,
                         ));
                     } else {
-                        patch_expr_type(&mut cexpr, expected_fty);
+                        patch_expr_type(&mut cexpr, &expected_fty);
                     }
                     provided.insert(fname.clone(), cexpr);
                 }
@@ -3704,6 +3821,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ));
                     }
                 }
+                let resolved_type_args: Vec<Type> = rec
+                    .type_params
+                    .iter()
+                    .map(|tp| type_bindings.get(tp).cloned().unwrap_or(Type::Unknown))
+                    .collect();
                 CheckedExpr {
                     kind: CheckedExprKind::RecordLit {
                         module_id,
@@ -3713,13 +3835,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ty: Type::Record {
                         module_id,
                         name: rec_name,
+                        type_args: resolved_type_args,
                     },
                     span,
                 }
             }
             ExprKind::RecordUpdate { base, updates } => {
                 let checked_base = self.check_expr(base, expected);
-                let Type::Record { module_id, name } = checked_base.ty.clone() else {
+                let Type::Record { module_id, name, type_args } = checked_base.ty.clone() else {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
                         format!("'with {{ ... }}' requires a record type, found '{}'", checked_base.ty),
@@ -3732,9 +3855,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     .lookup_record(module_id, &name)
                     .expect("record exists")
                     .clone();
+                let subst = build_type_bindings(&rec.type_params, &type_args);
                 let mut checked_updates = Vec::new();
                 for (fname, fexpr, fspan) in updates {
-                    let Some((_, expected_fty)) = rec.fields.iter().find(|(n, _)| n == fname)
+                    let Some((_, raw_fty)) = rec.fields.iter().find(|(n, _)| n == fname)
                     else {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E308",
@@ -3743,8 +3867,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ));
                         continue;
                     };
-                    let mut cexpr = self.check_expr(fexpr, Some(expected_fty));
-                    if !types_compatible(expected_fty, &cexpr.ty) {
+                    let expected_fty = substitute_type(raw_fty, &subst);
+                    let mut cexpr = self.check_expr(fexpr, Some(&expected_fty));
+                    if !types_compatible(&expected_fty, &cexpr.ty) {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
@@ -3754,7 +3879,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             fexpr.span,
                         ));
                     } else {
-                        patch_expr_type(&mut cexpr, expected_fty);
+                        patch_expr_type(&mut cexpr, &expected_fty);
                     }
                     checked_updates.push((fname.clone(), cexpr));
                 }
@@ -3765,7 +3890,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         base: Box::new(checked_base),
                         updates: checked_updates,
                     },
-                    ty: Type::Record { module_id, name },
+                    ty: Type::Record { module_id, name, type_args },
                     span,
                 }
             }
@@ -3792,7 +3917,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 choice_name: name.clone(),
                                 variant_name: field.clone(),
                             },
-                            ty: Type::Choice { module_id, name },
+                            ty: Type::Choice { module_id, name, type_args: vec![] },
                             span,
                         };
                     };
@@ -3808,13 +3933,21 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             span,
                         ));
                     }
+                    let inferred_args = match expected {
+                        Some(Type::Choice { module_id: em, name: en, type_args })
+                            if *em == module_id && en == &name =>
+                        {
+                            type_args.clone()
+                        }
+                        _ => vec![Type::Unknown; choice.type_params.len()],
+                    };
                     return CheckedExpr {
                         kind: CheckedExprKind::ChoiceUnit {
                             module_id,
                             choice_name: name.clone(),
                             variant_name: field.clone(),
                         },
-                        ty: Type::Choice { module_id, name },
+                        ty: Type::Choice { module_id, name, type_args: inferred_args },
                         span,
                     };
                 }
@@ -3845,15 +3978,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
                 let checked_target = self.check_expr(target, None);
                 match checked_target.ty.clone() {
-                    Type::Record { module_id, name } => {
+                    Type::Record { module_id, name, type_args } => {
                         let rec = self
                             .checker
                             .lookup_record(module_id, &name)
                             .expect("record exists")
                             .clone();
+                        let subst = build_type_bindings(&rec.type_params, &type_args);
                         let fty = if let Some((_, ty)) = rec.fields.iter().find(|(n, _)| n == field)
                         {
-                            ty.clone()
+                            substitute_type(ty, &subst)
                         } else {
                             self.checker.diagnostics.push(Diagnostic::error(
                                 "E308",
@@ -3883,7 +4017,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         },
                         span,
                     },
-                    Type::External { module_id, name } => {
+                    Type::External { module_id, name, .. } => {
                         let host_target = self
                             .checker
                             .scopes
@@ -4013,21 +4147,44 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 variant_name: method.clone(),
                                 args: vec![],
                             },
-                            ty: Type::Choice { module_id, name },
+                            ty: Type::Choice { module_id, name, type_args: vec![] },
                             span,
                         };
                     };
-                    let checked_vals = self.check_arg_list(
-                        &format!("{}.{}", name, method),
-                        &variant.fields,
-                        args,
-                        span,
-                    );
+                    let mut type_bindings: HashMap<String, Type> = match expected {
+                        Some(Type::Choice { module_id: em, name: en, type_args })
+                            if *em == module_id && en == &name =>
+                        {
+                            build_type_bindings(&choice.type_params, type_args)
+                        }
+                        _ => HashMap::new(),
+                    };
+                    let checked_vals = if choice.type_params.is_empty() {
+                        self.check_arg_list(
+                            &format!("{}.{}", name, method),
+                            &variant.fields,
+                            args,
+                            span,
+                        )
+                    } else {
+                        self.check_generic_arg_list(
+                            &format!("{}.{}", name, method),
+                            &variant.fields,
+                            args,
+                            &mut type_bindings,
+                            span,
+                        )
+                    };
                     let checked_args: Vec<(String, CheckedExpr)> = variant
                         .fields
                         .iter()
                         .zip(checked_vals)
                         .map(|((fname, _), val)| (fname.clone(), val))
+                        .collect();
+                    let resolved_type_args: Vec<Type> = choice
+                        .type_params
+                        .iter()
+                        .map(|tp| type_bindings.get(tp).cloned().unwrap_or(Type::Unknown))
                         .collect();
                     return CheckedExpr {
                         kind: CheckedExprKind::ChoiceConstruct {
@@ -4036,7 +4193,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             variant_name: method.clone(),
                             args: checked_args,
                         },
-                        ty: Type::Choice { module_id, name },
+                        ty: Type::Choice { module_id, name, type_args: resolved_type_args },
                         span,
                     };
                 }
@@ -4682,6 +4839,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         if let Type::Class {
             module_id,
             name: class_name,
+            ..
         } = recv.ty.clone()
         {
             if let Some(cls) = self.checker.lookup_class(module_id, &class_name).cloned()
@@ -4731,7 +4889,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 span,
             );
         }
-        if let Type::External { module_id, name } = recv.ty.clone() {
+        if let Type::External { module_id, name, .. } = recv.ty.clone() {
             let host_target = self
                 .checker
                 .scopes
@@ -5417,11 +5575,28 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             // Module or imported Clarity function
             if let Some(fref) = self.checker.scopes[self.mod_idx].functions.get(name).cloned() {
                 self.verify_phrase_slots(&fref.phrase_slots, phrase_slots, span);
-                let checked_args = self.check_arg_list(&fref.name, &fref.params, args, span);
-                let ret_ty = if fref.is_async && !fref.is_generator {
-                    Type::Future(Box::new(fref.ret))
+                let (checked_args, concrete_ret) = if fref.type_params.is_empty() {
+                    let cargs = self.check_arg_list(&fref.name, &fref.params, args, span);
+                    (cargs, fref.ret)
                 } else {
-                    fref.ret
+                    let mut bindings = HashMap::new();
+                    if let Some(exp) = expected {
+                        bind_type_params(&fref.ret, exp, &mut bindings);
+                    }
+                    let cargs = self.check_generic_arg_list(
+                        &fref.name,
+                        &fref.params,
+                        args,
+                        &mut bindings,
+                        span,
+                    );
+                    let ret = substitute_type(&fref.ret, &bindings);
+                    (cargs, ret)
+                };
+                let ret_ty = if fref.is_async && !fref.is_generator {
+                    Type::Future(Box::new(concrete_ret))
+                } else {
+                    concrete_ret
                 };
                 return CheckedExpr {
                     kind: CheckedExprKind::Call {
@@ -5639,6 +5814,58 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         span: Span,
     ) -> Vec<CheckedExpr> {
         self.check_arg_list_with_borrows(fn_name, params, args, &[], span)
+    }
+
+    fn check_generic_arg_list(
+        &mut self,
+        fn_name: &str,
+        params: &[(String, Type)],
+        args: &[CallArg],
+        bindings: &mut HashMap<String, Type>,
+        span: Span,
+    ) -> Vec<CheckedExpr> {
+        if args.len() != params.len() {
+            self.checker.diagnostics.push(Diagnostic::error(
+                "E306",
+                format!(
+                    "'{}' expects {} argument(s), found {}",
+                    fn_name,
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some((pname, raw_pty)) = params.get(idx) {
+                let substituted = substitute_type(raw_pty, bindings);
+                let exp_hint = if type_contains_param(&substituted) {
+                    None
+                } else {
+                    Some(&substituted)
+                };
+                let mut ce = self.check_expr(&arg.value, exp_hint);
+                bind_type_params(raw_pty, &ce.ty, bindings);
+                let concrete_pty = substitute_type(raw_pty, bindings);
+                if !types_compatible(&concrete_pty, &ce.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Argument '{}' of '{}' expects '{}', found '{}'",
+                            pname, fn_name, concrete_pty, ce.ty
+                        ),
+                        arg.value.span,
+                    ));
+                } else {
+                    patch_expr_type(&mut ce, &concrete_pty);
+                }
+                out.push(ce);
+            } else {
+                out.push(self.check_expr(&arg.value, None));
+            }
+        }
+        out
     }
 
     fn check_single_arg(
@@ -6383,69 +6610,145 @@ fn resolve_type_expr(
     diagnostics: &mut Vec<Diagnostic>,
     ty: &TypeExpr,
 ) -> Type {
+    resolve_type_expr_with_params(scope, &[], diagnostics, ty)
+}
+
+fn resolve_type_expr_with_params(
+    scope: &ModuleScope,
+    type_params: &[String],
+    diagnostics: &mut Vec<Diagnostic>,
+    ty: &TypeExpr,
+) -> Type {
     match &ty.kind {
-        TypeExprKind::Named(name) => match name.as_str() {
-            "Text" => Type::Text,
-            "Whole" => Type::Whole,
-            "Decimal" => Type::Decimal,
-            "Boolean" => Type::Flag,
-            "Nothing" => Type::Nothing,
-            "ClassRef" => Type::ClassRef,
-            "Int" => {
-                diagnostics.push(
-                    Diagnostic::error("E301", "Unknown type 'Int'", ty.span)
-                        .with_hint("Use 'Whole' for whole numbers"),
-                );
-                Type::Whole
+        TypeExprKind::Named(name) => {
+            if type_params.iter().any(|tp| tp == name) {
+                return Type::TypeParam(name.clone());
             }
-            "Float" => {
-                diagnostics.push(
-                    Diagnostic::error("E301", "Unknown type 'Float'", ty.span)
-                        .with_hint("Use 'Decimal' for decimal numbers"),
-                );
-                Type::Decimal
+            match name.as_str() {
+                "Text" => Type::Text,
+                "Whole" => Type::Whole,
+                "Decimal" => Type::Decimal,
+                "Boolean" => Type::Flag,
+                "Nothing" => Type::Nothing,
+                "ClassRef" => Type::ClassRef,
+                "Int" => {
+                    diagnostics.push(
+                        Diagnostic::error("E301", "Unknown type 'Int'", ty.span)
+                            .with_hint("Use 'Whole' for whole numbers"),
+                    );
+                    Type::Whole
+                }
+                "Float" => {
+                    diagnostics.push(
+                        Diagnostic::error("E301", "Unknown type 'Float'", ty.span)
+                            .with_hint("Use 'Decimal' for decimal numbers"),
+                    );
+                    Type::Decimal
+                }
+                "Bool" | "Flag" => {
+                    diagnostics.push(
+                        Diagnostic::error("E301", format!("Unknown type '{}'", name), ty.span)
+                            .with_hint("Use 'Boolean' for true/false values"),
+                    );
+                    Type::Flag
+                }
+                other => match scope.types.get(other) {
+                    Some(ResolvedTypeRef::Alias { target, .. }) => target.clone(),
+                    Some(ResolvedTypeRef::Record { module_id, name }) => Type::Record {
+                        module_id: *module_id,
+                        name: name.clone(),
+                        type_args: vec![],
+                    },
+                    Some(ResolvedTypeRef::Choice { module_id, name }) => Type::Choice {
+                        module_id: *module_id,
+                        name: name.clone(),
+                        type_args: vec![],
+                    },
+                    Some(ResolvedTypeRef::Class { module_id, name }) => Type::Class {
+                        module_id: *module_id,
+                        name: name.clone(),
+                        type_args: vec![],
+                    },
+                    Some(ResolvedTypeRef::External { module_id, name }) => Type::External {
+                        module_id: *module_id,
+                        name: name.clone(),
+                        type_args: vec![],
+                    },
+                    None => {
+                        diagnostics.push(Diagnostic::error(
+                            "E301",
+                            format!("Unknown type '{}'", other),
+                            ty.span,
+                        ));
+                        Type::Unknown
+                    }
+                },
             }
-            "Bool" | "Flag" => {
-                diagnostics.push(
-                    Diagnostic::error("E301", format!("Unknown type '{}'", name), ty.span)
-                        .with_hint("Use 'Boolean' for true/false values"),
-                );
-                Type::Flag
-            }
-            other => match scope.types.get(other) {
-                Some(ResolvedTypeRef::Alias(t)) => t.clone(),
+        }
+        TypeExprKind::Generic { name, args } => {
+            let resolved_args: Vec<Type> = args
+                .iter()
+                .map(|a| resolve_type_expr_with_params(scope, type_params, diagnostics, a))
+                .collect();
+            match scope.types.get(name) {
+                Some(ResolvedTypeRef::Alias {
+                    type_params: alias_params,
+                    target,
+                }) => {
+                    let subst = build_type_bindings(alias_params, &resolved_args);
+                    substitute_type(target, &subst)
+                }
                 Some(ResolvedTypeRef::Record { module_id, name }) => Type::Record {
                     module_id: *module_id,
                     name: name.clone(),
+                    type_args: resolved_args,
                 },
                 Some(ResolvedTypeRef::Choice { module_id, name }) => Type::Choice {
                     module_id: *module_id,
                     name: name.clone(),
+                    type_args: resolved_args,
                 },
                 Some(ResolvedTypeRef::Class { module_id, name }) => Type::Class {
                     module_id: *module_id,
                     name: name.clone(),
+                    type_args: resolved_args,
                 },
                 Some(ResolvedTypeRef::External { module_id, name }) => Type::External {
                     module_id: *module_id,
                     name: name.clone(),
+                    type_args: resolved_args,
                 },
                 None => {
                     diagnostics.push(Diagnostic::error(
                         "E301",
-                        format!("Unknown type '{}'", other),
+                        format!("Unknown generic type '{}'", name),
                         ty.span,
                     ));
                     Type::Unknown
                 }
-            },
-        },
-        TypeExprKind::List(inner) => {
-            Type::List(Box::new(resolve_type_expr(scope, diagnostics, inner)))
+            }
         }
+        TypeExprKind::TemplateLiteral(parts) => {
+            let checked_parts = parts
+                .iter()
+                .map(|p| match p {
+                    TemplateTypePart::Literal(s) => CheckedTemplateTypePart::Literal(s.clone()),
+                    TemplateTypePart::Type(te) => CheckedTemplateTypePart::Type(
+                        resolve_type_expr_with_params(scope, type_params, diagnostics, te),
+                    ),
+                })
+                .collect();
+            Type::TemplateLiteral(checked_parts)
+        }
+        TypeExprKind::List(inner) => Type::List(Box::new(resolve_type_expr_with_params(
+            scope,
+            type_params,
+            diagnostics,
+            inner,
+        ))),
         TypeExprKind::Map(k, v) => {
-            let rk = resolve_type_expr(scope, diagnostics, k);
-            if !matches!(rk, Type::Unknown) && !rk.is_valid_map_key() {
+            let rk = resolve_type_expr_with_params(scope, type_params, diagnostics, k);
+            if !matches!(rk, Type::Unknown | Type::TypeParam(_)) && !rk.is_valid_map_key() {
                 diagnostics.push(Diagnostic::error(
                     "E302",
                     format!(
@@ -6455,30 +6758,179 @@ fn resolve_type_expr(
                     k.span,
                 ));
             }
-            let rv = resolve_type_expr(scope, diagnostics, v);
+            let rv = resolve_type_expr_with_params(scope, type_params, diagnostics, v);
             Type::Map(Box::new(rk), Box::new(rv))
         }
-        TypeExprKind::Optional(inner) => {
-            Type::Optional(Box::new(resolve_type_expr(scope, diagnostics, inner)))
-        }
+        TypeExprKind::Optional(inner) => Type::Optional(Box::new(resolve_type_expr_with_params(
+            scope,
+            type_params,
+            diagnostics,
+            inner,
+        ))),
         TypeExprKind::Result(ok, err) => Type::Result(
-            Box::new(resolve_type_expr(scope, diagnostics, ok)),
-            Box::new(resolve_type_expr(scope, diagnostics, err)),
+            Box::new(resolve_type_expr_with_params(
+                scope,
+                type_params,
+                diagnostics,
+                ok,
+            )),
+            Box::new(resolve_type_expr_with_params(
+                scope,
+                type_params,
+                diagnostics,
+                err,
+            )),
         ),
-        TypeExprKind::Stream(inner) => {
-            Type::Stream(Box::new(resolve_type_expr(scope, diagnostics, inner)))
-        }
+        TypeExprKind::Stream(inner) => Type::Stream(Box::new(resolve_type_expr_with_params(
+            scope,
+            type_params,
+            diagnostics,
+            inner,
+        ))),
         TypeExprKind::Function { params, ret } => {
             let ps = params
                 .iter()
-                .map(|p| resolve_type_expr(scope, diagnostics, p))
+                .map(|p| resolve_type_expr_with_params(scope, type_params, diagnostics, p))
                 .collect();
-            let r = resolve_type_expr(scope, diagnostics, ret);
+            let r = resolve_type_expr_with_params(scope, type_params, diagnostics, ret);
             Type::Function {
                 params: ps,
                 ret: Box::new(r),
             }
         }
+    }
+}
+
+fn build_type_bindings(params: &[String], args: &[Type]) -> HashMap<String, Type> {
+    let mut map = HashMap::new();
+    for (p, a) in params.iter().zip(args.iter()) {
+        map.insert(p.clone(), a.clone());
+    }
+    map
+}
+
+fn type_contains_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam(_) => true,
+        Type::List(t) | Type::Optional(t) | Type::Future(t) | Type::Stream(t) => {
+            type_contains_param(t)
+        }
+        Type::Map(k, v) | Type::Result(k, v) => type_contains_param(k) || type_contains_param(v),
+        Type::Record { type_args, .. }
+        | Type::Choice { type_args, .. }
+        | Type::Class { type_args, .. }
+        | Type::External { type_args, .. } => type_args.iter().any(type_contains_param),
+        Type::TemplateLiteral(parts) => parts.iter().any(|p| match p {
+            CheckedTemplateTypePart::Literal(_) => false,
+            CheckedTemplateTypePart::Type(t) => type_contains_param(t),
+        }),
+        Type::Function { params, ret } => {
+            params.iter().any(type_contains_param) || type_contains_param(ret)
+        }
+        _ => false,
+    }
+}
+
+fn substitute_type(ty: &Type, bindings: &HashMap<String, Type>) -> Type {
+    if bindings.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::TypeParam(name) => bindings.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Type::List(t) => Type::List(Box::new(substitute_type(t, bindings))),
+        Type::Optional(t) => Type::Optional(Box::new(substitute_type(t, bindings))),
+        Type::Future(t) => Type::Future(Box::new(substitute_type(t, bindings))),
+        Type::Stream(t) => Type::Stream(Box::new(substitute_type(t, bindings))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(substitute_type(k, bindings)),
+            Box::new(substitute_type(v, bindings)),
+        ),
+        Type::Result(o, e) => Type::Result(
+            Box::new(substitute_type(o, bindings)),
+            Box::new(substitute_type(e, bindings)),
+        ),
+        Type::Record { module_id, name, type_args } => Type::Record {
+            module_id: *module_id,
+            name: name.clone(),
+            type_args: type_args.iter().map(|t| substitute_type(t, bindings)).collect(),
+        },
+        Type::Choice { module_id, name, type_args } => Type::Choice {
+            module_id: *module_id,
+            name: name.clone(),
+            type_args: type_args.iter().map(|t| substitute_type(t, bindings)).collect(),
+        },
+        Type::Class { module_id, name, type_args } => Type::Class {
+            module_id: *module_id,
+            name: name.clone(),
+            type_args: type_args.iter().map(|t| substitute_type(t, bindings)).collect(),
+        },
+        Type::External { module_id, name, type_args } => Type::External {
+            module_id: *module_id,
+            name: name.clone(),
+            type_args: type_args.iter().map(|t| substitute_type(t, bindings)).collect(),
+        },
+        Type::TemplateLiteral(parts) => Type::TemplateLiteral(
+            parts
+                .iter()
+                .map(|p| match p {
+                    CheckedTemplateTypePart::Literal(s) => CheckedTemplateTypePart::Literal(s.clone()),
+                    CheckedTemplateTypePart::Type(t) => {
+                        CheckedTemplateTypePart::Type(substitute_type(t, bindings))
+                    }
+                })
+                .collect(),
+        ),
+        Type::Function { params, ret } => Type::Function {
+            params: params.iter().map(|p| substitute_type(p, bindings)).collect(),
+            ret: Box::new(substitute_type(ret, bindings)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn bind_type_params(pattern: &Type, actual: &Type, bindings: &mut HashMap<String, Type>) {
+    match (pattern, actual) {
+        (Type::TypeParam(name), concrete) if !matches!(concrete, Type::Unknown) => {
+            bindings.entry(name.clone()).or_insert_with(|| concrete.clone());
+        }
+        (Type::List(p), Type::List(a))
+        | (Type::Optional(p), Type::Optional(a))
+        | (Type::Future(p), Type::Future(a))
+        | (Type::Stream(p), Type::Stream(a)) => bind_type_params(p, a, bindings),
+        (Type::Map(pk, pv), Type::Map(ak, av)) | (Type::Result(pk, pv), Type::Result(ak, av)) => {
+            bind_type_params(pk, ak, bindings);
+            bind_type_params(pv, av, bindings);
+        }
+        (
+            Type::Record { module_id: pm, name: pn, type_args: pa },
+            Type::Record { module_id: am, name: an, type_args: aa },
+        )
+        | (
+            Type::Choice { module_id: pm, name: pn, type_args: pa },
+            Type::Choice { module_id: am, name: an, type_args: aa },
+        )
+        | (
+            Type::Class { module_id: pm, name: pn, type_args: pa },
+            Type::Class { module_id: am, name: an, type_args: aa },
+        )
+        | (
+            Type::External { module_id: pm, name: pn, type_args: pa },
+            Type::External { module_id: am, name: an, type_args: aa },
+        ) if pm == am && pn == an => {
+            for (p, a) in pa.iter().zip(aa.iter()) {
+                bind_type_params(p, a, bindings);
+            }
+        }
+        (
+            Type::Function { params: pp, ret: pr },
+            Type::Function { params: ap, ret: ar },
+        ) => {
+            for (p, a) in pp.iter().zip(ap.iter()) {
+                bind_type_params(p, a, bindings);
+            }
+            bind_type_params(pr, ar, bindings);
+        }
+        _ => {}
     }
 }
 
@@ -6512,6 +6964,68 @@ fn unify_types(a: &Type, b: &Type) -> Option<Type> {
             })
         }
         (Type::Host { .. }, concrete) | (concrete, Type::Host { .. }) => Some(concrete.clone()),
+        (Type::TemplateLiteral(parts), Type::Text) | (Type::Text, Type::TemplateLiteral(parts)) => {
+            Some(Type::TemplateLiteral(parts.clone()))
+        }
+        (Type::TemplateLiteral(p1), Type::TemplateLiteral(p2)) if p1 == p2 => {
+            Some(Type::TemplateLiteral(p1.clone()))
+        }
+        (
+            Type::Record { module_id: m1, name: n1, type_args: a1 },
+            Type::Record { module_id: m2, name: n2, type_args: a2 },
+        ) if m1 == m2 && n1 == n2 && a1.len() == a2.len() => {
+            let mut args = Vec::with_capacity(a1.len());
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                args.push(unify_types(x, y)?);
+            }
+            Some(Type::Record {
+                module_id: *m1,
+                name: n1.clone(),
+                type_args: args,
+            })
+        }
+        (
+            Type::Choice { module_id: m1, name: n1, type_args: a1 },
+            Type::Choice { module_id: m2, name: n2, type_args: a2 },
+        ) if m1 == m2 && n1 == n2 && a1.len() == a2.len() => {
+            let mut args = Vec::with_capacity(a1.len());
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                args.push(unify_types(x, y)?);
+            }
+            Some(Type::Choice {
+                module_id: *m1,
+                name: n1.clone(),
+                type_args: args,
+            })
+        }
+        (
+            Type::Class { module_id: m1, name: n1, type_args: a1 },
+            Type::Class { module_id: m2, name: n2, type_args: a2 },
+        ) if m1 == m2 && n1 == n2 && a1.len() == a2.len() => {
+            let mut args = Vec::with_capacity(a1.len());
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                args.push(unify_types(x, y)?);
+            }
+            Some(Type::Class {
+                module_id: *m1,
+                name: n1.clone(),
+                type_args: args,
+            })
+        }
+        (
+            Type::External { module_id: m1, name: n1, type_args: a1 },
+            Type::External { module_id: m2, name: n2, type_args: a2 },
+        ) if m1 == m2 && n1 == n2 && a1.len() == a2.len() => {
+            let mut args = Vec::with_capacity(a1.len());
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                args.push(unify_types(x, y)?);
+            }
+            Some(Type::External {
+                module_id: *m1,
+                name: n1.clone(),
+                type_args: args,
+            })
+        }
         (Type::List(x), Type::List(y)) => Some(Type::List(Box::new(unify_types(x, y)?))),
         (Type::Future(x), Type::Future(y)) => Some(Type::Future(Box::new(unify_types(x, y)?))),
         (Type::Stream(x), Type::Stream(y)) => Some(Type::Stream(Box::new(unify_types(x, y)?))),
@@ -6638,6 +7152,7 @@ fn patch_block_return_type(stmts: &mut [CheckedStmt], ret_ty: &Type) {
             | CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
             | CheckedStmtKind::Discard(value)
+            | CheckedStmtKind::Throw(value)
             | CheckedStmtKind::Expr(value) => {
                 if let Some(ok_t) = enc_ok {
                     patch_or_fail_in_expr(value, ok_t);
@@ -6750,7 +7265,7 @@ fn block_always_returns(stmts: &[CheckedStmt]) -> bool {
 
 fn stmt_always_returns(stmt: &CheckedStmt) -> bool {
     match &stmt.kind {
-        CheckedStmtKind::Return(_) => true,
+        CheckedStmtKind::Return(_) | CheckedStmtKind::Throw(_) => true,
         CheckedStmtKind::If {
             then_stmts,
             else_stmts: Some(else_stmts),

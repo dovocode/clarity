@@ -409,10 +409,21 @@ impl<'a> GoModuleEmitter<'a> {
         // External Go package wrappers
         self.emit_external_wrappers();
 
+        // Type aliases
+        for alias in &self.module.type_aliases {
+            let type_name = go_type_ident(&alias.name, alias.public);
+            let tparams = format_go_type_params(&alias.type_params);
+            let target = self.go_type(&alias.target);
+            self.body
+                .push_str(&format!("type {}{} = {}\n\n", type_name, tparams, target));
+        }
+
         // Records
         for rec in &self.module.records {
             let type_name = go_type_ident(&rec.name, rec.public);
-            self.body.push_str(&format!("type {} struct {{\n", type_name));
+            let tparams = format_go_type_params(&rec.type_params);
+            self.body
+                .push_str(&format!("type {}{} struct {{\n", type_name, tparams));
             for (fname, fty) in &rec.fields {
                 let gty = self.go_type(fty);
                 self.body
@@ -424,17 +435,21 @@ impl<'a> GoModuleEmitter<'a> {
         // Choices (sealed interface + variant structs)
         for ch in &self.module.choices {
             let iface = go_type_ident(&ch.name, ch.public);
+            let tparams = format_go_type_params(&ch.type_params);
+            let targs = format_go_type_param_names(&ch.type_params);
             let marker = format!("isClarity_{}", ch.name);
             self.body.push_str(&format!(
-                "type {} interface {{\n\t{}()\n}}\n\n",
-                iface, marker
+                "type {}{} interface {{\n\t{}()\n}}\n\n",
+                iface, tparams, marker
             ));
             for var in &ch.variants {
                 let vstruct = go_variant_struct_name(&ch.name, &var.name, ch.public);
                 if var.fields.is_empty() {
-                    self.body.push_str(&format!("type {} struct{{}}\n", vstruct));
+                    self.body
+                        .push_str(&format!("type {}{} struct{{}}\n", vstruct, tparams));
                 } else {
-                    self.body.push_str(&format!("type {} struct {{\n", vstruct));
+                    self.body
+                        .push_str(&format!("type {}{} struct {{\n", vstruct, tparams));
                     for (fname, fty) in &var.fields {
                         let gty = self.go_type(fty);
                         self.body
@@ -442,8 +457,10 @@ impl<'a> GoModuleEmitter<'a> {
                     }
                     self.body.push_str("}\n");
                 }
-                self.body
-                    .push_str(&format!("func ({}) {}() {{}}\n\n", vstruct, marker));
+                self.body.push_str(&format!(
+                    "func ({}{}) {}() {{}}\n\n",
+                    vstruct, targs, marker
+                ));
             }
         }
 
@@ -455,6 +472,7 @@ impl<'a> GoModuleEmitter<'a> {
             } else {
                 go_func_ident(&func.name, func.public)
             };
+            let tparams = format_go_type_params(&func.type_params);
             let mut params = Vec::new();
             for (pname, pty) in &func.params {
                 let gty = self.go_type(pty);
@@ -466,8 +484,9 @@ impl<'a> GoModuleEmitter<'a> {
                 format!(" {}", self.go_type(&func.return_type))
             };
             self.body.push_str(&format!(
-                "func {}({}){} {{\n",
+                "func {}{}({}){} {{\n",
                 fn_name,
+                tparams,
                 params.join(", "),
                 ret_sig
             ));
@@ -596,6 +615,15 @@ impl<'a> GoModuleEmitter<'a> {
         }
     }
 
+    fn append_go_type_args(&mut self, base: String, type_args: &[Type]) -> String {
+        if type_args.is_empty() {
+            base
+        } else {
+            let args: Vec<String> = type_args.iter().map(|t| self.go_type_arg(t)).collect();
+            format!("{}[{}]", base, args.join(", "))
+        }
+    }
+
     fn go_type_arg(&mut self, ty: &Type) -> String {
         if *ty == Type::Nothing {
             "struct{}".to_string()
@@ -606,12 +634,13 @@ impl<'a> GoModuleEmitter<'a> {
 
     fn go_type(&mut self, ty: &Type) -> String {
         match ty {
-            Type::Text => "string".to_string(),
+            Type::Text | Type::TemplateLiteral(_) => "string".to_string(),
             Type::Whole => "int64".to_string(),
             Type::Decimal => "float64".to_string(),
             Type::Flag => "bool".to_string(),
             Type::Nothing => "".to_string(),
             Type::ClassRef => "any".to_string(),
+            Type::TypeParam(name) => name.clone(),
             Type::Future(inner) => self.go_type(inner),
             Type::Stream(inner) => {
                 let rt = self.use_rt();
@@ -631,57 +660,61 @@ impl<'a> GoModuleEmitter<'a> {
                 let et = self.go_type_arg(err_t);
                 format!("{}.Result[{}, {}]", rt, ot, et)
             }
-            Type::Record { module_id, name } => {
+            Type::Record { module_id, name, type_args } => {
                 let rec = self.program.record_def(*module_id, name);
                 let public = rec.map(|r| r.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                if *module_id == self.module.id {
+                let base = if *module_id == self.module.id {
                     gname
                 } else {
                     let alias = self.use_local_module(*module_id);
                     format!("{}.{}", alias, gname)
-                }
+                };
+                self.append_go_type_args(base, type_args)
             }
-            Type::Choice { module_id, name } => {
+            Type::Choice { module_id, name, type_args } => {
                 let ch = self.program.choice_def(*module_id, name);
                 let public = ch.map(|c| c.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                if *module_id == self.module.id {
+                let base = if *module_id == self.module.id {
                     gname
                 } else {
                     let alias = self.use_local_module(*module_id);
                     format!("{}.{}", alias, gname)
-                }
+                };
+                self.append_go_type_args(base, type_args)
             }
-            Type::Class { module_id, name } => {
+            Type::Class { module_id, name, type_args } => {
                 let cls = self.program.class_def(*module_id, name);
                 let public = cls.map(|c| c.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                if *module_id == self.module.id {
+                let base = if *module_id == self.module.id {
                     format!("*{}", gname)
                 } else {
                     let alias = self.use_local_module(*module_id);
                     format!("*{}.{}", alias, gname)
-                }
+                };
+                self.append_go_type_args(base, type_args)
             }
-            Type::External { module_id, name } => {
+            Type::External { module_id, name, type_args } => {
                 let Some(spec) = self
                     .program
                     .external_type_def(*module_id, name)
                     .and_then(|d| d.target_types.get(&Target::Go))
                     .cloned()
                 else {
-                    return to_pascal_case(name);
+                    return self.append_go_type_args(to_pascal_case(name), type_args);
                 };
                 // Rewrite package qualifier (e.g. "*url.URL" -> "*ext_url_1.URL", "*chi.Mux" for ".../chi/v5").
                 let pkg_short = go_package_short_name(&spec.package);
                 let alias = self.use_ext_pkg(&spec.package);
                 let needle = format!("{}.", pkg_short);
-                if spec.target_type.contains(&needle) {
+                let base = if spec.target_type.contains(&needle) {
                     spec.target_type.replacen(&needle, &format!("{}.", alias), 1)
                 } else {
                     spec.target_type
-                }
+                };
+                self.append_go_type_args(base, type_args)
             }
             Type::Host { go_type, .. } => {
                 if let Some(gt) = go_type {
@@ -990,6 +1023,11 @@ impl<'a> GoModuleEmitter<'a> {
                 } else {
                     self.body.push_str(&format!("{}return\n", pad));
                 }
+            }
+            CheckedStmtKind::Throw(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.body.push_str(&format!("{}panic({})\n", pad, val));
             }
             CheckedStmtKind::Yield(e) => {
                 let val = self.emit_expr(e, &mut prelude);
@@ -1470,14 +1508,11 @@ impl<'a> GoModuleEmitter<'a> {
                 format!("{}{{{}}}", gty, pairs.join(", "))
             }
             CheckedExprKind::RecordLit {
-                module_id,
-                name,
+                module_id: _,
+                name: _,
                 fields,
             } => {
-                let rec_ty = self.go_type(&Type::Record {
-                    module_id: *module_id,
-                    name: name.clone(),
-                });
+                let rec_ty = self.go_type(&expr.ty);
                 let fs: Vec<String> = fields
                     .iter()
                     .map(|(n, e)| format!("{}: {}", to_pascal_case(n), self.emit_expr(e, prelude)))
@@ -1485,16 +1520,13 @@ impl<'a> GoModuleEmitter<'a> {
                 format!("{}{{{}}}", rec_ty, fs.join(", "))
             }
             CheckedExprKind::RecordUpdate {
-                module_id,
-                name,
+                module_id: _,
+                name: _,
                 base,
                 updates,
             } => {
                 let b = self.emit_expr(base, prelude);
-                let rec_ty = self.go_type(&Type::Record {
-                    module_id: *module_id,
-                    name: name.clone(),
-                });
+                let rec_ty = self.go_type(&expr.ty);
                 let tmp = self.fresh_tmp("upd");
                 let mut lines = vec![format!("{} := {}", tmp, b)];
                 for (fname, fexpr) in updates {
@@ -1512,15 +1544,16 @@ impl<'a> GoModuleEmitter<'a> {
                 let ch = self.program.choice_def(*module_id, choice_name);
                 let public = ch.map(|c| c.public).unwrap_or(true);
                 let vstruct = go_variant_struct_name(choice_name, variant_name, public);
-                let iface = self.go_type(&Type::Choice {
-                    module_id: *module_id,
-                    name: choice_name.clone(),
-                });
+                let iface = self.go_type(&expr.ty);
+                let vtype_args = match &expr.ty {
+                    Type::Choice { type_args, .. } => self.append_go_type_args(String::new(), type_args),
+                    _ => String::new(),
+                };
                 if *module_id == self.module.id {
-                    format!("{}({}{{}})", iface, vstruct)
+                    format!("{}({}{}{{}})", iface, vstruct, vtype_args)
                 } else {
                     let alias = self.use_local_module(*module_id);
-                    format!("{}({}.{}{{}})", iface, alias, vstruct)
+                    format!("{}({}.{}{}{{}})", iface, alias, vstruct, vtype_args)
                 }
             }
             CheckedExprKind::ChoiceConstruct {
@@ -1532,19 +1565,20 @@ impl<'a> GoModuleEmitter<'a> {
                 let ch = self.program.choice_def(*module_id, choice_name);
                 let public = ch.map(|c| c.public).unwrap_or(true);
                 let vstruct = go_variant_struct_name(choice_name, variant_name, public);
-                let iface = self.go_type(&Type::Choice {
-                    module_id: *module_id,
-                    name: choice_name.clone(),
-                });
+                let iface = self.go_type(&expr.ty);
+                let vtype_args = match &expr.ty {
+                    Type::Choice { type_args, .. } => self.append_go_type_args(String::new(), type_args),
+                    _ => String::new(),
+                };
                 let fs: Vec<String> = args
                     .iter()
                     .map(|(n, e)| format!("{}: {}", to_pascal_case(n), self.emit_expr(e, prelude)))
                     .collect();
                 if *module_id == self.module.id {
-                    format!("{}({}{{{}}})", iface, vstruct, fs.join(", "))
+                    format!("{}({}{}{{{}}})", iface, vstruct, vtype_args, fs.join(", "))
                 } else {
                     let alias = self.use_local_module(*module_id);
-                    format!("{}({}.{}{{{}}})", iface, alias, vstruct, fs.join(", "))
+                    format!("{}({}.{}{}{{{}}})", iface, alias, vstruct, vtype_args, fs.join(", "))
                 }
             }
             CheckedExprKind::FieldAccess { target, field } => {
@@ -1875,6 +1909,23 @@ fn go_package_short_name(pkg_path: &str) -> &str {
         parts.next().unwrap_or(last)
     } else {
         last
+    }
+}
+
+fn format_go_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        let ps: Vec<String> = params.iter().map(|p| format!("{} any", p)).collect();
+        format!("[{}]", ps.join(", "))
+    }
+}
+
+fn format_go_type_param_names(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", params.join(", "))
     }
 }
 

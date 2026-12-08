@@ -538,10 +538,10 @@ impl RustMigrator {
         let vis = if is_public { "public " } else { "" };
         if let Some(ty) = ty_opt {
             self.out
-                .push_str(&format!("// {}constant {}: {} = {}\n\n", vis, cname, ty, val));
+                .push_str(&format!("{}constant {}: {} = {}\n\n", vis, cname, ty, val));
         } else {
             self.out
-                .push_str(&format!("// {}constant {} = {}\n\n", vis, cname, val));
+                .push_str(&format!("{}constant {} = {}\n\n", vis, cname, val));
         }
     }
 
@@ -2776,6 +2776,29 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         other => {
             if let Some(mapped) = ident_map.get(other) {
                 mapped.clone()
+            } else if let Some(la) = other.find('<')
+                && other.ends_with('>')
+            {
+                let base_raw = other[..la].trim();
+                let short = base_raw.rsplit("::").next().unwrap_or(base_raw);
+                let base = ident_map
+                    .get(short)
+                    .cloned()
+                    .unwrap_or_else(|| to_clarity_type_name(short));
+                let inner = &other[la + 1..other.len() - 1];
+                let args: Vec<String> = split_top_level(inner, ',', true)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty() && !a.starts_with('\''))
+                    .map(|a| map_rust_type(a, ident_map))
+                    .collect();
+                if args.is_empty() {
+                    base
+                } else if args.len() == 1 {
+                    format!("{} of {}", base, args[0])
+                } else {
+                    format!("{} of ({})", base, args.join(", "))
+                }
             } else {
                 let base = other.split('<').next().unwrap_or(other).trim();
                 to_clarity_type_name(base)

@@ -122,7 +122,7 @@
           }
         },
         {
-          "match": "\\b(marked\\s+with|handling|needs|using|borrowed|mutable|public|async|stream)\\b",
+          "match": "\\b(marked\\s+with|handling|needs|using|borrowed|mutable|constant|public|async|stream)\\b",
           "captures": {
             "1": { "name": "storage.modifier.clarity" }
           }
@@ -133,11 +133,11 @@
       "patterns": [
         {
           "name": "keyword.control.flow.clarity",
-          "match": "\\b(?:succeed\\s+with|fail\\s+with|or\\s+fail\\s+via|or\\s+fail\\s+with|or\\s+fail|or\\s+return|or\\s+default|or\\s+error|then\\s+transform|then\\s+try|then\\s+change\\s+error|then\\s+recover|wait\\s+for\\s+each|wait\\s+for|for\\s+each|anything\\s+else|else\\s+if|fails\\s+with)\\b"
+          "match": "\\b(?:succeed\\s+with|fail\\s+with|or\\s+fail\\s+via|or\\s+fail\\s+with|or\\s+fail|or\\s+return|or\\s+default|or\\s+error|then\\s+transform|then\\s+try|then\\s+change\\s+error|then\\s+recover|wait\\s+for\\s+each|wait\\s+for|for\\s+each|for\\s+any|text\\s+like|anything\\s+else|else\\s+if|fails\\s+with)\\b"
         },
         {
           "name": "keyword.control.clarity",
-          "match": "\\b(?:if|else|check|when|where|while|break|continue|return|succeed|fail|emit|wait|ignore|returning|emitting|through|via)\\b"
+          "match": "\\b(?:if|else|check|when|where|while|break|continue|return|succeed|fail|throw|emit|wait|ignore|returning|emitting|through|via)\\b"
         }
       ]
     },
