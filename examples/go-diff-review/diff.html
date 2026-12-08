@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Clarity Diff Review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 24px auto; max-width: 1320px; padding: 0 16px; line-height: 1.5; }
+  h1 { margin: 0 0 12px; }
+  h2 { font-size: 1.02rem; margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; position: sticky; top: 0; padding: 10px 0; backdrop-filter: blur(8px); z-index: 10; }
+  .seg { display: inline-flex; border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; overflow: hidden; }
+  .seg-btn { appearance: none; border: 0; background: transparent; color: inherit; padding: 6px 14px; font-size: 0.9rem; font-weight: 500; cursor: pointer; }
+  .seg-btn:hover { background: rgba(128,128,128,0.14); }
+  .seg-btn.active { background: #0284c7; color: #fff; }
+  .kbd-hint { font-size: 0.8rem; opacity: 0.72; }
+  kbd { border: 1px solid rgba(128,128,128,0.4); border-radius: 4px; padding: 1px 5px; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+  .file { border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; }
+  .file-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .file-toggle { appearance: none; border: 1px solid rgba(128,128,128,0.35); background: transparent; color: inherit; border-radius: 6px; padding: 4px 10px; font-size: 0.82rem; font-weight: 500; cursor: pointer; }
+  .file-toggle:hover { background: rgba(128,128,128,0.14); }
+  .badge { font-size: 0.78rem; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: rgba(100,116,139,0.18); }
+  .panes { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .pane-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; margin-bottom: 6px; }
+  body[data-view="clarity"] .pane-original { display: none; }
+  body[data-view="clarity"] .stat-original { display: none; }
+  body[data-view="original"] .pane-clarity { display: none; }
+  body[data-view="original"] .stat-clarity { display: none; }
+  body[data-view="split"] .panes { grid-template-columns: 1fr 1fr; }
+  body[data-view="split"] .file-toggle { display: none; }
+  .file[data-file-view="clarity"] .pane-clarity { display: block; }
+  .file[data-file-view="clarity"] .pane-original { display: none; }
+  .file[data-file-view="clarity"] .stat-clarity { display: inline; }
+  .file[data-file-view="clarity"] .stat-original { display: none; }
+  .file[data-file-view="original"] .pane-original { display: block; }
+  .file[data-file-view="original"] .pane-clarity { display: none; }
+  .file[data-file-view="original"] .stat-original { display: inline; }
+  .file[data-file-view="original"] .stat-clarity { display: none; }
+  @media (max-width: 860px) { body[data-view="split"] .panes { grid-template-columns: 1fr; } }
+  pre { margin: 0; padding: 12px; border-radius: 6px; background: rgba(128,128,128,0.1); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; }
+  .hunk { color: #0284c7; font-weight: 600; padding: 2px 4px; }
+  .add { background: rgba(34,197,94,0.18); padding: 1px 4px; }
+  .rem { background: rgba(239,68,68,0.18); padding: 1px 4px; }
+  .ctx { padding: 1px 4px; }
+  .add-stat { color: #16a34a; font-weight: 600; }
+  .rem-stat { color: #dc2626; font-weight: 600; }
+  .muted { opacity: 0.7; font-style: italic; margin: 4px 0; }
+</style>
+</head>
+<body data-view="clarity">
+<h1>Clarity Diff Review</h1>
+<div class="toolbar" role="group" aria-label="Syntax view toggle"><div class="seg"><button type="button" data-set-view="clarity" class="seg-btn active">Clarity</button><button type="button" data-set-view="original" class="seg-btn">Go</button><button type="button" data-set-view="split" class="seg-btn">Side by side</button></div><span class="kbd-hint">Keys: <kbd>c</kbd> Clarity &middot; <kbd>o</kbd> Go &middot; <kbd>s</kbd> Split</span></div>
+<p class="summary"><strong>1 file(s)</strong> &middot; Clarity (<span class="add-stat">+10</span> / <span class="rem-stat">-3</span>) &middot; Go (<span class="add-stat">+10</span> / <span class="rem-stat">-3</span>)</p>
+<section class="file">
+<div class="file-header"><h2>examples/go-diff-review/before.go -&gt; examples/go-diff-review/after.go <span class="badge">modified &middot; Go &harr; Clarity</span> <span class="stat-clarity"><span class="add-stat">+10</span> <span class="rem-stat">-3</span></span><span class="stat-original"><span class="add-stat">+10</span> <span class="rem-stat">-3</span></span></h2><button type="button" class="file-toggle" data-lang="Go">Show Go</button></div>
+<div class="panes">
+<div class="pane pane-clarity"><div class="pane-label">Clarity</div><pre class="diff"><div class="hunk">@@ -2,14 +2,18 @@</div><div class="ctx">      sku: Text</div><div class="ctx">      weight gram: Whole</div><div class="ctx">      quantity: Whole</div><div class="add">+     fragile: Boolean</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public to total weight (items: List of Shipment Item) returning Whole or fails with Text {</div><div class="ctx">      if items is empty {</div><div class="rem">-         fail with &quot;shipment has no items&quot;</div><div class="add">+         fail with &quot;cannot ship an empty order&quot;</div><div class="ctx">      }</div><div class="ctx">      mutable total: Whole = 0</div><div class="ctx">      for each item in items {</div><div class="add">+         if item.weight gram is at most 0 or item.quantity is at most 0 {</div><div class="add">+             fail with &quot;item weight and quantity must be positive&quot;</div><div class="add">+         }</div><div class="ctx">          add item.weight gram * item.quantity to total</div><div class="ctx">      }</div><div class="ctx">      succeed with total</div><div class="hunk">@@ -17,15 +21,18 @@</div><div class="ctx">  </div><div class="ctx">  public to estimate shipping cents (items: List of Shipment Item, express: Boolean) returning Whole or fails with Text {</div><div class="ctx">      weight = total weight(items) or fail</div><div class="add">+     if weight is above 30000 {</div><div class="add">+         fail with &quot;shipment exceeds 30kg limit&quot;</div><div class="add">+     }</div><div class="ctx">      base = 500 + (weight/500)*150</div><div class="ctx">      if express {</div><div class="rem">-         succeed with base + 900</div><div class="add">+         succeed with base + 1200</div><div class="ctx">      }</div><div class="ctx">      succeed with base</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public to print estimate (items: List of Shipment Item) {</div><div class="rem">-     check estimate shipping cents(items, false) {</div><div class="add">+     check estimate shipping cents(items, true) {</div><div class="ctx">          when ok(cents) {</div><div class="ctx">              print(cents)</div><div class="ctx">          }</div></pre></div>
+<div class="pane pane-original"><div class="pane-label">Go</div><pre class="diff"><div class="hunk">@@ -9,14 +9,18 @@</div><div class="ctx">  	SKU        string `json:&quot;sku&quot;`</div><div class="ctx">  	WeightGram int64  `json:&quot;weight_gram&quot;`</div><div class="ctx">  	Quantity   int64  `json:&quot;quantity&quot;`</div><div class="add">+ 	Fragile    bool   `json:&quot;fragile&quot;`</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  func TotalWeight(items []ShipmentItem) (int64, error) {</div><div class="ctx">  	if len(items) == 0 {</div><div class="rem">- 		return 0, errors.New(&quot;shipment has no items&quot;)</div><div class="add">+ 		return 0, errors.New(&quot;cannot ship an empty order&quot;)</div><div class="ctx">  	}</div><div class="ctx">  	var total int64 = 0</div><div class="ctx">  	for _, item := range items {</div><div class="add">+ 		if item.WeightGram &lt;= 0 || item.Quantity &lt;= 0 {</div><div class="add">+ 			return 0, errors.New(&quot;item weight and quantity must be positive&quot;)</div><div class="add">+ 		}</div><div class="ctx">  		total += item.WeightGram * item.Quantity</div><div class="ctx">  	}</div><div class="ctx">  	return total, nil</div><div class="hunk">@@ -27,15 +31,18 @@</div><div class="ctx">  	if err != nil {</div><div class="ctx">  		return 0, err</div><div class="ctx">  	}</div><div class="add">+ 	if weight &gt; 30000 {</div><div class="add">+ 		return 0, errors.New(&quot;shipment exceeds 30kg limit&quot;)</div><div class="add">+ 	}</div><div class="ctx">  	base := 500 + (weight/500)*150</div><div class="ctx">  	if express {</div><div class="rem">- 		return base + 900, nil</div><div class="add">+ 		return base + 1200, nil</div><div class="ctx">  	}</div><div class="ctx">  	return base, nil</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  func PrintEstimate(items []ShipmentItem) {</div><div class="rem">- 	cents, err := EstimateShippingCents(items, false)</div><div class="add">+ 	cents, err := EstimateShippingCents(items, true)</div><div class="ctx">  	if err != nil {</div><div class="ctx">  		fmt.Println(err)</div><div class="ctx">  		return</div></pre></div>
+</div>
+</section>
+
+<script>
+(() => {
+  const setGlobalView = (view) => {
+    document.body.dataset.view = view;
+    document.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.setView === view);
+    });
+    document.querySelectorAll('.file').forEach((sec) => {
+      delete sec.dataset.fileView;
+      const btn = sec.querySelector('.file-toggle');
+      if (btn) {
+        btn.textContent = view === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+      }
+    });
+  };
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setGlobalView(btn.dataset.setView));
+  });
+  document.querySelectorAll('.file-toggle').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = btn.closest('.file');
+      const current = sec.dataset.fileView || document.body.dataset.view;
+      const next = current === 'original' ? 'clarity' : 'original';
+      sec.dataset.fileView = next;
+      btn.textContent = next === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'c' || e.key === '1') setGlobalView('clarity');
+    else if (e.key === 'o' || e.key === '2') setGlobalView('original');
+    else if (e.key === 's' || e.key === '3') setGlobalView('split');
+  });
+})();
+</script>
+</body>
+</html>

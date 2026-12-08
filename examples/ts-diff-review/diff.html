@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Clarity Diff Review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 24px auto; max-width: 1320px; padding: 0 16px; line-height: 1.5; }
+  h1 { margin: 0 0 12px; }
+  h2 { font-size: 1.02rem; margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; position: sticky; top: 0; padding: 10px 0; backdrop-filter: blur(8px); z-index: 10; }
+  .seg { display: inline-flex; border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; overflow: hidden; }
+  .seg-btn { appearance: none; border: 0; background: transparent; color: inherit; padding: 6px 14px; font-size: 0.9rem; font-weight: 500; cursor: pointer; }
+  .seg-btn:hover { background: rgba(128,128,128,0.14); }
+  .seg-btn.active { background: #0284c7; color: #fff; }
+  .kbd-hint { font-size: 0.8rem; opacity: 0.72; }
+  kbd { border: 1px solid rgba(128,128,128,0.4); border-radius: 4px; padding: 1px 5px; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+  .file { border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; }
+  .file-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .file-toggle { appearance: none; border: 1px solid rgba(128,128,128,0.35); background: transparent; color: inherit; border-radius: 6px; padding: 4px 10px; font-size: 0.82rem; font-weight: 500; cursor: pointer; }
+  .file-toggle:hover { background: rgba(128,128,128,0.14); }
+  .badge { font-size: 0.78rem; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: rgba(100,116,139,0.18); }
+  .panes { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .pane-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; margin-bottom: 6px; }
+  body[data-view="clarity"] .pane-original { display: none; }
+  body[data-view="clarity"] .stat-original { display: none; }
+  body[data-view="original"] .pane-clarity { display: none; }
+  body[data-view="original"] .stat-clarity { display: none; }
+  body[data-view="split"] .panes { grid-template-columns: 1fr 1fr; }
+  body[data-view="split"] .file-toggle { display: none; }
+  .file[data-file-view="clarity"] .pane-clarity { display: block; }
+  .file[data-file-view="clarity"] .pane-original { display: none; }
+  .file[data-file-view="clarity"] .stat-clarity { display: inline; }
+  .file[data-file-view="clarity"] .stat-original { display: none; }
+  .file[data-file-view="original"] .pane-original { display: block; }
+  .file[data-file-view="original"] .pane-clarity { display: none; }
+  .file[data-file-view="original"] .stat-original { display: inline; }
+  .file[data-file-view="original"] .stat-clarity { display: none; }
+  @media (max-width: 860px) { body[data-view="split"] .panes { grid-template-columns: 1fr; } }
+  pre { margin: 0; padding: 12px; border-radius: 6px; background: rgba(128,128,128,0.1); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; }
+  .hunk { color: #0284c7; font-weight: 600; padding: 2px 4px; }
+  .add { background: rgba(34,197,94,0.18); padding: 1px 4px; }
+  .rem { background: rgba(239,68,68,0.18); padding: 1px 4px; }
+  .ctx { padding: 1px 4px; }
+  .add-stat { color: #16a34a; font-weight: 600; }
+  .rem-stat { color: #dc2626; font-weight: 600; }
+  .muted { opacity: 0.7; font-style: italic; margin: 4px 0; }
+</style>
+</head>
+<body data-view="clarity">
+<h1>Clarity Diff Review</h1>
+<div class="toolbar" role="group" aria-label="Syntax view toggle"><div class="seg"><button type="button" data-set-view="clarity" class="seg-btn active">Clarity</button><button type="button" data-set-view="original" class="seg-btn">TypeScript</button><button type="button" data-set-view="split" class="seg-btn">Side by side</button></div><span class="kbd-hint">Keys: <kbd>c</kbd> Clarity &middot; <kbd>o</kbd> TypeScript &middot; <kbd>s</kbd> Split</span></div>
+<p class="summary"><strong>1 file(s)</strong> &middot; Clarity (<span class="add-stat">+9</span> / <span class="rem-stat">-2</span>) &middot; TypeScript (<span class="add-stat">+10</span> / <span class="rem-stat">-3</span>)</p>
+<section class="file">
+<div class="file-header"><h2>examples/ts-diff-review/before.ts -&gt; examples/ts-diff-review/after.ts <span class="badge">modified &middot; TypeScript &harr; Clarity</span> <span class="stat-clarity"><span class="add-stat">+9</span> <span class="rem-stat">-2</span></span><span class="stat-original"><span class="add-stat">+10</span> <span class="rem-stat">-3</span></span></h2><button type="button" class="file-toggle" data-lang="TypeScript">Show TypeScript</button></div>
+<div class="panes">
+<div class="pane pane-clarity"><div class="pane-label">Clarity</div><pre class="diff"><div class="hunk">@@ -2,17 +2,22 @@</div><div class="ctx">      description: Text</div><div class="ctx">      unit cents: Whole</div><div class="ctx">      quantity: Whole</div><div class="add">+     discount percent: optional Whole</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public choice Payment Plan {</div><div class="ctx">      prepaid</div><div class="ctx">      net days(days: Whole)</div><div class="ctx">      installments(count: Whole)</div><div class="add">+     custom(note: Text)</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public to calculate subtotal (items: List of Invoice Item) returning Whole {</div><div class="ctx">      mutable total = 0</div><div class="ctx">      for each item in items {</div><div class="add">+         if item.quantity is at most 0 or item.unit cents is below 0 {</div><div class="add">+             continue</div><div class="add">+         }</div><div class="ctx">          add item.unit cents * item.quantity to total</div><div class="ctx">      }</div><div class="ctx">      return total</div><div class="hunk">@@ -20,8 +25,10 @@</div><div class="ctx">  </div><div class="ctx">  public to format invoice summary (customer name: Text, items: List of Invoice Item, plan: Payment Plan) returning Text {</div><div class="ctx">      subtotal = calculate subtotal(items)</div><div class="rem">-     tier = if subtotal is at least 50000 { &quot;enterprise&quot; } else { &quot;standard&quot; }</div><div class="add">+     tax = (subtotal * 19) / 100</div><div class="add">+     grand total = subtotal + tax</div><div class="add">+     tier = if grand total is at least 50000 { &quot;enterprise&quot; } else { &quot;standard&quot; }</div><div class="ctx">      status = if items is empty { &quot;empty&quot; } else { &quot;ready&quot; }</div><div class="rem">-     return &quot;{customer name} ({tier}, {status}): {subtotal} cents&quot;</div><div class="add">+     return &quot;{customer name} ({tier}, {status}): {grand total} cents incl. tax&quot;</div><div class="ctx">  }</div><div class="ctx">  </div></pre></div>
+<div class="pane pane-original"><div class="pane-label">TypeScript</div><pre class="diff"><div class="hunk">@@ -2,16 +2,21 @@</div><div class="ctx">      description: string;</div><div class="ctx">      unitCents: number;</div><div class="ctx">      quantity: number;</div><div class="add">+     discountPercent?: number;</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  export type PaymentPlan =</div><div class="ctx">      | { kind: &quot;prepaid&quot; }</div><div class="ctx">      | { kind: &quot;netDays&quot;; days: number }</div><div class="rem">-     | { kind: &quot;installments&quot;; count: number };</div><div class="add">+     | { kind: &quot;installments&quot;; count: number }</div><div class="add">+     | { kind: &quot;custom&quot;; note: string };</div><div class="ctx">  </div><div class="ctx">  export function calculateSubtotal(items: InvoiceItem[]): number {</div><div class="ctx">      let total = 0;</div><div class="ctx">      for (const item of items) {</div><div class="add">+         if (item.quantity &lt;= 0 || item.unitCents &lt; 0) {</div><div class="add">+             continue;</div><div class="add">+         }</div><div class="ctx">          total += item.unitCents * item.quantity;</div><div class="ctx">      }</div><div class="ctx">      return total;</div><div class="hunk">@@ -23,7 +28,9 @@</div><div class="ctx">      plan: PaymentPlan,</div><div class="ctx">  ): string {</div><div class="ctx">      const subtotal = calculateSubtotal(items);</div><div class="rem">-     const tier = subtotal &gt;= 50000 ? &quot;enterprise&quot; : &quot;standard&quot;;</div><div class="add">+     const tax = (subtotal * 19) / 100;</div><div class="add">+     const grandTotal = subtotal + tax;</div><div class="add">+     const tier = grandTotal &gt;= 50000 ? &quot;enterprise&quot; : &quot;standard&quot;;</div><div class="ctx">      const status = items.length === 0 ? &quot;empty&quot; : &quot;ready&quot;;</div><div class="rem">-     return `${customerName} (${tier}, ${status}): ${subtotal} cents`;</div><div class="add">+     return `${customerName} (${tier}, ${status}): ${grandTotal} cents incl. tax`;</div><div class="ctx">  }</div></pre></div>
+</div>
+</section>
+
+<script>
+(() => {
+  const setGlobalView = (view) => {
+    document.body.dataset.view = view;
+    document.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.setView === view);
+    });
+    document.querySelectorAll('.file').forEach((sec) => {
+      delete sec.dataset.fileView;
+      const btn = sec.querySelector('.file-toggle');
+      if (btn) {
+        btn.textContent = view === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+      }
+    });
+  };
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setGlobalView(btn.dataset.setView));
+  });
+  document.querySelectorAll('.file-toggle').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = btn.closest('.file');
+      const current = sec.dataset.fileView || document.body.dataset.view;
+      const next = current === 'original' ? 'clarity' : 'original';
+      sec.dataset.fileView = next;
+      btn.textContent = next === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'c' || e.key === '1') setGlobalView('clarity');
+    else if (e.key === 'o' || e.key === '2') setGlobalView('original');
+    else if (e.key === 's' || e.key === '3') setGlobalView('split');
+  });
+})();
+</script>
+</body>
+</html>

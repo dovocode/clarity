@@ -7,8 +7,10 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod host_go;
 pub mod lexer;
+pub mod migrate;
 pub mod parser;
 pub mod project;
+pub mod review;
 pub mod types;
 pub mod verify;
 

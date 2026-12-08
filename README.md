@@ -111,6 +111,18 @@ async to main {
 # Create a new project
 cargo run -- init my-app
 
+# Migrate an existing TypeScript, Go, or Rust codebase (or single file) to Clarity
+cargo run -- migrate ./my-ts-app --out ./my-clarity-app --report --verify
+cargo run -- migrate ./my-go-app --from go --dry-run
+cargo run -- migrate ./my-rust-crate --from rust --out ./my-clarity-crate
+
+# Review TypeScript, Go, or Rust code and Git diffs in plain-English Clarity syntax
+cargo run -- diff                          # working tree diff in Clarity syntax
+cargo run -- diff main...HEAD              # PR/branch diff in Clarity syntax
+cargo run -- diff --staged --format html --out review.html
+cargo run -- diff old.rs new.rs            # compare two files (or use with `git difftool -y -x 'clarity diff'`)
+cargo run -- review src/pricing.ts --side-by-side
+
 # Type-check Clarity + host compilers (tsc --strict, go build/vet, cargo check)
 cargo run -- check examples/order-calculator --target all
 
@@ -133,5 +145,6 @@ cargo run -- run examples/order-calculator --target rust
 - `examples/http-ts-hono` — Hono HTTP server with flat deep `when error(invalid id(raw))` / `when error(not found(id))` matching
 - `examples/http-go-chi` & `examples/http-go-stdlib` — Go Chi and `net/http` servers
 - `examples/http-rust-tiny-http` & `examples/http-rust-axum` — Rust `tiny_http` and Axum servers
+- `examples/rust-diff-review`, `examples/ts-diff-review`, & `examples/go-diff-review` — Non-Clarity Rust, TypeScript, and Go before/after files with interactive HTML Clarity diffs (`Clarity` / `Original` / `Side by side` toggle)
 
 See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for the complete syntax and diagnostics reference.

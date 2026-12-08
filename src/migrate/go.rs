@@ -1,0 +1,1139 @@
+//! Go (`.go`) -> Clarity (`.clarity`) source migrator.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::migrate::MigratedSource;
+use crate::migrate::common::{
+    detect_mutated_vars, find_matching_delim, find_plain_assignment, indent_lines, line_number_at,
+    rewrite_common_expr, split_block_statements, split_top_level, strip_c_style_comments,
+};
+use crate::migrate::naming::{
+    to_clarity_action_name, to_clarity_type_name, to_clarity_value_name,
+};
+
+struct GoMigrator<'a> {
+    cleaned: String,
+    go_module: Option<&'a str>,
+    out: String,
+    warnings: Vec<(usize, String)>,
+    has_main: bool,
+    exported_symbols: Vec<String>,
+    ident_map: HashMap<String, String>,
+    known_records: HashSet<String>,
+}
+
+pub fn migrate_go_source(source: &str, go_module: Option<&str>) -> MigratedSource {
+    let cleaned = strip_c_style_comments(source);
+    let mut m = GoMigrator {
+        cleaned,
+        go_module,
+        out: String::new(),
+        warnings: Vec::new(),
+        has_main: false,
+        exported_symbols: Vec::new(),
+        ident_map: HashMap::new(),
+        known_records: HashSet::new(),
+    };
+    m.migrate_all();
+    MigratedSource {
+        clarity_code: m.out,
+        warnings: m.warnings,
+        has_main: m.has_main,
+        exported_symbols: m.exported_symbols,
+    }
+}
+
+impl<'a> GoMigrator<'a> {
+    fn migrate_all(&mut self) {
+        let src = self.cleaned.clone();
+        let bytes = src.as_bytes();
+        let mut pos = 0usize;
+
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+
+            let line = line_number_at(&src, pos);
+            let rest = &src[pos..];
+
+            // `package <name>`
+            if starts_with_kw(rest, "package") {
+                pos += next_line_end(rest);
+                continue;
+            }
+
+            // `import (...)` or `import "..."`
+            if starts_with_kw(rest, "import") {
+                let after = rest["import".len()..].trim_start();
+                let offset = rest.len() - after.len();
+                if after.starts_with('(')
+                    && let Some(rp) = find_matching_delim(after, 0, b'(', b')')
+                {
+                    for imp_line in after[1..rp].lines() {
+                        self.emit_go_import_spec(imp_line.trim(), line);
+                    }
+                    pos += offset + rp + 1;
+                    continue;
+                } else {
+                    let end = next_line_end(after);
+                    self.emit_go_import_spec(after[..end].trim(), line);
+                    pos += offset + end;
+                    continue;
+                }
+            }
+
+            // `type Name struct { ... }` or `type Name Base`
+            if starts_with_kw(rest, "type") {
+                if let Some(consumed) = self.emit_type_decl(rest, line) {
+                    pos += consumed;
+                    continue;
+                }
+            }
+
+            // `func ...`
+            if starts_with_kw(rest, "func") {
+                if let Some(consumed) = self.emit_func_decl(rest, line) {
+                    pos += consumed;
+                    continue;
+                }
+            }
+
+            // `const (...)` / `var (...)` top-level
+            if starts_with_kw(rest, "const") || starts_with_kw(rest, "var") {
+                let end = find_go_top_decl_end(rest);
+                let snippet = rest[..end].trim();
+                self.warnings.push((
+                    line,
+                    format!(
+                        "Top-level Go declaration '{}' has no direct Clarity top-level equivalent; move into an action.",
+                        truncate_snippet(snippet)
+                    ),
+                ));
+                self.out.push_str(&format!(
+                    "// TODO(clarity-migrate): {}\n\n",
+                    snippet.replace('\n', " ")
+                ));
+                pos += end;
+                continue;
+            }
+
+            let end = next_line_end(rest).max(1);
+            let snippet = rest[..end].trim();
+            if !snippet.is_empty() {
+                self.warnings.push((
+                    line,
+                    format!(
+                        "Unsupported top-level Go construct: {}",
+                        truncate_snippet(snippet)
+                    ),
+                ));
+                self.out.push_str(&format!(
+                    "// TODO(clarity-migrate): {}\n\n",
+                    snippet.replace('\n', " ")
+                ));
+            }
+            pos += end;
+        }
+    }
+
+    fn emit_go_import_spec(&mut self, spec: &str, _line: usize) {
+        let s = spec.trim();
+        if s.is_empty() {
+            return;
+        }
+        let (alias_opt, pkg_raw) = if let Some((a, p)) = s.split_once(' ') {
+            (Some(a.trim()), p.trim())
+        } else {
+            (None, s)
+        };
+        let pkg = pkg_raw.trim_matches('"');
+        // `fmt` and `errors` are translated directly to Clarity built-ins (`print`, `fail with`)
+        if pkg == "fmt" || pkg == "errors" {
+            return;
+        }
+
+        if let Some(module_prefix) = self.go_module
+            && let Some(sub) = pkg.strip_prefix(&format!("{}/", module_prefix))
+        {
+            self.out.push_str(&format!(
+                "// TODO(clarity-migrate): replace local Go package import with named Clarity symbols:\n\
+                 // from \"./{}\" use {{ ... }}\n",
+                sub
+            ));
+            return;
+        }
+
+        let alias = alias_opt
+            .filter(|&a| a != "_" && a != ".")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                pkg.rsplit('/')
+                    .next()
+                    .unwrap_or(pkg)
+                    .to_string()
+            });
+        let safe_alias = to_clarity_value_name(&alias);
+        self.ident_map.insert(alias, safe_alias.clone());
+        self.out
+            .push_str(&format!("from go \"{}\" as {}\n", pkg, safe_alias));
+    }
+
+    fn emit_type_decl(&mut self, rest: &str, line: usize) -> Option<usize> {
+        let after = rest["type".len()..].trim_start();
+        let offset = rest.len() - after.len();
+        let line_end = next_line_end(after);
+        let first_line = after[..line_end].trim();
+
+        // `type Name struct { ... }`
+        if first_line.contains("struct") {
+            let lb = after.find('{')?;
+            let rb = find_matching_delim(after, lb, b'{', b'}')?;
+            let raw_name = after[..lb]
+                .split_whitespace()
+                .next()?
+                .trim();
+            let is_public = is_go_exported(raw_name);
+            let clarity_name = to_clarity_type_name(raw_name);
+            self.ident_map
+                .insert(raw_name.to_string(), clarity_name.clone());
+            self.known_records.insert(clarity_name.clone());
+            if is_public {
+                self.exported_symbols.push(clarity_name.clone());
+            }
+
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+            let vis = if is_public { "public " } else { "" };
+            self.out
+                .push_str(&format!("{}record {} {{\n", vis, clarity_name));
+            for field_line in after[lb + 1..rb].lines() {
+                // Strip struct tags `` `json:"..."` ``
+                let f = field_line.split('`').next().unwrap_or("").trim();
+                if f.is_empty() {
+                    continue;
+                }
+                let mut parts = f.split_whitespace();
+                let Some(fname_raw) = parts.next() else {
+                    continue;
+                };
+                let ftype_raw: String = parts.collect::<Vec<_>>().join(" ");
+                if ftype_raw.is_empty() {
+                    continue;
+                }
+                let fname = to_clarity_value_name(fname_raw);
+                let ftype = map_go_type(&ftype_raw, &self.ident_map);
+                self.out.push_str(&format!("    {}: {}\n", fname, ftype));
+            }
+            self.out.push_str("}\n\n");
+            return Some(offset + rb + 1);
+        }
+
+        // `type Name interface { ... }` -> record TODO
+        if first_line.contains("interface") {
+            if let Some(lb) = after.find('{')
+                && let Some(rb) = find_matching_delim(after, lb, b'{', b'}')
+            {
+                let snippet = after[..=rb].trim();
+                self.warnings.push((
+                    line,
+                    format!(
+                        "Go interface '{}' needs manual Clarity design (choice or action types).",
+                        truncate_snippet(first_line)
+                    ),
+                ));
+                self.out.push_str(&format!(
+                    "// TODO(clarity-migrate): Go interface:\n// {}\n\n",
+                    snippet.replace('\n', "\n// ")
+                ));
+                return Some(offset + rb + 1);
+            }
+        }
+
+        // `type Name BaseType`
+        let parts: Vec<&str> = first_line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let raw_name = parts[0];
+            let base_raw = parts[1..].join(" ");
+            let base_raw = base_raw.trim_start_matches('=').trim();
+            let is_public = is_go_exported(raw_name);
+            let clarity_name = to_clarity_type_name(raw_name);
+            self.ident_map
+                .insert(raw_name.to_string(), clarity_name.clone());
+            if is_public {
+                self.exported_symbols.push(clarity_name.clone());
+            }
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+            let vis = if is_public { "public " } else { "" };
+            self.out.push_str(&format!(
+                "{}type {} = {}\n\n",
+                vis,
+                clarity_name,
+                map_go_type(base_raw, &self.ident_map)
+            ));
+            return Some(offset + line_end);
+        }
+
+        None
+    }
+
+    fn emit_func_decl(&mut self, rest: &str, line: usize) -> Option<usize> {
+        let mut cursor = rest["func".len()..].trim_start();
+        let mut receiver_param: Option<(String, String, String)> = None;
+
+        // Optional method receiver `func (r *Order) Total() int`
+        if cursor.starts_with('(') {
+            let rp = find_matching_delim(cursor, 0, b'(', b')')?;
+            let recv_inner = cursor[1..rp].trim();
+            let mut rparts = recv_inner.split_whitespace();
+            if let (Some(rname), Some(rty)) = (rparts.next(), rparts.next()) {
+                let clean_ty = rty.trim_start_matches('*');
+                let cname = to_clarity_value_name(rname);
+                let cty = map_go_type(clean_ty, &self.ident_map);
+                receiver_param = Some((rname.to_string(), cname, cty));
+            }
+            cursor = cursor[rp + 1..].trim_start();
+        }
+
+        let lp = cursor.find('(')?;
+        let raw_name = cursor[..lp].trim();
+        let rp = find_matching_delim(cursor, lp, b'(', b')')?;
+        let lb_rel = cursor[rp + 1..].find('{')?;
+        let lb = rp + 1 + lb_rel;
+        let rb = find_matching_delim(cursor, lb, b'{', b'}')?;
+
+        let params_raw = &cursor[lp + 1..rp];
+        let ret_raw = cursor[rp + 1..lb].trim();
+        let body = &cursor[lb + 1..rb];
+
+        let is_public = is_go_exported(raw_name);
+        let clarity_name = to_clarity_action_name(raw_name);
+        if clarity_name == "main" {
+            self.has_main = true;
+        }
+        self.ident_map
+            .insert(raw_name.to_string(), clarity_name.clone());
+        if is_public {
+            self.exported_symbols.push(clarity_name.clone());
+        }
+
+        let mut local_map = self.ident_map.clone();
+        let mut params = Vec::new();
+        if let Some((orig, cname, cty)) = receiver_param {
+            local_map.insert(orig, cname.clone());
+            params.push((cname, cty));
+        }
+        for (orig, cty) in parse_go_params(params_raw, &self.ident_map) {
+            let cname = to_clarity_value_name(&orig);
+            local_map.insert(orig, cname.clone());
+            params.push((cname, cty));
+        }
+
+        let (ret_clause, is_fallible) = map_go_return_type(ret_raw, &self.ident_map);
+
+        if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+            self.out.push('\n');
+        }
+        let vis = if is_public { "public " } else { "" };
+        let sig = if params.is_empty() {
+            clarity_name.clone()
+        } else {
+            let p: Vec<String> = params
+                .iter()
+                .map(|(n, ty)| format!("{}: {}", n, ty))
+                .collect();
+            format!("{} ({})", clarity_name, p.join(", "))
+        };
+        self.out
+            .push_str(&format!("{}to {}{} {{\n", vis, sig, ret_clause));
+
+        let translated = self.translate_block(body, &mut local_map, is_fallible, line);
+        self.out.push_str(&indent_lines(&translated, 4));
+        self.out.push_str("}\n\n");
+
+        let consumed = (rest.len() - cursor.len()) + rb + 1;
+        Some(consumed)
+    }
+
+    fn translate_block(
+        &mut self,
+        body: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        base_line: usize,
+    ) -> String {
+        let mutated = detect_mutated_vars(body);
+        let stmts = split_block_statements(body);
+        let mut out = String::new();
+        let mut idx = 0usize;
+
+        while idx < stmts.len() {
+            let s = stmts[idx].trim();
+            if s.is_empty() {
+                idx += 1;
+                continue;
+            }
+
+            // `if ... { ... } [else ...]`
+            if starts_with_kw(s, "if") {
+                if let Some(translated) =
+                    self.translate_if_chain(s, local_map, is_fallible, base_line)
+                {
+                    out.push_str(&translated);
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // `for ... { ... }`
+            if starts_with_kw(s, "for") {
+                if let Some(translated) =
+                    self.translate_for_loop(s, local_map, is_fallible, base_line)
+                {
+                    out.push_str(&translated);
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // `switch ... { ... }`
+            if starts_with_kw(s, "switch") {
+                if let Some(translated) =
+                    self.translate_switch(s, local_map, is_fallible, base_line)
+                {
+                    out.push_str(&translated);
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // Idiomatic Go error propagation in fallible function:
+            //   val, err := call(...)
+            //   if err != nil { return ..., err }
+            if is_fallible
+                && let Some((lhs, rhs)) = s.split_once(":=")
+                && let Some((val_var, err_var)) = lhs.split_once(',')
+                && idx + 1 < stmts.len()
+                && is_go_err_return_check(stmts[idx + 1].trim(), err_var.trim())
+            {
+                let raw_val = val_var.trim();
+                let cvar = to_clarity_value_name(raw_val);
+                let expr = self.translate_expr(rhs.trim(), local_map);
+                local_map.insert(raw_val.to_string(), cvar.clone());
+                let mut_kw = if mutated.contains(raw_val) {
+                    "mutable "
+                } else {
+                    ""
+                };
+                out.push_str(&format!("{}{} = {} or fail\n", mut_kw, cvar, expr));
+                idx += 2;
+                continue;
+            }
+
+            // Idiomatic Go error check in non-fallible function (e.g. `main`):
+            //   val, err := call(...)
+            //   if err != nil { ... }
+            //   <rest>
+            if !is_fallible
+                && let Some((lhs, rhs)) = s.split_once(":=")
+                && let Some((val_var, err_var)) = lhs.split_once(',')
+                && idx + 1 < stmts.len()
+                && let Some(err_body_raw) = extract_go_err_block(stmts[idx + 1].trim(), err_var.trim())
+            {
+                let raw_val = val_var.trim();
+                let raw_err = err_var.trim();
+                let cval = to_clarity_value_name(raw_val);
+                let cerr = to_clarity_value_name(raw_err);
+                let expr = self.translate_expr(rhs.trim(), local_map);
+
+                let mut ok_map = local_map.clone();
+                ok_map.insert(raw_val.to_string(), cval.clone());
+                let rest_raw = stmts[idx + 2..].join("\n");
+                let ok_body = self.translate_block(&rest_raw, &mut ok_map, is_fallible, base_line);
+
+                let mut err_map = local_map.clone();
+                err_map.insert(raw_err.to_string(), cerr.clone());
+                let err_body_no_ret: String = err_body_raw
+                    .lines()
+                    .filter(|l| l.trim() != "return")
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let err_body =
+                    self.translate_block(&err_body_no_ret, &mut err_map, is_fallible, base_line);
+
+                out.push_str(&format!("check {} {{\n", expr));
+                out.push_str(&format!("    when ok({}) {{\n", cval));
+                out.push_str(&indent_lines(&ok_body, 8));
+                out.push_str("    }\n");
+                out.push_str(&format!("    when error({}) {{\n", cerr));
+                out.push_str(&indent_lines(&err_body, 8));
+                out.push_str("    }\n");
+                out.push_str("}\n");
+                break;
+            }
+
+            // Short declaration `x := expr`
+            if let Some((lhs, rhs)) = s.split_once(":=") {
+                let raw_var = lhs.trim();
+                let cvar = to_clarity_value_name(raw_var);
+                let expr = self.translate_expr(rhs.trim(), local_map);
+                local_map.insert(raw_var.to_string(), cvar.clone());
+                let mut_kw = if mutated.contains(raw_var) {
+                    "mutable "
+                } else {
+                    ""
+                };
+                out.push_str(&format!("{}{} = {}\n", mut_kw, cvar, expr));
+                idx += 1;
+                continue;
+            }
+
+            // `var x T = expr` or `var x T`
+            if let Some(rest) = s.strip_prefix("var ") {
+                if let Some(eq) = find_plain_assignment(rest) {
+                    let lhs = rest[..eq].trim();
+                    let rhs = rest[eq + 1..].trim();
+                    let mut parts = lhs.split_whitespace();
+                    let raw_var = parts.next().unwrap_or("value");
+                    let ty_raw: String = parts.collect::<Vec<_>>().join(" ");
+                    let cvar = to_clarity_value_name(raw_var);
+                    let expr = self.translate_expr(rhs, local_map);
+                    local_map.insert(raw_var.to_string(), cvar.clone());
+                    let mut_kw = if mutated.contains(raw_var) {
+                        "mutable "
+                    } else {
+                        ""
+                    };
+                    if ty_raw.is_empty() {
+                        out.push_str(&format!("{}{} = {}\n", mut_kw, cvar, expr));
+                    } else {
+                        let cty = map_go_type(&ty_raw, local_map);
+                        out.push_str(&format!("{}{}: {} = {}\n", mut_kw, cvar, cty, expr));
+                    }
+                    idx += 1;
+                    continue;
+                } else {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(raw_var), Some(first_ty)) = (parts.next(), parts.next()) {
+                        let mut ty_raw = first_ty.to_string();
+                        for p in parts {
+                            ty_raw.push(' ');
+                            ty_raw.push_str(p);
+                        }
+                        let cvar = to_clarity_value_name(raw_var);
+                        let cty = map_go_type(&ty_raw, local_map);
+                        let zero = default_value_for_clarity_type(&cty);
+                        local_map.insert(raw_var.to_string(), cvar.clone());
+                        let mut_kw = if mutated.contains(raw_var) {
+                            "mutable "
+                        } else {
+                            ""
+                        };
+                        out.push_str(&format!("{}{}: {} = {}\n", mut_kw, cvar, cty, zero));
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // `return ...`
+            if s == "return" {
+                out.push_str("return\n");
+                idx += 1;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("return ") {
+                out.push_str(&self.translate_return(rest.trim(), local_map, is_fallible));
+                idx += 1;
+                continue;
+            }
+
+            if s == "break" || s == "continue" {
+                out.push_str(s);
+                out.push('\n');
+                idx += 1;
+                continue;
+            }
+
+            // `fmt.Println(...)`
+            if let Some(rest) = s.strip_prefix("fmt.Println(")
+                && let Some(inner) = rest.strip_suffix(')')
+            {
+                let expr = self.translate_expr(inner.trim(), local_map);
+                out.push_str(&format!("print({})\n", expr));
+                idx += 1;
+                continue;
+            }
+
+            // `delete(m, k)` -> `remove k from m`
+            if let Some(rest) = s.strip_prefix("delete(")
+                && let Some(inner) = rest.strip_suffix(')')
+            {
+                let args = split_top_level(inner, ',', false);
+                if args.len() == 2 {
+                    let m = self.translate_expr(args[0], local_map);
+                    let k = self.translate_expr(args[1], local_map);
+                    out.push_str(&format!("remove {} from {}\n", k, m));
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // `xs = append(xs, v)` -> `append v to xs`
+            if let Some(eq) = find_plain_assignment(s) {
+                let lhs = s[..eq].trim();
+                let rhs = s[eq + 1..].trim();
+                if let Some(rest) = rhs.strip_prefix("append(")
+                    && let Some(inner) = rest.strip_suffix(')')
+                {
+                    let args = split_top_level(inner, ',', false);
+                    if args.len() == 2 && args[0].trim() == lhs {
+                        let target = self.translate_expr(lhs, local_map);
+                        let val = self.translate_expr(args[1], local_map);
+                        out.push_str(&format!("append {} to {}\n", val, target));
+                        idx += 1;
+                        continue;
+                    }
+                }
+                // `m[k] = v` -> `set m at k to v`
+                if let Some(lb) = lhs.find('[')
+                    && lhs.ends_with(']')
+                {
+                    let map_name = self.translate_expr(&lhs[..lb], local_map);
+                    let key = self.translate_expr(&lhs[lb + 1..lhs.len() - 1], local_map);
+                    let val = self.translate_expr(rhs, local_map);
+                    out.push_str(&format!("set {} at {} to {}\n", map_name, key, val));
+                    idx += 1;
+                    continue;
+                }
+                let target = self.translate_expr(lhs, local_map);
+                let val = self.translate_expr(rhs, local_map);
+                out.push_str(&format!("set {} to {}\n", target, val));
+                idx += 1;
+                continue;
+            }
+
+            // `x++` / `x--` / `x += e` / `x -= e`
+            if let Some(lhs) = s.strip_suffix("++") {
+                let var = self.translate_expr(lhs.trim(), local_map);
+                out.push_str(&format!("increase {} by 1\n", var));
+                idx += 1;
+                continue;
+            }
+            if let Some(lhs) = s.strip_suffix("--") {
+                let var = self.translate_expr(lhs.trim(), local_map);
+                out.push_str(&format!("decrease {} by 1\n", var));
+                idx += 1;
+                continue;
+            }
+            if let Some((lhs, rhs)) = s.split_once("+=") {
+                let target = self.translate_expr(lhs.trim(), local_map);
+                let val = self.translate_expr(rhs.trim(), local_map);
+                out.push_str(&format!("add {} to {}\n", val, target));
+                idx += 1;
+                continue;
+            }
+            if let Some((lhs, rhs)) = s.split_once("-=") {
+                let target = self.translate_expr(lhs.trim(), local_map);
+                let val = self.translate_expr(rhs.trim(), local_map);
+                out.push_str(&format!("subtract {} from {}\n", val, target));
+                idx += 1;
+                continue;
+            }
+
+            let expr = self.translate_expr(s, local_map);
+            out.push_str(&expr);
+            out.push('\n');
+            idx += 1;
+        }
+
+        out
+    }
+
+    fn translate_return(
+        &self,
+        rest: &str,
+        local_map: &HashMap<String, String>,
+        is_fallible: bool,
+    ) -> String {
+        if is_fallible {
+            let parts = split_top_level(rest, ',', false);
+            if parts.len() == 2 {
+                let val_part = parts[0].trim();
+                let err_part = parts[1].trim();
+                if err_part == "nil" {
+                    return format!("succeed with {}\n", self.translate_expr(val_part, local_map));
+                }
+                let err_expr = unwrap_go_error_expr(err_part, local_map, self);
+                return format!("fail with {}\n", err_expr);
+            }
+            if rest == "nil" {
+                return "succeed with none\n".to_string();
+            }
+        }
+        format!("return {}\n", self.translate_expr(rest, local_map))
+    }
+
+    fn translate_if_chain(
+        &mut self,
+        s: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        base_line: usize,
+    ) -> Option<String> {
+        let mut out = String::new();
+        let mut cursor = s.trim();
+        let mut first = true;
+
+        loop {
+            if first {
+                cursor = cursor.strip_prefix("if")?.trim_start();
+            } else if let Some(after_else) = cursor.strip_prefix("else") {
+                let after_else = after_else.trim_start();
+                if let Some(after_if) = after_else.strip_prefix("if") {
+                    cursor = after_if.trim_start();
+                    out.push_str(" else ");
+                } else {
+                    let lb = after_else.find('{')?;
+                    let rb = find_matching_delim(after_else, lb, b'{', b'}')?;
+                    let inner =
+                        self.translate_block(&after_else[lb + 1..rb], local_map, is_fallible, base_line);
+                    out.push_str(" else {\n");
+                    out.push_str(&indent_lines(&inner, 4));
+                    out.push_str("}\n");
+                    return Some(out);
+                }
+            } else {
+                out.push('\n');
+                return Some(out);
+            }
+
+            let lb = cursor.find('{')?;
+            let cond = self.translate_expr(&cursor[..lb], local_map);
+            let rb = find_matching_delim(cursor, lb, b'{', b'}')?;
+            let inner = self.translate_block(&cursor[lb + 1..rb], local_map, is_fallible, base_line);
+
+            out.push_str(&format!("if {} {{\n", cond));
+            out.push_str(&indent_lines(&inner, 4));
+            out.push('}');
+
+            cursor = cursor[rb + 1..].trim_start();
+            first = false;
+            if cursor.is_empty() {
+                out.push('\n');
+                return Some(out);
+            }
+        }
+    }
+
+    fn translate_for_loop(
+        &mut self,
+        s: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        base_line: usize,
+    ) -> Option<String> {
+        let rest = s.strip_prefix("for")?.trim_start();
+        let lb = rest.find('{')?;
+        let rb = find_matching_delim(rest, lb, b'{', b'}')?;
+        let header = rest[..lb].trim();
+        let body = &rest[lb + 1..rb];
+
+        // `for { ... }`
+        if header.is_empty() {
+            let inner = self.translate_block(body, local_map, is_fallible, base_line);
+            let mut out = "while true {\n".to_string();
+            out.push_str(&indent_lines(&inner, 4));
+            out.push_str("}\n");
+            return Some(out);
+        }
+
+        // `for k, v := range xs` or `for _, item := range xs`
+        if let Some((lhs, rhs)) = header.split_once(":=")
+            && let Some(iter_raw) = rhs.trim().strip_prefix("range ")
+        {
+            let iter_expr = self.translate_expr(iter_raw.trim(), local_map);
+            let vars: Vec<&str> = lhs.split(',').map(str::trim).collect();
+            let loop_hdr = if vars.len() == 2 && vars[0] == "_" {
+                let cvar = to_clarity_value_name(vars[1]);
+                local_map.insert(vars[1].to_string(), cvar.clone());
+                format!("for each {} in {}", cvar, iter_expr)
+            } else if vars.len() == 2 {
+                let k = to_clarity_value_name(vars[0]);
+                let v = to_clarity_value_name(vars[1]);
+                local_map.insert(vars[0].to_string(), k.clone());
+                local_map.insert(vars[1].to_string(), v.clone());
+                format!("for each {}, {} in {}", k, v, iter_expr)
+            } else {
+                let k = to_clarity_value_name(vars[0]);
+                local_map.insert(vars[0].to_string(), k.clone());
+                format!("for each {} in {}", k, iter_expr)
+            };
+            let inner = self.translate_block(body, local_map, is_fallible, base_line);
+            let mut out = format!("{} {{\n", loop_hdr);
+            out.push_str(&indent_lines(&inner, 4));
+            out.push_str("}\n");
+            return Some(out);
+        }
+
+        // C-style `for i := 0; i < n; i++`
+        let parts: Vec<&str> = header.split(';').map(str::trim).collect();
+        if parts.len() == 3 {
+            if let Some((raw_var, start_raw)) = parts[0].split_once(":=") {
+                let raw_var = raw_var.trim();
+                let cvar = to_clarity_value_name(raw_var);
+                let start_c = self.translate_expr(start_raw.trim(), local_map);
+                let (inclusive, end_raw) = if let Some((_, rhs)) = parts[1].split_once("<=") {
+                    (true, rhs.trim())
+                } else if let Some((_, rhs)) = parts[1].split_once('<') {
+                    (false, rhs.trim())
+                } else {
+                    return None;
+                };
+                let end_c = self.translate_expr(end_raw, local_map);
+                local_map.insert(raw_var.to_string(), cvar.clone());
+                let inner = self.translate_block(body, local_map, is_fallible, base_line);
+                let range_kw = if inclusive { "through" } else { "to" };
+                let mut out = format!(
+                    "for each {} from {} {} {} {{\n",
+                    cvar, start_c, range_kw, end_c
+                );
+                out.push_str(&indent_lines(&inner, 4));
+                out.push_str("}\n");
+                return Some(out);
+            }
+        }
+
+        // `for cond { ... }` -> `while cond { ... }`
+        let cond = self.translate_expr(header, local_map);
+        let inner = self.translate_block(body, local_map, is_fallible, base_line);
+        let mut out = format!("while {} {{\n", cond);
+        out.push_str(&indent_lines(&inner, 4));
+        out.push_str("}\n");
+        Some(out)
+    }
+
+    fn translate_switch(
+        &mut self,
+        s: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        base_line: usize,
+    ) -> Option<String> {
+        let rest = s.strip_prefix("switch")?.trim_start();
+        let lb = rest.find('{')?;
+        let rb = find_matching_delim(rest, lb, b'{', b'}')?;
+        let scrutinee = self.translate_expr(&rest[..lb], local_map);
+        let inner = &rest[lb + 1..rb];
+
+        let mut out = format!("check {} {{\n", scrutinee);
+        let mut current_pat: Option<String> = None;
+        let mut current_lines: Vec<String> = Vec::new();
+
+        let flush_arm = |pat: Option<String>,
+                         lines: &mut Vec<String>,
+                         out: &mut String,
+                         this: &mut GoMigrator<'a>,
+                         local_map: &mut HashMap<String, String>| {
+            if let Some(p) = pat {
+                let raw_body = lines.join("\n");
+                let body = this.translate_block(&raw_body, local_map, is_fallible, base_line);
+                out.push_str(&format!("    when {} {{\n", p));
+                out.push_str(&indent_lines(&body, 8));
+                out.push_str("    }\n");
+            }
+            lines.clear();
+        };
+
+        for line in inner.lines() {
+            let t = line.trim();
+            if let Some(rest_case) = t.strip_prefix("case ")
+                && let Some((pat_raw, after_colon)) = rest_case.split_once(':')
+            {
+                flush_arm(current_pat.take(), &mut current_lines, &mut out, self, local_map);
+                let pats: Vec<String> = split_top_level(pat_raw, ',', false)
+                    .into_iter()
+                    .map(|p| self.translate_expr(p, local_map))
+                    .collect();
+                current_pat = Some(pats.join(" or "));
+                if !after_colon.trim().is_empty() {
+                    current_lines.push(after_colon.trim().to_string());
+                }
+            } else if let Some(after_colon) = t.strip_prefix("default:") {
+                flush_arm(current_pat.take(), &mut current_lines, &mut out, self, local_map);
+                current_pat = Some("anything else".to_string());
+                if !after_colon.trim().is_empty() {
+                    current_lines.push(after_colon.trim().to_string());
+                }
+            } else if !t.is_empty() {
+                current_lines.push(t.to_string());
+            }
+        }
+        flush_arm(current_pat.take(), &mut current_lines, &mut out, self, local_map);
+        out.push_str("}\n");
+        Some(out)
+    }
+
+    fn translate_expr(&self, raw: &str, local_map: &HashMap<String, String>) -> String {
+        let s = raw.trim();
+        if s.is_empty() {
+            return String::new();
+        }
+
+        // `len(x) == 0` -> `x is empty`
+        if let Some(rest) = s.strip_prefix("len(") {
+            if let Some(inner) = rest.strip_suffix(") == 0") {
+                return format!("{} is empty", self.translate_expr(inner, local_map));
+            }
+            if let Some(inner) = rest
+                .strip_suffix(") > 0")
+                .or_else(|| rest.strip_suffix(") != 0"))
+            {
+                return format!("{} is not empty", self.translate_expr(inner, local_map));
+            }
+            if let Some(inner) = rest.strip_suffix(')') {
+                return format!("length of ({})", self.translate_expr(inner, local_map));
+            }
+        }
+
+        // Slice literal `[]T{a, b, c}` -> `[a, b, c]`
+        if s.starts_with("[]")
+            && let Some(lb) = s.find('{')
+            && s.ends_with('}')
+        {
+            let inner = &s[lb + 1..s.len() - 1];
+            let elems: Vec<String> = split_top_level(inner, ',', false)
+                .into_iter()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(|e| self.translate_expr(e, local_map))
+                .collect();
+            return format!("[{}]", elems.join(", "));
+        }
+
+        // Struct literal `LineItem{Title: "Coffee", Cents: 1800}` -> `Line Item { title: "Coffee", cents: 1800 }`
+        if let Some(lb) = s.find('{')
+            && s.ends_with('}')
+        {
+            let type_part = s[..lb].trim().trim_start_matches('&');
+            if !type_part.is_empty()
+                && type_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                let clarity_ty = local_map
+                    .get(type_part)
+                    .cloned()
+                    .unwrap_or_else(|| to_clarity_type_name(type_part));
+                let inner = &s[lb + 1..s.len() - 1];
+                let mut fields = Vec::new();
+                for pair in split_top_level(inner, ',', false) {
+                    let pair = pair.trim();
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    if let Some((k, v)) = pair.split_once(':') {
+                        fields.push(format!(
+                            "{}: {}",
+                            to_clarity_value_name(k.trim()),
+                            self.translate_expr(v.trim(), local_map)
+                        ));
+                    } else {
+                        fields.push(self.translate_expr(pair, local_map));
+                    }
+                }
+                return format!("{} {{ {} }}", clarity_ty, fields.join(", "));
+            }
+        }
+
+        rewrite_common_expr(s, local_map, false)
+    }
+}
+
+fn unwrap_go_error_expr(
+    err_part: &str,
+    local_map: &HashMap<String, String>,
+    migrator: &GoMigrator<'_>,
+) -> String {
+    if let Some(rest) = err_part.strip_prefix("errors.New(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return migrator.translate_expr(inner.trim(), local_map);
+    }
+    if let Some(rest) = err_part.strip_prefix("fmt.Errorf(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return migrator.translate_expr(inner.trim(), local_map);
+    }
+    migrator.translate_expr(err_part, local_map)
+}
+
+fn is_go_err_return_check(stmt: &str, err_var: &str) -> bool {
+    let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.starts_with(&format!("if{}!=nil{{return", err_var))
+        && compact.ends_with(&format!("{}}}", err_var))
+}
+
+fn extract_go_err_block<'a>(stmt: &'a str, err_var: &str) -> Option<&'a str> {
+    let rest = stmt.strip_prefix("if")?.trim_start();
+    let lb = rest.find('{')?;
+    let cond: String = rest[..lb].chars().filter(|c| !c.is_whitespace()).collect();
+    if cond != format!("{}!=nil", err_var) {
+        return None;
+    }
+    let rb = find_matching_delim(rest, lb, b'{', b'}')?;
+    Some(&rest[lb + 1..rb])
+}
+
+fn parse_go_params(params_raw: &str, ident_map: &HashMap<String, String>) -> Vec<(String, String)> {
+    let raw_parts: Vec<&str> = split_top_level(params_raw, ',', false)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Go allows grouped types: `a, b int, s string`
+    let mut parsed: Vec<(String, Option<String>)> = Vec::new();
+    for part in raw_parts {
+        let mut ws = part.split_whitespace();
+        let Some(name) = ws.next() else {
+            continue;
+        };
+        let rest: String = ws.collect::<Vec<_>>().join(" ");
+        if rest.is_empty() {
+            parsed.push((name.to_string(), None));
+        } else {
+            parsed.push((name.to_string(), Some(map_go_type(&rest, ident_map))));
+        }
+    }
+
+    // Back-propagate grouped types from right to left
+    let mut last_ty = "Text".to_string();
+    for (_, ty_opt) in parsed.iter_mut().rev() {
+        match ty_opt {
+            Some(t) => last_ty = t.clone(),
+            None => *ty_opt = Some(last_ty.clone()),
+        }
+    }
+
+    parsed
+        .into_iter()
+        .map(|(n, ty)| (n, ty.unwrap_or_else(|| "Text".to_string())))
+        .collect()
+}
+
+fn map_go_return_type(raw: &str, ident_map: &HashMap<String, String>) -> (String, bool) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return (String::new(), false);
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let parts: Vec<&str> = split_top_level(&t[1..t.len() - 1], ',', false)
+            .into_iter()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() == 2 && parts[1] == "error" {
+            let ok_ty = map_go_type(parts[0], ident_map);
+            return (format!(" returning {} or fails with Text", ok_ty), true);
+        }
+    }
+    if t == "error" {
+        return (" returning Nothing or fails with Text".to_string(), true);
+    }
+    (format!(" returning {}", map_go_type(t, ident_map)), false)
+}
+
+pub fn map_go_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
+    let t = raw.trim();
+    if let Some(elem) = t.strip_prefix("[]") {
+        return format!("List of {}", map_go_type(elem, ident_map));
+    }
+    if let Some(rest) = t.strip_prefix("map[")
+        && let Some(rb) = rest.find(']')
+    {
+        let k = &rest[..rb];
+        let v = &rest[rb + 1..];
+        return format!(
+            "Map of {} to {}",
+            map_go_type(k, ident_map),
+            map_go_type(v, ident_map)
+        );
+    }
+    if let Some(inner) = t.strip_prefix('*') {
+        return format!("optional {}", map_go_type(inner, ident_map));
+    }
+
+    match t {
+        "string" => "Text".to_string(),
+        "bool" => "Boolean".to_string(),
+        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
+        | "uint64" | "uintptr" | "byte" | "rune" => "Whole".to_string(),
+        "float32" | "float64" => "Decimal".to_string(),
+        "error" => "Text".to_string(),
+        other => {
+            if let Some(mapped) = ident_map.get(other) {
+                mapped.clone()
+            } else {
+                to_clarity_type_name(other)
+            }
+        }
+    }
+}
+
+fn default_value_for_clarity_type(ty: &str) -> &'static str {
+    match ty {
+        "Whole" => "0",
+        "Decimal" => "0.0",
+        "Boolean" => "false",
+        "Text" => "\"\"",
+        t if t.starts_with("List of ") => "[]",
+        t if t.starts_with("Map of ") => "{}",
+        t if t.starts_with("optional ") => "none",
+        _ => "none",
+    }
+}
+
+fn is_go_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn starts_with_kw(s: &str, kw: &str) -> bool {
+    let Some(rest) = s.strip_prefix(kw) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn next_line_end(s: &str) -> usize {
+    s.find('\n').map(|i| i + 1).unwrap_or(s.len())
+}
+
+fn find_go_top_decl_end(s: &str) -> usize {
+    let first_nl = s.find('\n').unwrap_or(s.len());
+    if let Some(lp) = s[..first_nl].find('(')
+        && let Some(rp) = find_matching_delim(s, lp, b'(', b')')
+    {
+        return rp + 1;
+    }
+    next_line_end(s)
+}
+
+fn truncate_snippet(s: &str) -> String {
+    let one_line = s.replace('\n', " ");
+    if one_line.len() > 80 {
+        format!("{}...", &one_line[..80])
+    } else {
+        one_line
+    }
+}

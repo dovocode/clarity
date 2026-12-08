@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Clarity Diff Review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 24px auto; max-width: 1320px; padding: 0 16px; line-height: 1.5; }
+  h1 { margin: 0 0 12px; }
+  h2 { font-size: 1.02rem; margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; position: sticky; top: 0; padding: 10px 0; backdrop-filter: blur(8px); z-index: 10; }
+  .seg { display: inline-flex; border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; overflow: hidden; }
+  .seg-btn { appearance: none; border: 0; background: transparent; color: inherit; padding: 6px 14px; font-size: 0.9rem; font-weight: 500; cursor: pointer; }
+  .seg-btn:hover { background: rgba(128,128,128,0.14); }
+  .seg-btn.active { background: #0284c7; color: #fff; }
+  .kbd-hint { font-size: 0.8rem; opacity: 0.72; }
+  kbd { border: 1px solid rgba(128,128,128,0.4); border-radius: 4px; padding: 1px 5px; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+  .file { border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; }
+  .file-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .file-toggle { appearance: none; border: 1px solid rgba(128,128,128,0.35); background: transparent; color: inherit; border-radius: 6px; padding: 4px 10px; font-size: 0.82rem; font-weight: 500; cursor: pointer; }
+  .file-toggle:hover { background: rgba(128,128,128,0.14); }
+  .badge { font-size: 0.78rem; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: rgba(100,116,139,0.18); }
+  .panes { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .pane-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; margin-bottom: 6px; }
+  body[data-view="clarity"] .pane-original { display: none; }
+  body[data-view="clarity"] .stat-original { display: none; }
+  body[data-view="original"] .pane-clarity { display: none; }
+  body[data-view="original"] .stat-clarity { display: none; }
+  body[data-view="split"] .panes { grid-template-columns: 1fr 1fr; }
+  body[data-view="split"] .file-toggle { display: none; }
+  .file[data-file-view="clarity"] .pane-clarity { display: block; }
+  .file[data-file-view="clarity"] .pane-original { display: none; }
+  .file[data-file-view="clarity"] .stat-clarity { display: inline; }
+  .file[data-file-view="clarity"] .stat-original { display: none; }
+  .file[data-file-view="original"] .pane-original { display: block; }
+  .file[data-file-view="original"] .pane-clarity { display: none; }
+  .file[data-file-view="original"] .stat-original { display: inline; }
+  .file[data-file-view="original"] .stat-clarity { display: none; }
+  @media (max-width: 860px) { body[data-view="split"] .panes { grid-template-columns: 1fr; } }
+  pre { margin: 0; padding: 12px; border-radius: 6px; background: rgba(128,128,128,0.1); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; }
+  .hunk { color: #0284c7; font-weight: 600; padding: 2px 4px; }
+  .add { background: rgba(34,197,94,0.18); padding: 1px 4px; }
+  .rem { background: rgba(239,68,68,0.18); padding: 1px 4px; }
+  .ctx { padding: 1px 4px; }
+  .add-stat { color: #16a34a; font-weight: 600; }
+  .rem-stat { color: #dc2626; font-weight: 600; }
+  .muted { opacity: 0.7; font-style: italic; margin: 4px 0; }
+</style>
+</head>
+<body data-view="clarity">
+<h1>Clarity Diff Review</h1>
+<div class="toolbar" role="group" aria-label="Syntax view toggle"><div class="seg"><button type="button" data-set-view="clarity" class="seg-btn active">Clarity</button><button type="button" data-set-view="original" class="seg-btn">Rust</button><button type="button" data-set-view="split" class="seg-btn">Side by side</button></div><span class="kbd-hint">Keys: <kbd>c</kbd> Clarity &middot; <kbd>o</kbd> Rust &middot; <kbd>s</kbd> Split</span></div>
+<p class="summary"><strong>1 file(s)</strong> &middot; Clarity (<span class="add-stat">+11</span> / <span class="rem-stat">-3</span>) &middot; Rust (<span class="add-stat">+11</span> / <span class="rem-stat">-3</span>)</p>
+<section class="file">
+<div class="file-header"><h2>examples/rust-diff-review/before.rs -&gt; examples/rust-diff-review/after.rs <span class="badge">modified &middot; Rust &harr; Clarity</span> <span class="stat-clarity"><span class="add-stat">+11</span> <span class="rem-stat">-3</span></span><span class="stat-original"><span class="add-stat">+11</span> <span class="rem-stat">-3</span></span></h2><button type="button" class="file-toggle" data-lang="Rust">Show Rust</button></div>
+<div class="panes">
+<div class="pane pane-clarity"><div class="pane-label">Clarity</div><pre class="diff"><div class="hunk">@@ -1,6 +1,6 @@</div><div class="ctx">  // macro ensure positive {</div><div class="ctx">  //     when ($val:expr) {</div><div class="rem">- //         assert ($val is above 0) with (&quot;amount must be positive&quot;)</div><div class="add">+ //         assert ($val is at least 1) with (&quot;amount must be at least 1 cent&quot;)</div><div class="ctx">  //     }</div><div class="ctx">  // }</div><div class="ctx">  </div><div class="hunk">@@ -8,6 +8,7 @@</div><div class="ctx">      title: Text</div><div class="ctx">      cents: Whole</div><div class="ctx">      quantity: Whole</div><div class="add">+     taxable: Boolean</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public choice Discount {</div><div class="hunk">@@ -18,10 +19,11 @@</div><div class="ctx">  </div><div class="ctx">  public to calculate subtotal (items: List of Line Item) returning Whole or fails with Text {</div><div class="ctx">      if items is empty {</div><div class="rem">-         fail with &quot;order has no items&quot;</div><div class="add">+         fail with &quot;cannot price an empty order&quot;</div><div class="ctx">      }</div><div class="ctx">      mutable total: Whole = 0</div><div class="ctx">      for each item in items {</div><div class="add">+         expand ensure positive (item.cents)</div><div class="ctx">          add item.cents * item.quantity to total</div><div class="ctx">      }</div><div class="ctx">      succeed with total</div><div class="hunk">@@ -34,11 +36,17 @@</div><div class="ctx">              succeed with amount</div><div class="ctx">          }</div><div class="ctx">          when percentage(p) where p is below 0 or p is above 100 {</div><div class="rem">-             fail with &quot;invalid percent&quot;</div><div class="add">+             fail with &quot;percentage must be between 0 and 100&quot;</div><div class="ctx">          }</div><div class="ctx">          when percentage(p) {</div><div class="ctx">              saved = (amount * p) / 100</div><div class="ctx">              succeed with amount - saved</div><div class="add">+         }</div><div class="add">+         when fixed(cents) where cents is below 0 {</div><div class="add">+             fail with &quot;fixed discount cannot be negative&quot;</div><div class="add">+         }</div><div class="add">+         when fixed(cents) where cents is above amount {</div><div class="add">+             succeed with 0</div><div class="ctx">          }</div><div class="ctx">          when fixed(cents) {</div><div class="ctx">              succeed with amount - cents</div></pre></div>
+<div class="pane pane-original"><div class="pane-label">Rust</div><pre class="diff"><div class="hunk">@@ -1,6 +1,6 @@</div><div class="ctx">  macro_rules! ensure_positive {</div><div class="ctx">      ($val:expr) =&gt; {</div><div class="rem">-         assert!($val &gt; 0, &quot;amount must be positive&quot;);</div><div class="add">+         assert!($val &gt;= 1, &quot;amount must be at least 1 cent&quot;);</div><div class="ctx">      };</div><div class="ctx">  }</div><div class="ctx">  </div><div class="hunk">@@ -9,6 +9,7 @@</div><div class="ctx">      pub title: String,</div><div class="ctx">      pub cents: i64,</div><div class="ctx">      pub quantity: i64,</div><div class="add">+     pub taxable: bool,</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  #[derive(Debug, Clone)]</div><div class="hunk">@@ -20,10 +21,11 @@</div><div class="ctx">  </div><div class="ctx">  pub fn calculate_subtotal(items: Vec&lt;LineItem&gt;) -&gt; Result&lt;i64, String&gt; {</div><div class="ctx">      if items.is_empty() {</div><div class="rem">-         return Err(&quot;order has no items&quot;.to_string());</div><div class="add">+         return Err(&quot;cannot price an empty order&quot;.to_string());</div><div class="ctx">      }</div><div class="ctx">      let mut total: i64 = 0;</div><div class="ctx">      for item in items {</div><div class="add">+         ensure_positive!(item.cents);</div><div class="ctx">          total += item.cents * item.quantity;</div><div class="ctx">      }</div><div class="ctx">      Ok(total)</div><div class="hunk">@@ -33,11 +35,17 @@</div><div class="ctx">      ensure_positive!(amount);</div><div class="ctx">      match discount {</div><div class="ctx">          Discount::None =&gt; Ok(amount),</div><div class="rem">-         Discount::Percentage(p) if p &lt; 0 || p &gt; 100 =&gt; Err(&quot;invalid percent&quot;.to_string()),</div><div class="add">+         Discount::Percentage(p) if p &lt; 0 || p &gt; 100 =&gt; {</div><div class="add">+             Err(&quot;percentage must be between 0 and 100&quot;.to_string())</div><div class="add">+         }</div><div class="ctx">          Discount::Percentage(p) =&gt; {</div><div class="ctx">              let saved = (amount * p) / 100;</div><div class="ctx">              Ok(amount - saved)</div><div class="ctx">          }</div><div class="add">+         Discount::Fixed { cents } if cents &lt; 0 =&gt; {</div><div class="add">+             Err(&quot;fixed discount cannot be negative&quot;.to_string())</div><div class="add">+         }</div><div class="add">+         Discount::Fixed { cents } if cents &gt; amount =&gt; Ok(0),</div><div class="ctx">          Discount::Fixed { cents } =&gt; Ok(amount - cents),</div><div class="ctx">      }</div><div class="ctx">  }</div></pre></div>
+</div>
+</section>
+
+<script>
+(() => {
+  const setGlobalView = (view) => {
+    document.body.dataset.view = view;
+    document.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.setView === view);
+    });
+    document.querySelectorAll('.file').forEach((sec) => {
+      delete sec.dataset.fileView;
+      const btn = sec.querySelector('.file-toggle');
+      if (btn) {
+        btn.textContent = view === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+      }
+    });
+  };
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setGlobalView(btn.dataset.setView));
+  });
+  document.querySelectorAll('.file-toggle').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = btn.closest('.file');
+      const current = sec.dataset.fileView || document.body.dataset.view;
+      const next = current === 'original' ? 'clarity' : 'original';
+      sec.dataset.fileView = next;
+      btn.textContent = next === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'c' || e.key === '1') setGlobalView('clarity');
+    else if (e.key === 'o' || e.key === '2') setGlobalView('original');
+    else if (e.key === 's' || e.key === '3') setGlobalView('split');
+  });
+})();
+</script>
+</body>
+</html>

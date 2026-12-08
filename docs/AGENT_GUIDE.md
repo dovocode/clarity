@@ -265,3 +265,45 @@ to extract host from (raw: Text) returning Text or fails with Text {
 | `E320` / `E321` | `emit` outside `stream to`, or returning a value inside `stream to` |
 | `E401` / `E402` | Missing target binding / conflicting cross-target binding signature |
 | `E501` | Host type-checker error (`tsc`, `go build`/`go vet`, `cargo check`) mapped back to `.clarity` line |
+
+---
+
+## 8. Migrating Existing Codebases (`clarity migrate`)
+
+Migrate an existing TypeScript (`.ts`), Go (`.go`), or Rust (`.rs`) project or single file to Clarity:
+
+```bash
+clarity migrate <path> [--from ts|go|rust|auto] [--out <dir>] [--entry <file>] [--dry-run] [--verify] [--report]
+```
+
+- **Auto-detection (`--from auto`)**: detects TypeScript (`package.json`/`tsconfig.json`), Go (`go.mod`), or Rust (`Cargo.toml`) from manifests or file counts.
+- **Manifest preservation**: extracts project name, version, module/crate/package names, and dependencies from `package.json`, `go.mod`, and `Cargo.toml` into `clarity.toml`.
+- **Idiomatic translation**: converts `camelCase`/`PascalCase`/`snake_case` names to plain-English Clarity identifiers (avoiding keyword collisions), interfaces/structs to `record`, discriminated unions/enums to `choice`, `(T, error)` / `Result<T, E>` to `T or fails with E`, `if err != nil` / `?` to `or fail`, `switch`/`match` to `check`/`when`, and loops/mutations to plain-English Clarity syntax.
+- **Safe review workflow**: unsupported constructs are preserved as `// TODO(clarity-migrate): ...` comments and listed in `MIGRATION_REPORT.md` (`--report`). Pass `--verify` to run Clarity's static checker on the migrated output immediately.
+
+---
+
+## 9. Reviewing TypeScript / Go / Rust Code in Clarity Syntax (`clarity review`)
+
+Use Clarity as a read-only code review lens over any TypeScript, Go, or Rust file, directory, stdin snippet, or Git diff — without creating a Clarity project:
+
+```bash
+# Review a file or directory directly in plain-English Clarity syntax
+clarity review src/pricing.ts
+clarity review src/pricing.ts --side-by-side
+clarity review ./my-service --format html --out review.html
+
+# Review an ad-hoc snippet from stdin
+pbpaste | clarity review - --from ts
+
+# Review Git diffs (working tree, staged, PR/commit range, or two files) in Clarity syntax
+clarity diff
+clarity diff --staged
+clarity diff main...HEAD --format markdown
+clarity diff main...HEAD --format html --out pr-review.html
+clarity diff old.rs new.rs
+git difftool -y -x 'clarity diff'
+```
+
+- **Semantic Clarity diffs**: `--diff` translates both `before` and `after` versions of every changed `.ts`, `.go`, and `.rs` file into Clarity and produces a unified diff of the Clarity view, filtering out comment/formatting-only noise.
+- **Output formats**: `text` (auto-colored in terminals, `--no-color` to disable), `markdown` (GitHub PR comment ready), and self-contained `html` (`--out <file>`).
