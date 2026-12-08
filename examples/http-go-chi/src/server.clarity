@@ -1,10 +1,10 @@
-from "./orders" use { lookup order text, status for error, message for error }
+from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from go "net/http" as http
 from go "io" as io
 from go "github.com/go-chi/chi/v5" as chi
 
-public to create router {
+public to createRouter {
     router = ask chi to NewRouter()
 
     tell router to Get("/health") with (w, _req) {
@@ -13,15 +13,15 @@ public to create router {
     }
 
     tell router to Get("/orders/{{id}}") with (w, req) {
-        raw id = ask chi to URLParam(req, "id")
-        check lookup order text for (raw id) {
+        rawId = ask chi to URLParam(req, "id")
+        check lookupOrderText(rawId) {
             when ok(body) {
                 tell w to WriteHeader(200)
                 ignore ask io to WriteString(w, body)
             }
             when error(err) {
-                tell w to WriteHeader(status for error (err))
-                ignore ask io to WriteString(w, message for error (err))
+                tell w to WriteHeader(statusForError(err))
+                ignore ask io to WriteString(w, messageForError(err))
             }
         }
     }
@@ -29,8 +29,8 @@ public to create router {
     return router
 }
 
-public to start server on (addr: Text) returning Nothing or fails with Text {
-    router = create router()
+public to startServer(addr: Text) returning Nothing or fails with Text {
+    router = createRouter()
     print("Go chi server listening on http://{addr}")
     return ask http to ListenAndServe(addr, router)
 }

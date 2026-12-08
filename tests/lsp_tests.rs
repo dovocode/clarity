@@ -45,19 +45,19 @@ fn lsp_supports_multi_file_diagnostics_hover_definition_symbols_completion_and_q
     .unwrap();
 
     let pricing_path = dir.join("src/pricing.clarity");
-    let pricing_src = r#"public record Line Item {
+    let pricing_src = r#"public record LineItem {
     title: Text
     cents: Whole
 }
 
-public choice Billing Error {
-    empty order
-    invalid discount(reason: Text)
+public choice BillingError {
+    emptyOrder
+    invalidDiscount(reason: Text)
 }
 
-public to calculate subtotal of (items: List of Line Item) returning Whole or fails with Billing Error {
+public to calculateSubtotal (items: List of LineItem) returning Whole or fails with BillingError {
     if items is empty {
-        fail with Billing Error.empty order
+        fail with BillingError.emptyOrder
     }
     mutable total = 0
     for each item in items {
@@ -69,12 +69,12 @@ public to calculate subtotal of (items: List of Line Item) returning Whole or fa
     fs::write(&pricing_path, pricing_src).unwrap();
 
     let main_path = dir.join("src/main.clarity");
-    let main_src = r#"from "./pricing" use { Line Item, Billing Error, calculate subtotal }
+    let main_src = r#"from "./pricing" use { LineItem, BillingError, calculateSubtotal }
 
 to main {
-    first = Line Item { title: "Coffee", cents: 1800 }
+    first = LineItem { title: "Coffee", cents: 1800 }
     items = [first]
-    check calculate subtotal of (items) {
+    check calculateSubtotal(items) {
         when ok(total) { print(total) }
         when error(err) { print("failed") }
     }
@@ -197,7 +197,7 @@ to main {
             ),
         ]),
     );
-    // 6. dot-completion after `Billing Error.` in pricing.clarity (line 12, col 32)
+    // 6. dot-completion after `BillingError.` in pricing.clarity (line 12, col 31)
     send(
         &mut input,
         JsonValue::obj(vec![
@@ -215,7 +215,7 @@ to main {
                         "position",
                         JsonValue::obj(vec![
                             ("line", JsonValue::Int(12)),
-                            ("character", JsonValue::Int(32)),
+                            ("character", JsonValue::Int(31)),
                         ]),
                     ),
                 ]),
@@ -357,7 +357,7 @@ to main {
         .and_then(|c| c.get("value"))
         .and_then(JsonValue::as_str)
         .unwrap_or("");
-    assert!(hover_text.contains("public record Line Item"), "got: {}", hover_text);
+    assert!(hover_text.contains("public record LineItem"), "got: {}", hover_text);
     assert!(hover_text.contains("cents: Whole"), "got: {}", hover_text);
 
     // Verify cross-module go-to-definition lands in pricing.clarity
@@ -385,11 +385,11 @@ to main {
         .iter()
         .filter_map(|s| s.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert!(sym_names.contains(&"Line Item"), "got: {:?}", sym_names);
-    assert!(sym_names.contains(&"Billing Error"), "got: {:?}", sym_names);
-    assert!(sym_names.contains(&"calculate subtotal"), "got: {:?}", sym_names);
+    assert!(sym_names.contains(&"LineItem"), "got: {:?}", sym_names);
+    assert!(sym_names.contains(&"BillingError"), "got: {:?}", sym_names);
+    assert!(sym_names.contains(&"calculateSubtotal"), "got: {:?}", sym_names);
 
-    // Verify dot-completion after `Billing Error.` suggests choice variants
+    // Verify dot-completion after `BillingError.` suggests choice variants
     let comp_resp = messages
         .iter()
         .find(|m| m.get("id") == Some(&JsonValue::Int(5)))
@@ -401,8 +401,8 @@ to main {
         .iter()
         .filter_map(|i| i.get("label").and_then(JsonValue::as_str))
         .collect();
-    assert!(comp_labels.contains(&"empty order"), "got: {:?}", comp_labels);
-    assert!(comp_labels.contains(&"invalid discount"), "got: {:?}", comp_labels);
+    assert!(comp_labels.contains(&"emptyOrder"), "got: {:?}", comp_labels);
+    assert!(comp_labels.contains(&"invalidDiscount"), "got: {:?}", comp_labels);
 
     // Verify semantic tokens returned (multiple of 5 integers)
     let sem_resp = messages

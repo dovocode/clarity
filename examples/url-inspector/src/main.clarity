@@ -1,40 +1,40 @@
 from typescript "node:url" {
     type Url as "URL"
-    new parse url from (raw: Text) returning Url or fails with Text as "URL"
-    property hostname of (self: Url) returning Text as "hostname"
+    new parseUrl(raw: Text) returning Url or fails with Text as "URL"
+    property hostname(self: Url) returning Text as "hostname"
 }
 
 from go "net/url" {
     type Url as "*url.URL"
-    to parse url from (raw: Text) returning Url or fails with Text as "Parse"
-    method hostname of (self: Url) returning Text as "Hostname"
+    to parseUrl(raw: Text) returning Url or fails with Text as "Parse"
+    method hostname(self: Url) returning Text as "Hostname"
 }
 
 from rust "url" {
     type Url as "url::Url"
-    to parse url from (borrowed raw: Text) returning Url or fails with Text as "url::Url::parse"
-    method host text of (borrowed self: Url) returning optional Text as "host_str"
+    to parseUrl(borrowed raw: Text) returning Url or fails with Text as "url::Url::parse"
+    method hostText(borrowed self: Url) returning optional Text as "host_str"
 }
 
-to extract host from (raw: Text) returning Text or fails with Text {
-    url = parse url from (raw) or fail
+to extractHost(raw: Text) returning Text or fails with Text {
+    url = parseUrl(raw) or fail
     for target {
         on typescript, go {
-            host = hostname of (url)
+            host = hostname(url)
             if host is empty {
                 fail with "URL has no host"
             }
             succeed with host
         }
         on rust {
-            host = host text of (url) or fail with "URL has no host"
+            host = hostText(url) or fail with "URL has no host"
             succeed with host
         }
     }
 }
 
 to inspect (raw: Text) returning Text {
-    host = extract host from (raw) or return "INVALID: {raw}"
+    host = extractHost(raw) or return "INVALID: {raw}"
     return "OK: {raw} -> {host}"
 }
 

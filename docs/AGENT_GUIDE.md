@@ -4,8 +4,8 @@
 
 Design principles:
 - **Ultra-prose plain English with `{ ... }` blocks.** Every file reads like a clean English specification — zero cryptic sigils (`==`, `!=`, `<=`, `>=`, `&&`, `||`, `!`, `->`, `=>`, `?`, `??`, `+=`, `@`, `<T>`).
-- **Spaced multi-word names with native target casing.** Write `Line Item`, `Order Error`, `total cents`, and `lookup order text`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
-- **Mixfix English phrase signatures (`E307`).** Declare `to apply discount (discount: Discount) to (amount: Whole)` and call it identically as `apply discount (discount) to (subtotal)`. Parenthesized slots `(arg)` make spaced names and English phrases 100% deterministic.
+- **Single-token `camelCase` values & `PascalCase` types with native target casing.** Identifiers cannot contain spaces. Write `LineItem`, `OrderError`, `totalCents`, and `lookupOrderText`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
+- **Mixfix connector slots (`E307`).** Declare `to applyDiscount (discount: Discount) to (amount: Whole)` and call it identically as `applyDiscount(discount) to (subtotal)`. Single-token identifiers keep keywords and variables visually distinct.
 - **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `where` guards across all three targets.
 - **Everything statically checked end-to-end.** `clarity check` runs Clarity's own type, phrase, exhaustiveness, immutability, and single-use safety checks **plus** cached host type checkers (`tsc --strict`, `go build`/`go vet`, `cargo check`), mapping host errors (`E501`) back to `.clarity` source lines.
 
@@ -21,13 +21,13 @@ Design principles:
 
 ### Declarations (`public` exports across modules)
 ```clarity
-public record Line Item {
+public record LineItem {
     title: Text
     cents: Whole
     quantity: Whole
 }
 
-public type Order Id = Whole
+public type OrderId = Whole
 
 public choice Discount {
     none
@@ -35,22 +35,21 @@ public choice Discount {
     fixed(cents: Whole)
 }
 
-public to apply tax to (amount: Whole) returning Whole {
+public to applyTax (amount: Whole) returning Whole {
     tax = (amount * 10) / 100
     return amount + tax
 }
 ```
 
-### Mixfix Phrase Calls & Naming Rules
-- Putting inputs inside `(...)` invokes an action: `calculate subtotal of (items)`, `apply discount (discount) to (subtotal)`, `create app()`.
-- Bare spaced names without `(...)` always refer to values or action references: `raw id`, `describe error`.
-- Canonical names drop a single trailing connector preposition (`of`, `for`, `from`, `to`, `by`, `at`, `with`, `in`, `on`, `into`) before the first `(`:
-  - `to lookup order text for (raw id: Text)` -> imported as `lookup order text`, compiled to `lookupOrderText` (TS) / `LookupOrderText` (Go) / `lookup_order_text` (Rust).
-- Calling an action with the wrong connector words (e.g. `apply discount (d) using (subtotal)` instead of `to`) fails statically with `E307`.
-- Tier-1 hard keywords (`public`, `record`, `choice`, `class`, `async`, `mutable`, `set`, `if`, `else`, `check`, `when`, `while`, `break`, `continue`, `return`, `succeed`, `fail`, `emit`, `wait`, `ignore`, `is`, `and`, `or`, `contains`, `then`, `do`, `ask`, `tell`, `true`, `false`, `none`) cannot be used inside action or variable names.
+### Naming Rules & Mixfix Calls
+- Identifiers are single tokens (`camelCase` values/actions/fields/variants, `PascalCase` types/records/choices/classes) — spaces inside identifiers are a syntax error (`E110`).
+- Putting inputs inside `(...)` invokes an action: `calculateSubtotal(items)`, `applyDiscount(discount) to (subtotal)`, `createApp()`.
+- Bare identifiers without `(...)` always refer to values or action references: `rawId`, `describeError`.
+- Calling an action with the wrong connector word (e.g. `applyDiscount(d) using (subtotal)` instead of `to`) fails statically with `E307`.
+- Tier-1 hard keywords (`public`, `record`, `choice`, `class`, `async`, `mutable`, `set`, `if`, `else`, `check`, `when`, `while`, `break`, `continue`, `return`, `succeed`, `fail`, `emit`, `wait`, `ignore`, `is`, `and`, `or`, `contains`, `then`, `do`, `ask`, `tell`, `true`, `false`, `none`) cannot be used as standalone names (`camelCase` names like `isValid` or `setName` never collide).
 
 ### Bindings, Explicit Mutation & Collections
-- `total = 10` or `order id: Text = req.params.id` — immutable binding (`E305` on mutation)
+- `total = 10` or `orderId: Text = req.params.id` — immutable binding (`E305` on mutation)
 - `mutable total = 0` — mutable binding, updated only with explicit plain-English verbs:
   - `set total to 20`
   - `add item.cents * item.quantity to total` / `subtract 10 from total`
@@ -60,8 +59,8 @@ public to apply tax to (amount: Whole) returning Whole {
 - `ignore expr` — explicit discard
 - Record shorthand & immutable copy update:
   ```clarity
-  base item = Line Item { title, cents: 1800, quantity: 1 }
-  updated = base item with { quantity: 2 }
+  baseItem = LineItem { title, cents: 1800, quantity: 1 }
+  updated = baseItem with { quantity: 2 }
   ```
 - Safe collection phrases (never panic):
   - `items is empty` / `items is not empty` (works on `List`, `Map`, `Text`)
@@ -106,10 +105,10 @@ Clarity has no exceptions or panics. Prefer flat top-to-bottom error clauses:
 Built-in plain-English phrases: `print(v)`, `text of (v)`, `parse whole from (s)`, `parse decimal from (s)`, `divide (a) by (b)`, `length of (col)`, `first of (list)`, `item at (i) in (list)`, `value for (k) in (map)`, `keys of (map)`, `all ok from (list)`, `col contains x`.
 
 ```clarity
-public to lookup order text for (raw id: Text) returning Text or fails with Order Error {
-    id = parse whole from (raw id) or fail with Order Error.invalid id(raw id)
-    order = find order (id) or fail
-    succeed with "order#{order.id}: {order.item} ({order.total cents} cents)"
+public to lookupOrderText (rawId: Text) returning Text or fails with OrderError {
+    id = parse whole from (rawId) or fail with OrderError.invalidId(rawId)
+    order = findOrder(id) or fail
+    succeed with "order#{order.id}: {order.item} ({order.totalCents} cents)"
 }
 ```
 

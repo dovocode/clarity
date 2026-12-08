@@ -1,8 +1,8 @@
-from "./orders" use { lookup order text, status for error, message for error }
+from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from typescript "express" use default as express
 
-public to create app {
+public to createApp {
     app = express()
 
     tell app to get("/health") with (_req, response) {
@@ -10,14 +10,14 @@ public to create app {
     }
 
     tell app to get("/orders/:id") with (req, response) {
-        order id: Text = req.params.id
-        check lookup order text for (order id) {
+        orderId: Text = req.params.id
+        check lookupOrderText(orderId) {
             when ok(body) {
                 tell response to status(200) then send(body)
             }
             when error(err) {
-                code = status for error (err)
-                message = message for error (err)
+                code = statusForError(err)
+                message = messageForError(err)
                 tell response to status(code) then send(message)
             }
         }
@@ -26,8 +26,8 @@ public to create app {
     return app
 }
 
-public to start server on (port: Whole) {
-    app = create app()
+public to startServer(port: Whole) {
+    app = createApp()
     tell app to listen(port) do {
         print("Express server listening on http://127.0.0.1:{port}")
     }

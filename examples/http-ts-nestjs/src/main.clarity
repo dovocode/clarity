@@ -1,5 +1,5 @@
-from "./server" use { start server }
+from "./server" use { startServer }
 
 async to main {
-    wait for start server on (3002)
+    wait for startServer(3002)
 }

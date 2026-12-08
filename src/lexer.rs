@@ -331,7 +331,7 @@ impl<'a> Lexer<'a> {
                         self.push_transfer_error(
                             start,
                             "Unexpected '->' arrow",
-                            "Use 'returning ...' for return types (e.g. 'to apply tax to (amount: Whole) returning Whole')",
+                            "Use 'returning ...' for return types (e.g. 'to applyTax (amount: Whole) returning Whole')",
                         );
                     } else if self.peek_byte(1) == Some(b'=') {
                         self.pos += 2;

@@ -1,5 +1,5 @@
-from "./server" use { start server }
+from "./server" use { startServer }
 
 to main {
-    start server on (3000)
+    startServer(3000)
 }

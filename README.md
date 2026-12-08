@@ -2,13 +2,13 @@
 
 **Clarity** (`.clarity`) is a statically type-safe, plain-English programming language whose zero-dependency Rust compiler (`#![forbid(unsafe_code)]`) compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies.
 
-Write code that reads like a clear English specification — with spaced multi-word names, mixfix English phrases, flat error flows, and deep pattern matching — and compile it to idiomatic TypeScript (`camelCase`), Go (`PascalCase`), and Rust (`snake_case`).
+Write code that reads like a clear English specification — with single-token `camelCase` values, `PascalCase` types, plain-English control flow, flat error flows, and deep pattern matching — and compile it to idiomatic TypeScript (`camelCase`), Go (`PascalCase`), and Rust (`snake_case`).
 
 ## What Clarity Looks Like
 
 ### Business Logic, Flat Error Flows & Deep Pattern Matching
 ```clarity
-public record Line Item {
+public record LineItem {
     title: Text
     cents: Whole
     quantity: Whole
@@ -20,25 +20,25 @@ public choice Discount {
     fixed(cents: Whole)
 }
 
-public choice Billing Error {
-    invalid discount(reason: Text)
-    empty order
+public choice BillingError {
+    invalidDiscount(reason: Text)
+    emptyOrder
 }
 
-public to apply discount (discount: Discount) to (amount: Whole) returning Whole or fails with Billing Error {
+public to applyDiscount (discount: Discount) to (amount: Whole) returning Whole or fails with BillingError {
     check discount {
         when none or percentage(0) or fixed(0) {
             succeed with amount
         }
         when percentage(percent) where percent is below 0 or percent is above 100 {
-            fail with Billing Error.invalid discount("Percentage must be between 0 and 100")
+            fail with BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
         when percentage(percent) {
             saved = (amount * percent) / 100
             succeed with amount - saved
         }
         when fixed(cents) where cents is below 0 {
-            fail with Billing Error.invalid discount("Fixed discount cannot be negative")
+            fail with BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
         when fixed(cents) where cents is above amount {
             succeed with 0
@@ -52,10 +52,10 @@ public to apply discount (discount: Discount) to (amount: Whole) returning Whole
 
 ### Real HTTP Frameworks (NestJS, Express, Hono, Go Chi, Go `net/http`, Rust `tiny_http`, Axum)
 ```clarity
-from "./orders" use { lookup order text }
+from "./orders" use { lookupOrderText }
 from typescript "hono" use { Hono }
 
-public to create app {
+public to createApp {
     app = new Hono()
 
     tell app to get("/health") with (ctx) {
@@ -63,15 +63,15 @@ public to create app {
     }
 
     tell app to get("/orders/:id") with (ctx) {
-        order id: Text = ask ctx.req to param("id")
-        check lookup order text for (order id) {
+        orderId: Text = ask ctx.req to param("id")
+        check lookupOrderText(orderId) {
             when ok(body) {
                 return ask ctx to text(body, 200)
             }
-            when error(invalid id(raw)) {
+            when error(invalidId(raw)) {
                 return ask ctx to text("Invalid order id: {raw}", 400)
             }
-            when error(not found(id)) {
+            when error(notFound(id)) {
                 return ask ctx to text("Order {id} not found", 404)
             }
         }
@@ -83,14 +83,14 @@ public to create app {
 
 ### Pull-for-Pull Cold Lazy Async Streams Across TS, Go & Rust
 ```clarity
-stream to order steps for (order id: Whole) emitting Text {
-    header = wait for format label ("order") numbered (order id)
+stream to orderSteps (orderId: Whole) emitting Text {
+    header = wait for formatLabel("order") numbered (orderId)
     emit "{header}:received"
     emit "{header}:shipped"
 }
 
 async to main {
-    wait for each step in order steps for (42) {
+    wait for each step in orderSteps(42) {
         print(step)
     }
 }
@@ -98,8 +98,8 @@ async to main {
 
 ## Key Features
 
-- **Ultra-Prose Plain-English Syntax**: `{ ... }` blocks paired with spaced multi-word names (`Line Item`, `total cents`, `lookup order text`), mixfix English phrase signatures (`apply discount (discount) to (subtotal)`), plain-English types (`Whole`, `Decimal`, `Boolean`, `Text`, `List of T`, `Map of K to V`, `optional T`, `T or fails with E`, `Stream of T`), and zero cryptic sigils.
-- **Automatic Target-Idiomatic Casing**: One plain-English name (`lookup order text`, `Order Error`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
+- **Plain-English Control Flow & Crisp Identifiers**: `{ ... }` blocks paired with single-token `camelCase` values and `PascalCase` types (`LineItem`, `totalCents`, `lookupOrderText`), mixfix connector slots (`applyDiscount(discount) to (subtotal)`), plain-English types (`Whole`, `Decimal`, `Boolean`, `Text`, `List of T`, `Map of K to V`, `optional T`, `T or fails with E`, `Stream of T`), and zero cryptic sigils.
+- **Automatic Target-Idiomatic Casing**: One canonical name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
 - **Deep Pattern Matching**: Arbitrarily nested matching across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `where` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
 - **Flat, Panic-Free Error Handling**: `succeed with`, `fail with`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
 - **Full End-to-End Static Verification (`clarity check`)**: Runs Clarity's static checks plus cached `tsc --strict`, `go build`/`go vet`, and `cargo check`, mapping host compiler errors (`E501`) back to `.clarity` source lines.

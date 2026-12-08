@@ -5,7 +5,7 @@ Clarity ships with:
 - A built-in, zero-dependency **Language Server** (`clarity lsp`) communicating over stdio (JSON-RPC 2.0) with:
   - Live multi-file diagnostics (`clarity.toml` project-aware, including unsaved buffers)
   - Hover documentation for actions, records, choices, variants, classes, locals, and built-ins
-  - Same-file and cross-module Go to Definition (including spaced multi-word names like `Line Item` and `calculate subtotal`)
+  - Same-file and cross-module Go to Definition (`LineItem`, `calculateSubtotal`, `BillingError`)
   - Hierarchical Document Outline (`record` fields, `choice` variants, `class` methods, actions)
   - Context-aware autocomplete (including `<Choice>.` variant and `<Record>.` field completion)
   - One-click Quick Fixes for C-style operator transfer errors (`==` -> `is`, `!=` -> `is not`, `?` -> `or fail`, `??` -> `or default`, etc.)

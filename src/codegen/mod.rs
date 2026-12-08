@@ -149,6 +149,45 @@ pub fn to_camel_case(input: &str) -> String {
     }
 }
 
+/// Converts `camelCase` / `PascalCase` / mixed identifiers (e.g. `totalCents`, `HTTPServer`,
+/// `applyDiscount`) into idiomatic Rust `snake_case` (`total_cents`, `http_server`, `apply_discount`)
+/// while preserving leading underscores and already-`snake_case` names.
+pub fn to_snake_case(input: &str) -> String {
+    if input.is_empty() || input == "_" {
+        return input.to_string();
+    }
+    let leading_underscores = input.bytes().take_while(|&b| b == b'_').count();
+    let rest = &input[leading_underscores..];
+    if rest.is_empty() {
+        return input.to_string();
+    }
+    let chars: Vec<char> = rest.chars().collect();
+    let mut out = String::with_capacity(input.len() + 4);
+    for _ in 0..leading_underscores {
+        out.push('_');
+    }
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+                if prev != '_'
+                    && (prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        || (prev.is_ascii_uppercase() && next_is_lower))
+                {
+                    out.push('_');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn escape_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

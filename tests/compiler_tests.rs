@@ -28,31 +28,31 @@ fn assert_err_code(src: &str, targets: &[Target], expected_code: &str) {
 #[test]
 fn parses_and_checks_plain_english_error_chain_and_coalesce() {
     let src = r#"
-choice App Error {
-    bad number(raw: Text)
-    too small(value: Whole)
+choice AppError {
+    badNumber(raw: Text)
+    tooSmall(value: Whole)
 }
 
-to ensure positive (n: Whole) returning Whole or fails with App Error {
+to ensurePositive (n: Whole) returning Whole or fails with AppError {
     if n is at most 0 {
-        fail with App Error.too small(n)
+        fail with AppError.tooSmall(n)
     }
     succeed with n
 }
 
-to format err (e: App Error) returning Text {
+to formatErr (e: AppError) returning Text {
     check e {
-        when bad number(raw) { return "bad:{raw}" }
-        when too small(v) { return "small:{v}" }
+        when badNumber(raw) { return "bad:{raw}" }
+        when tooSmall(v) { return "small:{v}" }
     }
 }
 
-to run pipeline on (raw: Text) returning Text {
+to runPipeline (raw: Text) returning Text {
     return parse whole from (raw)
-        then change error with (msg) { App Error.bad number(msg) }
-        then try via ensure positive
+        then change error with (msg) { AppError.badNumber(msg) }
+        then try via ensurePositive
         then transform with (n) { "value={n * 2}" }
-        then change error via format err
+        then change error via formatErr
         then recover with (msg) { ok("recovered:{msg}") }
         or default "fallback"
 }
@@ -176,22 +176,22 @@ to f (r: Whole or fails with Text) returning Whole {
 fn enforces_deep_pattern_exhaustiveness_and_unreachable_arms() {
     // Missing nested choice variant inside Result error(...)
     let missing_nested_variant = r#"
-choice Order Error {
-    invalid id(raw: Text)
-    not found(id: Whole)
+choice OrderError {
+    invalidId(raw: Text)
+    notFound(id: Whole)
 }
 
-to handle (r: Text or fails with Order Error) returning Text {
+to handle (r: Text or fails with OrderError) returning Text {
     check r {
         when ok(body) { return body }
-        when error(invalid id(raw)) { return raw }
+        when error(invalidId(raw)) { return raw }
     }
 }
 "#;
     let (_, diags) = compile_source("deep_e310", missing_nested_variant, &Target::all()).unwrap_err();
     assert!(
-        diags.iter().any(|d| d.code == "E310" && d.message.contains("error(not found")),
-        "Expected nested missing witness 'error(not found(...))', got: {:?}",
+        diags.iter().any(|d| d.code == "E310" && d.message.contains("error(notFound")),
+        "Expected nested missing witness 'error(notFound(...))', got: {:?}",
         diags
     );
 
@@ -208,7 +208,7 @@ to classify (n: Whole) returning Text {
 
     // Non-exhaustive list pattern (missing 2+ element lists)
     let missing_list_tail = r#"
-to inspect list (xs: List of Whole) returning Text {
+to inspectList (xs: List of Whole) returning Text {
     check xs {
         when [] { return "empty" }
         when [only] { return "one" }
@@ -219,7 +219,7 @@ to inspect list (xs: List of Whole) returning Text {
 
     // Exhaustive list pattern (`[]` + `[first, then rest]`) compiles cleanly!
     let exhaustive_list = r#"
-to inspect list (xs: List of Whole) returning Text {
+to inspectList (xs: List of Whole) returning Text {
     check xs {
         when [] { return "empty" }
         when [first, then rest] { return "{first}+{length of (rest)}" }
@@ -298,11 +298,11 @@ to bad {
 fn rejects_conflicting_cross_target_signatures() {
     let src = r#"
 from typescript "slugify" version "^1.6.6" {
-    to make slug from (input: Text) returning Text as default
+    to makeSlug (input: Text) returning Text as default
 }
 
 from rust "slug" version "0.1" {
-    to make slug from (input: Text) returning Whole as "slug::slugify"
+    to makeSlug (input: Text) returning Whole as "slug::slugify"
 }
 "#;
     assert_err_code(src, &Target::all(), "E402");
@@ -416,18 +416,18 @@ to bad {
 fn borrow_proof_tracks_single_use_external_handles_and_allows_repeated_borrows() {
     let valid_multi_borrow = r#"
 from rust "url" version "2.5" {
-    type Rust Url as "url::Url"
-    to parse u from (borrowed raw: Text) returning Rust Url or fails with Text as "url::Url::parse"
-    method host of (borrowed self: Rust Url) returning optional Text as "host_str"
-    method path of (borrowed self: Rust Url) returning Text as "path"
-    method consume u (self: Rust Url) returning Text as "into"
+    type RustUrl as "url::Url"
+    to parseU (borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
+    method host (borrowed self: RustUrl) returning optional Text as "host_str"
+    method path (borrowed self: RustUrl) returning Text as "path"
+    method consumeU (self: RustUrl) returning Text as "into"
 }
 
 to inspect (raw: Text) returning Text or fails with Text {
-    u = parse u from (raw) or fail
-    h = host of (u) or default ""
-    p = path of (u)
-    full = consume u (u)
+    u = parseU(raw) or fail
+    h = host(u) or default ""
+    p = path(u)
+    full = consumeU(u)
     succeed with "{h}{p}={full}"
 }
 "#;
@@ -443,16 +443,16 @@ to inspect (raw: Text) returning Text or fails with Text {
 
     let invalid_use_after_move = r#"
 from rust "url" version "2.5" {
-    type Rust Url as "url::Url"
-    to parse u from (borrowed raw: Text) returning Rust Url or fails with Text as "url::Url::parse"
-    method host of (borrowed self: Rust Url) returning optional Text as "host_str"
-    method consume u (self: Rust Url) returning Text as "into"
+    type RustUrl as "url::Url"
+    to parseU (borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
+    method host (borrowed self: RustUrl) returning optional Text as "host_str"
+    method consumeU (self: RustUrl) returning Text as "into"
 }
 
 to bad (raw: Text) returning Text or fails with Text {
-    u = parse u from (raw) or fail
-    first = consume u (u)
-    second = host of (u) or default ""
+    u = parseU(raw) or fail
+    first = consumeU(u)
+    second = host(u) or default ""
     succeed with "{first}:{second}"
 }
 "#;
@@ -505,25 +505,25 @@ from typescript "@nestjs/common" use {
 }
 
 marked with Injectable()
-public class Orders Service {
+public class OrdersService {
     public to ping returning Text {
         return "ok"
     }
 }
 
 marked with Controller("")
-public class Orders Controller {
-    needs orders service: Orders Service using Inject(Orders Service)
+public class OrdersController {
+    needs ordersService: OrdersService using Inject(OrdersService)
 
     handling UseGuards("auth")
     handling Get("orders/:id")
-    public to get order for (raw id: Text from Param("id") from ParseIntPipe()) replying on (res: Response from Res()) {
-        tell res to status(200) then send(ask orders service to ping())
+    public to getOrder (rawId: Text from Param("id") from ParseIntPipe()) replying (res: Response from Res()) {
+        tell res to status(200) then send(ask ordersService to ping())
     }
 }
 
-marked with Module({ controllers: [Orders Controller], providers: [Orders Service] })
-public class App Module {}
+marked with Module({ controllers: [OrdersController], providers: [OrdersService] })
+public class AppModule {}
 "#;
 
     let (_, checked) =
@@ -565,7 +565,7 @@ fn rejects_marked_with_on_top_level_actions() {
 from typescript "@nestjs/common" use { Injectable }
 
 marked with Injectable()
-to not a class returning Whole {
+to notAClass returning Whole {
     return 1
 }
 "#;
@@ -760,32 +760,32 @@ fn parses_class_methods_ask_wait_and_let_check() {
     let src = r#"
 from typescript "@nestjs/common" use { Injectable, Inject }
 
-record Http Reply {
+record HttpReply {
     status: Whole
     body: Text
 }
 
 marked with Injectable()
-public class Orders Service {
-    public to get order summary for (id: Text) returning Text or fails with Text {
+public class OrdersService {
+    public to getOrderSummary (id: Text) returning Text or fails with Text {
         succeed with "order:{id}"
     }
 
-    public async to fetch note for (id: Text) returning Text {
+    public async to fetchNote (id: Text) returning Text {
         return "note:{id}"
     }
 }
 
-public class Orders Controller {
-    needs orders service: Orders Service using Inject(Orders Service)
+public class OrdersController {
+    needs ordersService: OrdersService using Inject(OrdersService)
 
-    public async to handle order (order id: Text) returning Text {
-        reply = check ask orders service to get order summary for (order id) {
-            when ok(body) { Http Reply { status: 200, body } }
-            when error(msg) { Http Reply { status: 400, body: msg } }
+    public async to handleOrder (orderId: Text) returning Text {
+        reply = check ask ordersService to getOrderSummary(orderId) {
+            when ok(body) { HttpReply { status: 200, body } }
+            when error(msg) { HttpReply { status: 400, body: msg } }
         }
-        second = ask orders service to get order summary for (order id) or default "missing"
-        note = wait for ask orders service to fetch note for (order id)
+        second = ask ordersService to getOrderSummary(orderId) or default "missing"
+        note = wait for ask ordersService to fetchNote(orderId)
         return "{reply.status}:{reply.body}|{second}|{note}"
     }
 }
@@ -810,18 +810,18 @@ public class Orders Controller {
 #[test]
 fn verifies_mixfix_phrase_signatures_and_target_casing_across_all_three_targets() {
     let src = r#"
-choice Pair Error {
+choice PairError {
     mismatch(expected: Text, actual: Whole)
 }
 
-to format entry (label: Text) with count (count: Whole) returning Text {
+to formatEntry (label: Text) with (count: Whole) returning Text {
     return "{label}={count}"
 }
 
 to demo returning Text {
-    a = format entry ("items") with count (7)
+    a = formatEntry("items") with (7)
     div = divide (90) by (3) or default 0
-    err = Pair Error.mismatch(actual: div, expected: a)
+    err = PairError.mismatch(actual: div, expected: a)
     check err {
         when mismatch(expected, actual) {
             return "{expected}:{actual}"
@@ -866,25 +866,11 @@ fn rejects_wrong_mixfix_phrase_and_invalid_named_arguments_with_e307() {
     // Wrong mixfix preposition (`using` instead of `to`)
     assert_err_code(
         r#"
-to apply bonus (bonus: Whole) to (amount: Whole) returning Whole {
+to applyBonus (bonus: Whole) to (amount: Whole) returning Whole {
     return amount + bonus
 }
 to bad returning Whole {
-    return apply bonus (5) using (10)
-}
-"#,
-        &Target::all(),
-        "E307",
-    );
-
-    // Missing trailing preposition (`of`)
-    assert_err_code(
-        r#"
-to double value of (n: Whole) returning Whole {
-    return n * 2
-}
-to bad returning Whole {
-    return double value (5)
+    return applyBonus(5) using (10)
 }
 "#,
         &Target::all(),
@@ -922,18 +908,18 @@ to bad {
 #[test]
 fn parses_and_emits_stream_actions_and_class_stream_methods() {
     let src = r#"
-public stream to produce two for (prefix: Text) emitting Text {
+public stream to produceTwo (prefix: Text) emitting Text {
     emit "{prefix}:1"
     emit "{prefix}:2"
 }
 
-public stream to forward items from (input stream: Stream of Text) emitting Text {
-    emit all (input stream)
+public stream to forwardItems (inputStream: Stream of Text) emitting Text {
+    emit all (inputStream)
 }
 
-public async to collect count from (input stream: Stream of Text) returning Whole {
+public async to collectCount (inputStream: Stream of Text) returning Whole {
     mutable count = 0
-    wait for each _item in input stream {
+    wait for each _item in inputStream {
         increase count by 1
     }
     return count
@@ -979,8 +965,8 @@ public async to collect count from (input stream: Stream of Text) returning Whol
     assert!(rs_src.content.contains("for _item in input_stream"));
 
     let cls_src = r#"
-public class Event Feed {
-    public stream to events for (topic: Text) emitting Text {
+public class EventFeed {
+    public stream to events (topic: Text) emitting Text {
         emit "{topic}:ready"
     }
 }
@@ -1125,17 +1111,17 @@ to pick returning Whole {
 #[test]
 fn supports_throwing_exceptions_across_all_targets_for_backwards_compatibility() {
     let src = r#"
-public record Not Found Error {
+public record NotFoundError {
     code: Whole
     message: Text
 }
 
-public to require positive (x: Whole) returning Whole {
+public to requirePositive (x: Whole) returning Whole {
     if x is below 0 {
         throw "Value must be non-negative"
     }
     if x is 0 {
-        throw Not Found Error { code: 404, message: "Missing" }
+        throw NotFoundError { code: 404, message: "Missing" }
     }
     return x
 }
@@ -1173,7 +1159,7 @@ public to require positive (x: Whole) returning Whole {
 #[test]
 fn supports_generics_and_template_literal_types_across_all_targets() {
     let src = r#"
-public type Api Path = text like "/api/v{Whole}/{Text}"
+public type ApiPath = text like "/api/v{Whole}/{Text}"
 public type Prefixed of T = text like "item:{T}"
 
 public record Page of T {
@@ -1186,16 +1172,16 @@ public choice Either of (L, R) {
     right(value: R)
 }
 
-public to first page of for any T (item: T) returning Page of T {
+public to firstPage for any T (item: T) returning Page of T {
     return Page { items: [item], total: 1 }
 }
 
-public to build route (version: Whole, slug: Text) returning Api Path {
+public to buildRoute (version: Whole, slug: Text) returning ApiPath {
     return "/api/v{version}/{slug}"
 }
 
 public to demo returning Whole {
-    page = first page of (42)
+    page = firstPage(42)
     return page.total
 }
 "#;
@@ -1237,28 +1223,28 @@ public to demo returning Whole {
 }
 
 #[test]
-fn parses_and_compiles_contextual_prepositions_inside_spaced_names() {
-    let src = r#"
-public record Lease Info {
-    expires at: Whole
-    probes in flight: Whole
-    from provider: Text
-    default ttl: Whole
+fn rejects_spaced_identifiers_and_compiles_camel_case_identifiers() {
+    let valid = r#"
+public record LeaseInfo {
+    expiresAt: Whole
+    probesInFlight: Whole
+    fromProvider: Text
+    defaultTtl: Whole
 }
 
-public to refresh lease (
-    lease: Lease Info,
-    now sec: Whole
+public to refreshLease (
+    lease: LeaseInfo,
+    nowSec: Whole
 ) returning Whole {
-    mutable expires at = lease.expires at
-    set expires at to now sec + lease.default ttl
+    mutable expiresAt = lease.expiresAt
+    set expiresAt to nowSec + lease.defaultTtl
     mutable scores: Map of Text to Whole = {}
-    set scores at lease.from provider to expires at + lease.probes in flight
-    return expires at
+    set scores at lease.fromProvider to expiresAt + lease.probesInFlight
+    return expiresAt
 }
 "#;
     let (_, checked) =
-        compile_source("leases", src, &Target::all()).expect("spaced names with contextual words compile");
+        compile_source("leases", valid, &Target::all()).expect("camelCase + PascalCase compile");
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let ts_file = ts
         .files
@@ -1269,4 +1255,32 @@ public to refresh lease (
     assert!(ts_file.content.contains("probesInFlight: number;"), "got:\n{}", ts_file.content);
     assert!(ts_file.content.contains("fromProvider: string;"), "got:\n{}", ts_file.content);
     assert!(ts_file.content.contains("defaultTtl: number;"), "got:\n{}", ts_file.content);
+
+    let rs = codegen::generate_for_target(&checked, Target::Rust);
+    let rs_file = rs
+        .files
+        .iter()
+        .find(|f| f.content.contains("pub fn refresh_lease"))
+        .expect("rs file");
+    assert!(rs_file.content.contains("pub expires_at: i64,"), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("pub probes_in_flight: i64,"), "got:\n{}", rs_file.content);
+
+    // Spaced record/variable identifiers must be rejected with a helpful hint
+    let (sources, diags) = compile_source(
+        "spaced_rec",
+        "public record Line Item {\n    total cents: Whole\n}\n",
+        &Target::all(),
+    )
+    .unwrap_err();
+    let rendered = render_diagnostics(&diags, &sources);
+    assert!(
+        rendered.contains("Clarity identifiers cannot contain spaces"),
+        "expected helpful hint, got:\n{}",
+        rendered
+    );
+    assert_err_code(
+        "to demo returning Whole {\n    total cents = 10\n    return total cents\n}\n",
+        &Target::all(),
+        "E110",
+    );
 }

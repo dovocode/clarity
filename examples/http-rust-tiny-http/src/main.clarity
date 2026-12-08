@@ -1,13 +1,13 @@
-from "./server" use { serve requests }
+from "./server" use { serveRequests }
 
 from rust "std" as std
 
 to main {
     addr = ask std.env to var("CLARITY_ADDR") or default "127.0.0.1:8082"
-    max raw = ask std.env to var("CLARITY_MAX_REQUESTS") or default "0"
-    max requests = parse whole from (max raw) or default 0
+    maxRaw = ask std.env to var("CLARITY_MAX_REQUESTS") or default "0"
+    maxRequests = parse whole from (maxRaw) or default 0
 
-    check serve requests at (addr) up to (max requests) {
+    check serveRequests(addr) limit(maxRequests) {
         when ok(count) { print("Handled {count} request(s)") }
         when error(reason) { print("Server error: {reason}") }
     }

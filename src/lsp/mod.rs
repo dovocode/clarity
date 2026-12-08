@@ -210,9 +210,9 @@ struct Analysis {
 
 #[derive(Debug, Clone)]
 struct IndexedSymbol {
-    /// Display name with spaces (e.g. `Line Item`, `calculate subtotal`).
+    /// Display name (e.g. `LineItem`, `calculateSubtotal`).
     display_name: String,
-    /// Canonical normalized lowercase key (spaces collapsed, underscores as spaces).
+    /// Canonical normalized lowercase key.
     norm_key: String,
     kind: SymbolKind,
     detail: String,
@@ -1746,15 +1746,11 @@ fn format_fn_detail(func: &FunctionDecl) -> String {
 }
 
 fn display_ident(raw: &str) -> String {
-    raw.replace('_', " ")
+    raw.to_string()
 }
 
 fn normalize_symbol_key(raw: &str) -> String {
-    raw.replace('_', " ")
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    raw.trim().to_ascii_lowercase()
 }
 
 fn extract_line_words(line: &str) -> Vec<(usize, usize, &str)> {

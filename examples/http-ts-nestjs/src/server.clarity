@@ -1,4 +1,4 @@
-from "./orders" use { Order Error, lookup order text, status for error, message for error }
+from "./orders" use { OrderError, lookupOrderText, statusForError, messageForError }
 
 from typescript "reflect-metadata"
 from typescript "express" use { type Response }
@@ -6,15 +6,15 @@ from typescript "@nestjs/common" use { Controller, Get, Param, Res, Injectable, 
 from typescript "@nestjs/core" use { NestFactory }
 
 marked with Injectable()
-public class Orders Service {
-    public to get order summary for (id: Text) returning Text or fails with Order Error {
-        return lookup order text for (id)
+public class OrdersService {
+    public to getOrderSummary(id: Text) returning Text or fails with OrderError {
+        return lookupOrderText(id)
     }
 }
 
 marked with Controller("")
-public class Orders Controller {
-    needs orders service: Orders Service using Inject(Orders Service)
+public class OrdersController {
+    needs ordersService: OrdersService using Inject(OrdersService)
 
     handling Get("health")
     public to health returning Text {
@@ -22,30 +22,30 @@ public class Orders Controller {
     }
 
     handling Get("orders/:id")
-    public to get order for (order id: Text from Param("id")) replying on (response: Response from Res()) {
-        summary = ask orders service to get order summary for (order id)
+    public to getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
+        summary = ask ordersService to getOrderSummary(orderId)
         check summary {
             when ok(body) {
                 tell response to status(200) then send(body)
             }
             when error(err) {
-                code = status for error (err)
-                message = message for error (err)
+                code = statusForError(err)
+                message = messageForError(err)
                 tell response to status(code) then send(message)
             }
         }
     }
 }
 
-marked with Module({ controllers: [Orders Controller], providers: [Orders Service] })
-public class App Module {}
+marked with Module({ controllers: [OrdersController], providers: [OrdersService] })
+public class AppModule {}
 
-public async to create app {
-    return wait for ask NestFactory to create(App Module, { logger: false })
+public async to createApp {
+    return wait for ask NestFactory to create(AppModule, { logger: false })
 }
 
-public async to start server on (port: Whole) {
-    app = wait for create app()
+public async to startServer(port: Whole) {
+    app = wait for createApp()
     wait for tell app to listen(port)
     print("NestJS server listening on http://127.0.0.1:{port}")
 }

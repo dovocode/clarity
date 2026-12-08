@@ -1,40 +1,40 @@
-from "./orders" use { lookup order text, status for error, message for error }
+from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from rust "std" {
-    method strip prefix (borrowed prefix: Text) from (borrowed self: Text) returning optional Text as "strip_prefix"
+    method stripPrefix(borrowed prefix: Text) from (borrowed self: Text) returning optional Text as "strip_prefix"
 }
 
-from rust "tiny_http" as tiny http
+from rust "tiny_http" as tinyHttp
 
-public record Http Reply {
+public record HttpReply {
     status: Whole
     body: Text
 }
 
-public to route url (url: Text) returning Http Reply {
+public to routeUrl(url: Text) returning HttpReply {
     if url is "/health" {
-        return Http Reply { status: 200, body: "ok" }
+        return HttpReply { status: 200, body: "ok" }
     }
-    raw id = strip prefix ("/orders/") from (url) or return Http Reply { status: 404, body: "Not found" }
-    check lookup order text for (raw id) {
+    rawId = stripPrefix("/orders/") from (url) or return HttpReply { status: 404, body: "Not found" }
+    check lookupOrderText(rawId) {
         when ok(body) {
-            return Http Reply { status: 200, body }
+            return HttpReply { status: 200, body }
         }
         when error(err) {
-            return Http Reply { status: status for error (err), body: message for error (err) }
+            return HttpReply { status: statusForError(err), body: messageForError(err) }
         }
     }
 }
 
-public to serve requests at (addr: Text) up to (max requests: Whole) returning Whole or fails with Text {
-    server = ask tiny http.Server to http(addr) or fail
+public to serveRequests(addr: Text) limit(maxRequests: Whole) returning Whole or fails with Text {
+    server = ask tinyHttp.Server to http(addr) or fail
     print("LISTENING http://{ask server to server_addr()}")
 
     mutable handled = 0
-    while max requests is 0 or handled is below max requests {
+    while maxRequests is 0 or handled is below maxRequests {
         req = ask server to recv() or fail
-        reply = route url (ask req to url())
-        resp = ask tiny http.Response to from_string(reply.body) then with_status_code(reply.status as "u16")
+        reply = routeUrl(ask req to url())
+        resp = ask tinyHttp.Response to from_string(reply.body) then with_status_code(reply.status as "u16")
         ignore ask req to respond(resp) or fail
         increase handled by 1
     }

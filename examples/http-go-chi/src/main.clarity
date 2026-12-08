@@ -1,7 +1,7 @@
-from "./server" use { start server }
+from "./server" use { startServer }
 
 to main {
-    check start server on ("127.0.0.1:8081") {
+    check startServer("127.0.0.1:8081") {
         when ok { print("Server stopped") }
         when error(reason) { print("Server error: {reason}") }
     }

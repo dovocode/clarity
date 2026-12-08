@@ -1,44 +1,44 @@
-public record Order Record {
+public record OrderRecord {
     id: Whole
     item: Text
-    total cents: Whole
+    totalCents: Whole
 }
 
-public choice Order Error {
-    invalid id(raw: Text)
-    not found(id: Whole)
+public choice OrderError {
+    invalidId(raw: Text)
+    notFound(id: Whole)
 }
 
-to find order (id: Whole) returning Order Record or fails with Order Error {
+to findOrder(id: Whole) returning OrderRecord or fails with OrderError {
     check id {
         when 42 {
-            succeed with Order Record { id: 42, item: "Espresso Grinder", total cents: 24900 }
+            succeed with OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
         }
         when 7 {
-            succeed with Order Record { id: 7, item: "Pour-Over Kettle", total cents: 8900 }
+            succeed with OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
         }
         when anything else {
-            fail with Order Error.not found(id)
+            fail with OrderError.notFound(id)
         }
     }
 }
 
-public to lookup order text for (raw id: Text) returning Text or fails with Order Error {
-    id = parse whole from (raw id) or fail with Order Error.invalid id(raw id)
-    order = find order (id) or fail
-    succeed with "order#{order.id}: {order.item} ({order.total cents} cents)"
+public to lookupOrderText(rawId: Text) returning Text or fails with OrderError {
+    id = parse whole from (rawId) or fail with OrderError.invalidId(rawId)
+    order = findOrder(id) or fail
+    succeed with "order#{order.id}: {order.item} ({order.totalCents} cents)"
 }
 
-public to status for error (err: Order Error) returning Whole {
+public to statusForError(err: OrderError) returning Whole {
     check err {
-        when invalid id { return 400 }
-        when not found { return 404 }
+        when invalidId { return 400 }
+        when notFound { return 404 }
     }
 }
 
-public to message for error (err: Order Error) returning Text {
+public to messageForError(err: OrderError) returning Text {
     check err {
-        when invalid id(raw) { return "Invalid order id: {raw}" }
-        when not found(id) { return "Order {id} not found" }
+        when invalidId(raw) { return "Invalid orderId: {raw}" }
+        when notFound(id) { return "Order {id} notFound" }
     }
 }

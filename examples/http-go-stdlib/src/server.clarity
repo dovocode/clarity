@@ -1,9 +1,9 @@
-from "./orders" use { lookup order text, status for error, message for error }
+from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from go "net/http" as http
 from go "io" as io
 
-public to create mux {
+public to createMux {
     mux = ask http to NewServeMux()
 
     tell mux to HandleFunc("GET /health") with (w, _req) {
@@ -12,15 +12,15 @@ public to create mux {
     }
 
     tell mux to HandleFunc("GET /orders/{{id}}") with (w, req) {
-        raw id = ask req to PathValue("id")
-        check lookup order text for (raw id) {
+        rawId = ask req to PathValue("id")
+        check lookupOrderText(rawId) {
             when ok(body) {
                 tell w to WriteHeader(200)
                 ignore ask io to WriteString(w, body)
             }
             when error(err) {
-                tell w to WriteHeader(status for error (err))
-                ignore ask io to WriteString(w, message for error (err))
+                tell w to WriteHeader(statusForError(err))
+                ignore ask io to WriteString(w, messageForError(err))
             }
         }
     }
@@ -28,8 +28,8 @@ public to create mux {
     return mux
 }
 
-public to start server on (addr: Text) returning Nothing or fails with Text {
-    mux = create mux()
+public to startServer(addr: Text) returning Nothing or fails with Text {
+    mux = createMux()
     print("Go net/http server listening on http://{addr}")
     return ask http to ListenAndServe(addr, mux)
 }

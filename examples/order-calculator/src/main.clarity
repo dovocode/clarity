@@ -1,66 +1,66 @@
 from "./pricing" use {
-    Line Item,
+    LineItem,
     Discount,
-    Billing Error,
-    calculate subtotal,
-    apply discount,
-    apply tax,
-    describe error,
+    BillingError,
+    calculateSubtotal,
+    applyDiscount,
+    applyTax,
+    describeError,
 }
 
 from typescript "slugify" {
-    to make slug from (input: Text) returning Text as default
+    to makeSlug(input: Text) returning Text as default
 }
 
 from go "github.com/gosimple/slug" {
-    to make slug from (input: Text) returning Text as "Make"
+    to makeSlug(input: Text) returning Text as "Make"
 }
 
 from rust "slug" {
-    to make slug from (input: Text) returning Text as "slug::slugify"
+    to makeSlug(input: Text) returning Text as "slug::slugify"
 }
 
-record Order Summary {
+record OrderSummary {
     slug: Text
-    total cents: Whole
+    totalCents: Whole
     tier: Text
 }
 
-to quote order (title: Text) with (items: List of Line Item) using (discount: Discount) returning Order Summary or fails with Text {
-    slug = make slug from (title)
-    subtotal = calculate subtotal of (items) or fail via describe error
-    discounted = apply discount (discount) to (subtotal) or fail via describe error
-    total = apply tax to (discounted)
+to quoteOrder(title: Text) with (items: List of LineItem) using (discount: Discount) returning OrderSummary or fails with Text {
+    slug = makeSlug(title)
+    subtotal = calculateSubtotal(items) or fail via describeError
+    discounted = applyDiscount(discount) to (subtotal) or fail via describeError
+    total = applyTax(discounted)
     tier = if total is at least 3000 { "priority" } else { "standard" }
 
-    succeed with Order Summary { slug, total cents: total, tier }
+    succeed with OrderSummary { slug, totalCents: total, tier }
 }
 
 to main {
-    base item = Line Item { title: "Coffee Beans", cents: 1800, quantity: 1 }
+    baseItem = LineItem { title: "Coffee Beans", cents: 1800, quantity: 1 }
     items = [
-        base item with { quantity: 2 },
-        Line Item { title: "Paper Filters", cents: 600, quantity: 1 },
+        baseItem with { quantity: 2 },
+        LineItem { title: "Paper Filters", cents: 600, quantity: 1 },
     ]
 
-    first title = check first of (items) {
-        when some(Line Item { title }) { title }
+    firstTitle = check first of (items) {
+        when some(LineItem { title }) { title }
         when none { "Unknown" }
     }
-    print("First item: {first title}")
+    print("First item: {firstTitle}")
 
-    check quote order ("morning brew order") with (items) using (Discount.percentage(10)) {
-        when ok(Order Summary { slug, total cents, tier }) {
-            print("Valid: {slug} -> {total cents} cents ({tier})")
+    check quoteOrder("morning brew order") with (items) using (Discount.percentage(10)) {
+        when ok(OrderSummary { slug, totalCents, tier }) {
+            print("Valid: {slug} -> {totalCents} cents ({tier})")
         }
         when error(message) {
             print("Unexpected error: {message}")
         }
     }
 
-    bad quote = quote order ("bad discount order") with (items) using (Discount.percentage(150))
-    recovered = check bad quote {
-        when ok(Order Summary { slug, total cents }) { "{slug}: {total cents}" }
+    badQuote = quoteOrder("bad discount order") with (items) using (Discount.percentage(150))
+    recovered = check badQuote {
+        when ok(OrderSummary { slug, totalCents }) { "{slug}: {totalCents}" }
         when error(reason) { "Recovered from [{reason}]" }
     }
     print(recovered)

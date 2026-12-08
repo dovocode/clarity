@@ -84,9 +84,9 @@ pub fn is_adult(age: i64) -> bool {
         },
     );
     assert!(text.contains("pricing.ts (typescript -> Clarity)"));
-    assert!(text.contains("public to apply tax (amount: Whole) returning Whole"));
+    assert!(text.contains("public to applyTax (amount: Whole) returning Whole"));
     assert!(text.contains("public to double (n: Whole) returning Whole"));
-    assert!(text.contains("public to is_adult (age: Whole) returning Boolean"));
+    assert!(text.contains("public to isAdult (age: Whole) returning Boolean"));
     assert!(text.contains("age is at least 18"));
 
     // Markdown
@@ -327,13 +327,13 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
     .expect("clarity diff old.rs new.rs");
 
     let md = fs::read_to_string(&diff_out).unwrap();
-    assert!(md.contains("// macro check_positive"));
+    assert!(md.contains("// macro checkPositive"));
     assert!(md.contains("-//         assert ($x is above 0) with (\"must be positive\")"));
     assert!(md.contains("+//         assert ($x is at least 1) with (\"must be at least one\")"));
-    assert!(md.contains("expand check_positive (n)"));
+    assert!(md.contains("expand checkPositive (n)"));
     assert!(md.contains("-    assert (n is 5)"));
     assert!(md.contains("+    assert (n is 10)"));
-    assert!(md.contains("has value = status is some"), "got:\n{}", md);
+    assert!(md.contains("hasValue = status is some"), "got:\n{}", md);
     assert!(md.contains("@@ -") && md.contains("public to validate"), "hunk header should include enclosing decl:\n{}", md);
     assert!(md.contains("-        fail with \"missing status for {n}\""));
     assert!(md.contains("+        fail with \"handle missing status\""));

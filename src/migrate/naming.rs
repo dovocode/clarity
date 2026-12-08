@@ -1,5 +1,6 @@
 //! Identifier and literal conversion helpers for translating TypeScript, Go,
-//! and Rust names into valid, idiomatic plain-English Clarity names.
+//! and Rust names into valid, idiomatic Clarity `camelCase` value names and
+//! `PascalCase` type names (no spaces in identifiers).
 
 /// Tier-1 hard keywords in Clarity (`src/lexer.rs`) that can never appear as
 /// standalone words inside a spaced identifier.
@@ -52,62 +53,6 @@ const CONTEXTUAL_STOP_WORDS: &[&str] = &[
     "borrowed",
     "method",
 ];
-
-/// Words that terminate multi-word spaced names in Clarity's parser anywhere they appear.
-const MULTI_WORD_STOP_WORDS: &[&str] = &[
-    "to",
-    "through",
-    "by",
-    "where",
-    "returning",
-    "emitting",
-    "fails",
-    "otherwise",
-];
-
-/// Contextual keywords that trigger a statement or prefix expression when they
-/// appear as the FIRST word of a multi-word spaced identifier.
-const MULTI_WORD_LEADING_STOP_WORDS: &[&str] = &[
-    "not",
-    "new",
-    "with",
-    "as",
-    "add",
-    "subtract",
-    "increase",
-    "decrease",
-    "append",
-    "remove",
-];
-
-fn requires_underscore_in_multi_word(words: &[String]) -> bool {
-    if words
-        .iter()
-        .any(|w| HARD_KEYWORDS.contains(&w.as_str()) || MULTI_WORD_STOP_WORDS.contains(&w.as_str()))
-    {
-        return true;
-    }
-    if let Some(first) = words.first() {
-        if MULTI_WORD_LEADING_STOP_WORDS.contains(&first.as_str()) {
-            return true;
-        }
-        if first == "for"
-            && words
-                .get(1)
-                .is_some_and(|second| second == "each" || second == "target")
-        {
-            return true;
-        }
-    }
-    if let Some(last) = words.last()
-        && matches!(last.as_str(), "with" | "as")
-    {
-        return true;
-    }
-    words
-        .windows(2)
-        .any(|pair| pair[0] == "for" && pair[1] == "any")
-}
 
 pub fn is_hard_keyword(word: &str) -> bool {
     HARD_KEYWORDS.contains(&word)
@@ -170,8 +115,8 @@ pub fn split_identifier_words(raw: &str) -> Vec<String> {
 }
 
 /// Converts a host value, parameter, field, or function name into a valid
-/// Clarity lowercase spaced name (or underscore-joined when any word collides
-/// with a Clarity keyword).
+/// Clarity `camelCase` identifier (sanitizing single-word keyword collisions
+/// such as `type` -> `typeVal`).
 pub fn to_clarity_value_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "_" {
@@ -187,28 +132,27 @@ pub fn to_clarity_value_name(raw: &str) -> String {
     if words.len() == 1 {
         let w = &words[0];
         if is_reserved_word(w) {
-            return format!("{}_val", w);
+            return format!("{}Val", w);
         }
         if w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            return format!("v_{}", w);
+            return format!("v{}", w);
         }
         return w.clone();
     }
 
-    let needs_underscore = requires_underscore_in_multi_word(&words);
-    let mut joined = if needs_underscore {
-        words.join("_")
-    } else {
-        words.join(" ")
-    };
+    let mut joined = String::with_capacity(trimmed.len());
+    joined.push_str(&words[0]);
+    for w in &words[1..] {
+        joined.push_str(&capitalize_word(w));
+    }
     if joined.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        joined = format!("v_{}", joined);
+        joined = format!("v{}", joined);
     }
     joined
 }
 
 /// Converts a host type name (`LineItem`, `OrderError`, `user_profile`) into a
-/// Clarity Title-Case spaced name (`Line Item`, `Order Error`, `User Profile`).
+/// Clarity `PascalCase` type name (`LineItem`, `OrderError`, `UserProfile`).
 pub fn to_clarity_type_name(raw: &str) -> String {
     let words = split_identifier_words(raw);
     if words.is_empty() {
@@ -222,8 +166,7 @@ pub fn to_clarity_type_name(raw: &str) -> String {
         }
         return w.clone();
     }
-    // Title-cased words never collide with lowercase Clarity keywords.
-    titled.join(" ")
+    titled.concat()
 }
 
 /// Converts a host enum/union variant name into a Clarity variant name.

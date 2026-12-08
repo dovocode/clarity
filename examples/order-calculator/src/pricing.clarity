@@ -1,4 +1,4 @@
-public record Line Item {
+public record LineItem {
     title: Text
     cents: Whole
     quantity: Whole
@@ -10,14 +10,14 @@ public choice Discount {
     fixed(cents: Whole)
 }
 
-public choice Billing Error {
-    invalid discount(reason: Text)
-    empty order
+public choice BillingError {
+    invalidDiscount(reason: Text)
+    emptyOrder
 }
 
-public to calculate subtotal of (items: List of Line Item) returning Whole or fails with Billing Error {
+public to calculateSubtotal(items: List of LineItem) returning Whole or fails with BillingError {
     if items is empty {
-        fail with Billing Error.empty order
+        fail with BillingError.emptyOrder
     }
     mutable total = 0
     for each item in items {
@@ -26,20 +26,20 @@ public to calculate subtotal of (items: List of Line Item) returning Whole or fa
     succeed with total
 }
 
-public to apply discount (discount: Discount) to (amount: Whole) returning Whole or fails with Billing Error {
+public to applyDiscount(discount: Discount) to (amount: Whole) returning Whole or fails with BillingError {
     check discount {
         when none or percentage(0) or fixed(0) {
             succeed with amount
         }
         when percentage(percent) where percent is below 0 or percent is above 100 {
-            fail with Billing Error.invalid discount("Percentage must be between 0 and 100")
+            fail with BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
         when percentage(percent) {
             saved = (amount * percent) / 100
             succeed with amount - saved
         }
         when fixed(cents) where cents is below 0 {
-            fail with Billing Error.invalid discount("Fixed discount cannot be negative")
+            fail with BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
         when fixed(cents) where cents is above amount {
             succeed with 0
@@ -50,17 +50,17 @@ public to apply discount (discount: Discount) to (amount: Whole) returning Whole
     }
 }
 
-public to apply tax to (amount: Whole) returning Whole {
+public to applyTax(amount: Whole) returning Whole {
     tax = (amount * 10) / 100
     return amount + tax
 }
 
-public to describe error (err: Billing Error) returning Text {
+public to describeError(err: BillingError) returning Text {
     check err {
-        when invalid discount(reason) {
+        when invalidDiscount(reason) {
             return "Invalid discount: {reason}"
         }
-        when empty order {
+        when emptyOrder {
             return "Order has no items"
         }
     }

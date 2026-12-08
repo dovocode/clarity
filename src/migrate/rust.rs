@@ -2377,7 +2377,13 @@ fn is_simple_receiver(s: &str) -> bool {
 }
 
 fn strip_rust_chain_noise(s: &str) -> String {
-    s.replace(".to_string()", "")
+    s.replace("Vec::new()", "[]")
+        .replace("HashMap::new()", "{}")
+        .replace("BTreeMap::new()", "{}")
+        .replace("HashSet::new()", "{}")
+        .replace("BTreeSet::new()", "{}")
+        .replace("String::new()", "\"\"")
+        .replace(".to_string()", "")
         .replace(".to_owned()", "")
         .replace(".clone()", "")
         .replace(".as_str()", "")
@@ -2391,17 +2397,23 @@ fn strip_rust_chain_noise(s: &str) -> String {
 
 fn rewrite_rust_inline_idioms(s: &str) -> String {
     let mut out = s
-        .replace("Vec.new_val()", "[]")
-        .replace("HashMap.new_val()", "{}")
-        .replace("BTreeMap.new_val()", "{}")
-        .replace("HashSet.new_val()", "{}")
-        .replace("BTreeSet.new_val()", "{}")
-        .replace("String.new_val()", "\"\"")
+        .replace("Vec.newVal()", "[]")
+        .replace("HashMap.newVal()", "{}")
+        .replace("BTreeMap.newVal()", "{}")
+        .replace("HashSet.newVal()", "{}")
+        .replace("BTreeSet.newVal()", "{}")
+        .replace("String.newVal()", "\"\"")
+        .replace(".isNone()", " is none")
         .replace(".is_none()", " is none")
+        .replace(".isSome()", " is some")
         .replace(".is_some()", " is some")
+        .replace(".isOk()", " is ok")
         .replace(".is_ok()", " is ok")
+        .replace(".isErr()", " is error")
         .replace(".is_err()", " is error")
+        .replace(".isEmpty()", " is empty")
         .replace(".is_empty()", " is empty")
+        .replace(".unwrapOrDefault()", " or default")
         .replace(".unwrap_or_default()", " or default")
         .replace(".unwrap()", " or fail");
 

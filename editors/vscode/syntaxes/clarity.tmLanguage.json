@@ -105,7 +105,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "^\\s*(?:(public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*(?:\\s+[A-Z][A-Za-z0-9_]*)*)",
+          "match": "^\\s*(?:(public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
             "2": { "name": "storage.type.clarity" },
@@ -113,7 +113,7 @@
           }
         },
         {
-          "match": "^\\s*(?:(public)\\s+)?(?:(async|stream)\\s+)?(to|method)\\s+([a-z_][a-z0-9_]*(?:\\s+[a-z_][a-z0-9_]*)*?)(?=\\s*(?:\\(|returning|emitting|handling|\\{|$))",
+          "match": "^\\s*(?:(public)\\s+)?(?:(async|stream)\\s+)?(to|method)\\s+([a-z_][A-Za-z0-9_]*)(?=\\s*(?:for\\s+any|\\(|returning|emitting|handling|\\{|$))",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
             "2": { "name": "storage.modifier.clarity" },

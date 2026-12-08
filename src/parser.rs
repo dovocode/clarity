@@ -126,11 +126,17 @@ impl Parser {
             Some(self.advance())
         } else {
             let found = self.peek().clone();
-            self.diagnostics.push(Diagnostic::error(
+            let mut diag = Diagnostic::error(
                 "E110",
                 format!("Expected {}, found {:?}", expected, found.kind),
                 found.span,
-            ));
+            );
+            if matches!(found.kind, TokenKind::Ident(_)) && !found.newline_before {
+                diag = diag.with_hint(
+                    "Clarity identifiers cannot contain spaces — use camelCase (e.g. 'totalCents') or PascalCase (e.g. 'LineItem')",
+                );
+            }
+            self.diagnostics.push(diag);
             None
         }
     }
@@ -271,57 +277,21 @@ impl Parser {
         !(next.kind == TokenKind::LParen && !next.newline_before)
     }
 
-    /// Reads 1 or more same-line `Ident` words stopping before any word in `stop_words`,
-    /// any non-`Ident` token, or a newline.
-    fn parse_spaced_words(&mut self, what: &str, stop_words: &[&str]) -> Option<(Vec<String>, Span)> {
-        let (first, first_span) = self.expect_ident(what)?;
-        let mut words = vec![first];
-        let mut span = first_span;
-        while !self.peek().newline_before {
-            let TokenKind::Ident(next) = &self.peek().kind else {
-                break;
-            };
-            if stop_words.contains(&next.as_str()) {
-                break;
-            }
-            if next == "for" && self.check_ident_at(1, "any") {
-                break;
-            }
-            let tok = self.advance();
-            span = span.merge(tok.span);
-            if let TokenKind::Ident(w) = tok.kind {
-                words.push(w);
-            }
-        }
-        Some((words, span))
+    /// Reads a single `Ident` token (Clarity identifiers use `camelCase`/`PascalCase`
+    /// and do not allow spaces).
+    fn parse_spaced_words(&mut self, what: &str, _stop_words: &[&str]) -> Option<(Vec<String>, Span)> {
+        let (first, span) = self.expect_ident(what)?;
+        Some((vec![first], span))
     }
 
-    fn parse_spaced_name(&mut self, what: &str, stop_words: &[&str]) -> Option<(String, Span)> {
-        let (words, span) = self.parse_spaced_words(what, stop_words)?;
-        Some((canonicalize_words(&words), span))
+    fn parse_spaced_name(&mut self, what: &str, _stop_words: &[&str]) -> Option<(String, Span)> {
+        self.expect_ident(what)
     }
 
-    /// Reads a spaced member/field/variant name right after `.`.
-    /// First token may be any keyword (so `Discount.none`, `std.env.var` work).
-    /// Additional same-line `Ident` words attach unless stopped by expression delimiters.
+    /// Reads a single member/field/variant token right after `.`.
+    /// Accepts keywords too so `Discount.none` and host APIs (`std.env.var`, `app.set`) work.
     fn parse_spaced_member_name(&mut self, what: &str) -> Option<(String, Span)> {
-        let (first, first_span) = self.expect_member_word(what)?;
-        let mut words = vec![first];
-        let mut span = first_span;
-        while !self.peek().newline_before {
-            if self.is_expr_word_stopper(0) {
-                break;
-            }
-            let TokenKind::Ident(_) = &self.peek().kind else {
-                break;
-            };
-            let tok = self.advance();
-            span = span.merge(tok.span);
-            if let TokenKind::Ident(w) = tok.kind {
-                words.push(w);
-            }
-        }
-        Some((canonicalize_words(&words), span))
+        self.expect_member_word(what)
     }
 
     /// Returns true if the token at `offset` starts a trailing callback: `with (...) {`
@@ -441,7 +411,7 @@ impl Parser {
                 self.diagnostics.push(
                     Diagnostic::error("E110", "Use 'from ... use { ... }' for imports", tok.span)
                         .with_hint(
-                            "Example: 'from \"./pricing\" use { Line Item }' or 'from typescript \"hono\" use { Hono }'",
+                            "Example: 'from \"./pricing\" use { LineItem }' or 'from typescript \"hono\" use { Hono }'",
                         ),
                 );
                 self.synchronize_top_level();
@@ -914,24 +884,15 @@ impl Parser {
         Some((name, phrase_slots, params))
     }
 
-    /// Checks whether the upcoming same-line `Ident` words (excluding `stop`) end directly at `(`.
+    /// Checks whether a single same-line connector `Ident` (excluding `stop`) is followed directly by `(`.
     fn has_following_phrase_slot(&self, stop: &[&str]) -> bool {
-        let mut i = 0usize;
-        let mut count = 0usize;
-        loop {
-            let tok = self.peek_n(i);
-            if tok.newline_before {
-                return false;
-            }
-            match &tok.kind {
-                TokenKind::Ident(w) if !stop.contains(&w.as_str()) => {
-                    count += 1;
-                    i += 1;
-                }
-                TokenKind::LParen => return count > 0,
-                _ => return false,
-            }
+        let tok0 = self.peek_n(0);
+        let tok1 = self.peek_n(1);
+        if tok0.newline_before || tok1.newline_before {
+            return false;
         }
+        matches!(&tok0.kind, TokenKind::Ident(w) if !stop.contains(&w.as_str()))
+            && tok1.kind == TokenKind::LParen
     }
 
     // --- Records, Type Aliases, Choices, Classes ---
@@ -1504,6 +1465,25 @@ impl Parser {
             }
             if let Some(stmt) = self.parse_stmt() {
                 stmts.push(stmt);
+                let next = self.peek().clone();
+                if !matches!(
+                    next.kind,
+                    TokenKind::RBrace | TokenKind::Semicolon | TokenKind::Eof
+                ) && !next.newline_before
+                {
+                    let mut diag = Diagnostic::error(
+                        "E110",
+                        format!("Unexpected token {:?} on the same line", next.kind),
+                        next.span,
+                    );
+                    if matches!(next.kind, TokenKind::Ident(_)) {
+                        diag = diag.with_hint(
+                            "Clarity identifiers cannot contain spaces — use camelCase (e.g. 'totalCents') or PascalCase (e.g. 'LineItem')",
+                        );
+                    }
+                    self.diagnostics.push(diag);
+                    self.synchronize_stmt();
+                }
             } else {
                 self.synchronize_stmt();
             }
@@ -1875,22 +1855,9 @@ impl Parser {
     }
 
     fn is_bare_binding_start(&self) -> bool {
-        let mut i = 0usize;
-        let mut seen_word = false;
-        loop {
-            let tok = self.peek_n(i);
-            if i > 0 && tok.newline_before {
-                return false;
-            }
-            match &tok.kind {
-                TokenKind::Ident(_) => {
-                    seen_word = true;
-                    i += 1;
-                }
-                TokenKind::Assign | TokenKind::Colon => return seen_word,
-                _ => return false,
-            }
-        }
+        matches!(self.peek().kind, TokenKind::Ident(_))
+            && !self.peek_n(1).newline_before
+            && matches!(self.peek_n(1).kind, TokenKind::Assign | TokenKind::Colon)
     }
 
     fn parse_binding_stmt(&mut self, start: Span, mutable: bool) -> Option<Stmt> {
@@ -1947,25 +1914,7 @@ impl Parser {
     }
 
     fn parse_set_stmt(&mut self, start: Span) -> Option<Stmt> {
-        let (first, _) = self.expect_ident("variable name")?;
-        let mut words = vec![first];
-        while !self.peek().newline_before {
-            let TokenKind::Ident(next) = &self.peek().kind else {
-                break;
-            };
-            if next == "to" {
-                break;
-            }
-            // Allow `at` as the final word of a spaced variable name (`set expires at to 10`),
-            // while still splitting `set map at key to value`.
-            if next == "at" && !self.check_ident_at(1, "to") {
-                break;
-            }
-            if let TokenKind::Ident(w) = self.advance().kind {
-                words.push(w);
-            }
-        }
-        let target = canonicalize_words(&words);
+        let (target, _) = self.expect_ident("variable name")?;
         if self.eat_ident("at") {
             let key = self.with_expr_stops(&["to"], |p| p.parse_expr())?;
             self.expect_ident_word("to")?;
@@ -3265,15 +3214,7 @@ impl Parser {
 
     fn parse_method_phrase_call(&mut self) -> Option<MethodPhraseCall> {
         let (first_word, _) = self.expect_member_word("method name")?;
-        let mut first_words = vec![first_word];
-        while !self.peek().newline_before && !self.is_expr_word_stopper(0) {
-            let TokenKind::Ident(_) = &self.peek().kind else {
-                break;
-            };
-            if let TokenKind::Ident(w) = self.advance().kind {
-                first_words.push(w);
-            }
-        }
+        let first_words = vec![first_word];
 
         let mut args = self.parse_paren_args()?;
         let mut slots = vec![first_words];
@@ -3532,23 +3473,17 @@ impl Parser {
             return Some(self.make_builtin_call("all_ok", vec![list], start));
         }
 
-        // Collect spaced identifier words on the same line
-        let mut words = Vec::new();
-        let mut span = start;
-        while !self.is_expr_word_stopper(0) {
-            if !words.is_empty() && self.peek().newline_before {
-                break;
-            }
-            let TokenKind::Ident(_) = &self.peek().kind else {
-                break;
-            };
+        // Single-token identifier (`camelCase` values / `PascalCase` types — no spaces)
+        let (first_word, span) = if !self.is_expr_word_stopper(0)
+            && matches!(self.peek().kind, TokenKind::Ident(_))
+        {
             let tok = self.advance();
-            span = span.merge(tok.span);
-            if let TokenKind::Ident(w) = tok.kind {
-                words.push(w);
+            let sp = tok.span;
+            match tok.kind {
+                TokenKind::Ident(w) => (w, sp),
+                _ => unreachable!(),
             }
-        }
-        if words.is_empty() {
+        } else {
             let tok = self.peek().clone();
             self.diagnostics.push(Diagnostic::error(
                 "E110",
@@ -3556,7 +3491,8 @@ impl Parser {
                 tok.span,
             ));
             return None;
-        }
+        };
+        let words = vec![first_word];
 
         // Case 1: Action / mixfix phrase call `...(...) [slot(...)]*`
         if self.check(&TokenKind::LParen) && !self.peek().newline_before {
@@ -3668,26 +3604,13 @@ impl Parser {
     }
 
     fn is_named_call_arg(&self) -> bool {
-        let mut i = 0usize;
-        let mut seen = false;
-        loop {
-            let tok = self.peek_n(i);
-            if i > 0 && tok.newline_before {
-                return false;
-            }
-            match &tok.kind {
-                TokenKind::Ident(_) => {
-                    seen = true;
-                    i += 1;
-                }
-                TokenKind::Colon => return seen,
-                _ => return false,
-            }
-        }
+        matches!(self.peek().kind, TokenKind::Ident(_))
+            && !self.peek_n(1).newline_before
+            && self.peek_n(1).kind == TokenKind::Colon
     }
 
-    /// True if the upcoming same-line `Ident` words start a mixfix call continuation slot
-    /// (e.g. `to (subtotal)`, `with (items)`, `using (discount)`, `up to (max requests)`),
+    /// True if a single same-line connector `Ident` starts a mixfix call continuation slot
+    /// (e.g. `to (subtotal)`, `with (items)`, `using (discount)`),
     /// excluding `with (...) {` trailing callbacks and `as "..."` casts.
     fn has_following_call_slot(&self) -> bool {
         if self.is_trailing_with_callback_at(0) {
@@ -3699,27 +3622,15 @@ impl Parser {
         if self.check_ident("with") && self.peek_n(1).kind == TokenKind::LBrace {
             return false;
         }
-        let mut i = 0usize;
-        let mut count = 0usize;
-        loop {
-            let tok = self.peek_n(i);
-            if tok.newline_before {
-                return false;
-            }
-            match &tok.kind {
-                TokenKind::Ident(w)
-                    if !matches!(
-                        w.as_str(),
-                        "returning" | "emitting" | "fails" | "otherwise"
-                    ) =>
-                {
-                    count += 1;
-                    i += 1;
-                }
-                TokenKind::LParen => return count > 0,
-                _ => return false,
-            }
+        let tok0 = self.peek_n(0);
+        let tok1 = self.peek_n(1);
+        if tok0.newline_before || tok1.newline_before {
+            return false;
         }
+        matches!(
+            &tok0.kind,
+            TokenKind::Ident(w) if !matches!(w.as_str(), "returning" | "emitting" | "fails" | "otherwise")
+        ) && tok1.kind == TokenKind::LParen
     }
 
     fn consume_call_slot_words(&mut self) -> Vec<String> {
