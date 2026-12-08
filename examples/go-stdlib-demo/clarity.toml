@@ -1,0 +1,7 @@
+[project]
+name = "go-stdlib-demo"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/go-stdlib-demo"

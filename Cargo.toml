@@ -1,0 +1,15 @@
+[package]
+name = "clarity"
+version = "0.1.0"
+edition = "2024"
+description = "Clarity: a type-safe, plain-English programming language transpiling to TypeScript, Go, and Rust."
+
+[lib]
+name = "clarity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clarity"
+path = "src/main.rs"
+
+[dependencies]

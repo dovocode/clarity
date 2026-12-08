@@ -1,0 +1,665 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use crate::ast::{
+    BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
+};
+use crate::diagnostics::Span;
+use crate::project::ProjectConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    Text,
+    Whole,
+    Decimal,
+    Flag,
+    Nothing,
+    ClassRef,
+    Future(Box<Type>),
+    Stream(Box<Type>),
+    List(Box<Type>),
+    Map(Box<Type>, Box<Type>),
+    Optional(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    Record {
+        module_id: usize,
+        name: String,
+    },
+    Choice {
+        module_id: usize,
+        name: String,
+    },
+    Class {
+        module_id: usize,
+        name: String,
+    },
+    External {
+        module_id: usize,
+        name: String,
+    },
+    /// Inferred value/type originating from a target host dependency (npm, Go module, Cargo crate).
+    Host {
+        target: Target,
+        /// Optional resolved Go type descriptor (e.g. `"net/http::*http.ServeMux"`).
+        go_type: Option<String>,
+    },
+    Function {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
+    /// Internal placeholder during inference; must never survive past type checking.
+    Unknown,
+}
+
+impl Type {
+    pub fn is_valid_map_key(&self) -> bool {
+        matches!(self, Type::Text | Type::Whole | Type::Flag)
+    }
+
+    pub fn is_copy_in_rust(&self) -> bool {
+        matches!(self, Type::Whole | Type::Decimal | Type::Flag | Type::Nothing)
+    }
+
+    pub fn is_printable_scalar(&self) -> bool {
+        matches!(
+            self,
+            Type::Text | Type::Whole | Type::Decimal | Type::Flag | Type::Host { .. }
+        )
+    }
+
+    pub fn contains_unknown(&self) -> bool {
+        match self {
+            Type::Unknown => true,
+            Type::List(t) | Type::Optional(t) | Type::Future(t) | Type::Stream(t) => {
+                t.contains_unknown()
+            }
+            Type::Map(k, v) | Type::Result(k, v) => k.contains_unknown() || v.contains_unknown(),
+            Type::Function { params, ret } => {
+                params.iter().any(Type::contains_unknown) || ret.contains_unknown()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Text => write!(f, "Text"),
+            Type::Whole => write!(f, "Whole"),
+            Type::Decimal => write!(f, "Decimal"),
+            Type::Flag => write!(f, "Flag"),
+            Type::Nothing => write!(f, "Nothing"),
+            Type::ClassRef => write!(f, "ClassRef"),
+            Type::Future(t) => write!(f, "Future of {}", t),
+            Type::Stream(t) => write!(f, "Stream of {}", t),
+            Type::List(t) => write!(f, "List of {}", t),
+            Type::Map(k, v) => write!(f, "Map from {} to {}", k, v),
+            Type::Optional(t) => write!(f, "Optional {}", t),
+            Type::Result(ok, err) => write!(f, "Result of {} or {}", ok, err),
+            Type::Record { name, .. }
+            | Type::Choice { name, .. }
+            | Type::Class { name, .. }
+            | Type::External { name, .. } => write!(f, "{}", name),
+            Type::Host { target, go_type } => {
+                if let Some(gt) = go_type {
+                    write!(f, "Host<{}:{}>", target.as_str(), gt)
+                } else {
+                    write!(f, "Host<{}>", target.as_str())
+                }
+            }
+            Type::Function { params, ret } => {
+                let ps = params
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "function({}) returning {}", ps, ret)
+            }
+            Type::Unknown => write!(f, "<unknown>"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedProgram {
+    pub config: ProjectConfig,
+    pub modules: Vec<CheckedModule>,
+    pub entry_module_index: usize,
+}
+
+impl CheckedProgram {
+    pub fn has_main(&self) -> bool {
+        self.modules[self.entry_module_index]
+            .functions
+            .iter()
+            .any(|f| f.name == "main")
+    }
+
+    pub fn record_def(&self, module_id: usize, name: &str) -> Option<&CheckedRecord> {
+        self.modules
+            .get(module_id)?
+            .records
+            .iter()
+            .find(|r| r.name == name)
+    }
+
+    pub fn choice_def(&self, module_id: usize, name: &str) -> Option<&CheckedChoice> {
+        self.modules
+            .get(module_id)?
+            .choices
+            .iter()
+            .find(|c| c.name == name)
+    }
+
+    pub fn class_def(&self, module_id: usize, name: &str) -> Option<&CheckedClass> {
+        self.modules
+            .get(module_id)?
+            .classes
+            .iter()
+            .find(|c| c.name == name)
+    }
+
+    pub fn external_type_def(&self, module_id: usize, name: &str) -> Option<&CheckedExternalType> {
+        self.modules.get(module_id)?.external_types.get(name)
+    }
+
+    pub fn external_callable_def(
+        &self,
+        module_id: usize,
+        name: &str,
+    ) -> Option<&CheckedExternalCallable> {
+        self.modules.get(module_id)?.external_callables.get(name)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModule {
+    pub id: usize,
+    pub name: String,
+    pub local_imports: Vec<CheckedLocalImport>,
+    pub external_packages: Vec<CheckedExternalPackage>,
+    pub inferred_imports: Vec<CheckedInferredImport>,
+    pub external_types: BTreeMap<String, CheckedExternalType>,
+    pub external_decorators: BTreeMap<String, CheckedExternalDecorator>,
+    pub external_callables: BTreeMap<String, CheckedExternalCallable>,
+    pub records: Vec<CheckedRecord>,
+    pub choices: Vec<CheckedChoice>,
+    pub classes: Vec<CheckedClass>,
+    pub functions: Vec<CheckedFunction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedInferredImport {
+    pub target: Target,
+    pub package: String,
+    pub local_name: String,
+    pub original_name: Option<String>,
+    pub is_default: bool,
+    pub is_namespace: bool,
+    pub type_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedLocalImport {
+    pub source_module_id: usize,
+    pub source_module_name: String,
+    pub symbol_name: String,
+    pub local_name: String,
+    pub kind: ImportedSymbolKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportedSymbolKind {
+    Record,
+    Choice,
+    Class,
+    Function,
+    TypeAlias,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExternalPackage {
+    pub target: Target,
+    pub package: String,
+    pub go_module: Option<String>,
+    pub version: Option<String>,
+    pub ts_types_package: Option<(String, String)>,
+    pub side_effect: bool,
+    pub features: Vec<String>,
+    pub ts_namespace: Option<String>,
+    pub rust_traits: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExternalDecorator {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub target_packages: HashMap<Target, (String, String)>, // Target -> (package, target_symbol)
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExternalTypeSpec {
+    pub package: String,
+    pub target_type: String,
+    pub global: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExternalType {
+    pub name: String,
+    pub target_types: HashMap<Target, CheckedExternalTypeSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExternalCallable {
+    pub name: String,
+    pub is_async: bool,
+    pub params: Vec<(String, Type)>,
+    pub return_type: Type,
+    pub bindings: HashMap<Target, ExternalTargetBinding>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalTargetBinding {
+    pub package: String,
+    pub ts_namespace: Option<String>,
+    pub kind: ExternalCallableKind,
+    pub target_symbol: String,
+    pub ts_import_style: TsImportStyle,
+    pub borrowed_params: Vec<bool>,
+    pub param_casts: Vec<Option<String>>,
+    pub fallible_text: bool,
+    pub raw_return_type: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedRecord {
+    pub public: bool,
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedChoice {
+    pub public: bool,
+    pub name: String,
+    pub variants: Vec<CheckedVariant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedVariant {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedDecoratorCall {
+    pub name: String,
+    pub args: Vec<CheckedExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedClass {
+    pub public: bool,
+    pub name: String,
+    pub decorators: Vec<CheckedDecoratorCall>,
+    pub injected_fields: Vec<CheckedClassField>,
+    pub methods: Vec<CheckedClassMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedClassField {
+    pub name: String,
+    pub ty: Type,
+    pub decorators: Vec<CheckedDecoratorCall>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedClassMethod {
+    pub public: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub name: String,
+    pub params: Vec<CheckedParam>,
+    pub return_type: Type,
+    pub decorators: Vec<CheckedDecoratorCall>,
+    pub body: Vec<CheckedStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedParam {
+    pub name: String,
+    pub ty: Type,
+    pub decorators: Vec<CheckedDecoratorCall>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedFunction {
+    pub public: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub return_type: Type,
+    pub inferred_return_type: bool,
+    pub body: CheckedFunctionBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedFunctionBody {
+    Portable(Vec<CheckedStmt>),
+    TargetSpecific(HashMap<Target, Vec<CheckedStmt>>),
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedStmt {
+    pub kind: CheckedStmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedStmtKind {
+    Let {
+        name: String,
+        mutable: bool,
+        ty: Type,
+        value: CheckedExpr,
+    },
+    Set {
+        name: String,
+        value: CheckedExpr,
+    },
+    Append {
+        value: CheckedExpr,
+        target: String,
+        elem_ty: Type,
+    },
+    Put {
+        value: CheckedExpr,
+        key: CheckedExpr,
+        target: String,
+        key_ty: Type,
+        val_ty: Type,
+    },
+    Remove {
+        key: CheckedExpr,
+        target: String,
+        key_ty: Type,
+    },
+    If {
+        condition: CheckedExpr,
+        then_stmts: Vec<CheckedStmt>,
+        else_stmts: Option<Vec<CheckedStmt>>,
+    },
+    ForEachList {
+        var: String,
+        elem_ty: Type,
+        list: CheckedExpr,
+        body: Vec<CheckedStmt>,
+    },
+    ForEachMap {
+        key_var: String,
+        val_var: String,
+        key_ty: Type,
+        val_ty: Type,
+        map: CheckedExpr,
+        body: Vec<CheckedStmt>,
+    },
+    ForRange {
+        var: String,
+        start: CheckedExpr,
+        end: CheckedExpr,
+        inclusive: bool,
+        body: Vec<CheckedStmt>,
+    },
+    ForEachAwait {
+        var: String,
+        item_ty: Type,
+        stream: CheckedExpr,
+        body: Vec<CheckedStmt>,
+    },
+    While {
+        condition: CheckedExpr,
+        body: Vec<CheckedStmt>,
+    },
+    MatchChoice {
+        subject: CheckedExpr,
+        module_id: usize,
+        choice_name: String,
+        arms: Vec<CheckedChoiceArm>,
+    },
+    MatchOptional {
+        subject: CheckedExpr,
+        inner_ty: Type,
+        some_arm: Option<(String, Vec<CheckedStmt>)>,
+        none_arm: Option<Vec<CheckedStmt>>,
+        wildcard_arm: Option<Vec<CheckedStmt>>,
+    },
+    MatchResult {
+        subject: CheckedExpr,
+        ok_ty: Type,
+        err_ty: Type,
+        ok_arm: Option<(String, Vec<CheckedStmt>)>,
+        err_arm: Option<(String, Vec<CheckedStmt>)>,
+        wildcard_arm: Option<Vec<CheckedStmt>>,
+    },
+    Return(Option<CheckedExpr>),
+    Yield(CheckedExpr),
+    YieldAll(CheckedExpr),
+    Stop,
+    Skip,
+    Expr(CheckedExpr),
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedChoiceArm {
+    /// `None` represents a wildcard (`otherwise`) arm.
+    pub variant_name: Option<String>,
+    pub bindings: Vec<(String, String, Type)>, // (local_var_name, variant_field_name, field_ty)
+    pub body: Vec<CheckedStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExpr {
+    pub kind: CheckedExprKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedExprKind {
+    IntLit(i64),
+    DecimalLit(f64),
+    BoolLit(bool),
+    StringLit(String),
+    InterpolatedString(Vec<CheckedStringPart>),
+    LocalVar(String),
+    SelfField(String),
+    ClassRef {
+        module_id: usize,
+        name: String,
+    },
+    ClassMethodCall {
+        receiver: Box<CheckedExpr>,
+        class_module_id: usize,
+        class_name: String,
+        method_name: String,
+        args: Vec<CheckedExpr>,
+    },
+    Await(Box<CheckedExpr>),
+    FuncRef {
+        module_id: usize,
+        name: String,
+    },
+    ExternalFuncRef {
+        module_id: usize,
+        name: String,
+    },
+    NoneLit,
+    ListLit(Vec<CheckedExpr>),
+    MapLit(Vec<(CheckedExpr, CheckedExpr)>),
+    ObjectLit(Vec<(String, CheckedExpr)>),
+    TargetCast {
+        expr: Box<CheckedExpr>,
+        target_type: String,
+    },
+    HostSymbol {
+        target: Target,
+        package: String,
+        local_name: String,
+        original_name: Option<String>,
+        is_namespace: bool,
+    },
+    HostMember {
+        target_expr: Box<CheckedExpr>,
+        member: String,
+        host_target: Target,
+    },
+    HostCall {
+        callee: Box<CheckedExpr>,
+        args: Vec<CheckedExpr>,
+        host_target: Target,
+        go_int_casts: Vec<bool>,
+        go_returns_error: bool,
+        go_wrap_int64: bool,
+    },
+    HostNew {
+        callee: Box<CheckedExpr>,
+        args: Vec<CheckedExpr>,
+        host_target: Target,
+    },
+    RecordLit {
+        module_id: usize,
+        name: String,
+        fields: Vec<(String, CheckedExpr)>,
+    },
+    RecordUpdate {
+        module_id: usize,
+        name: String,
+        base: Box<CheckedExpr>,
+        updates: Vec<(String, CheckedExpr)>,
+    },
+    ChoiceUnit {
+        module_id: usize,
+        choice_name: String,
+        variant_name: String,
+    },
+    ChoiceConstruct {
+        module_id: usize,
+        choice_name: String,
+        variant_name: String,
+        args: Vec<(String, CheckedExpr)>,
+    },
+    FieldAccess {
+        target: Box<CheckedExpr>,
+        field: String,
+    },
+    Call {
+        callee: CallTarget,
+        args: Vec<CheckedExpr>,
+    },
+    Combinator {
+        receiver: Box<CheckedExpr>,
+        kind: CombinatorKind,
+        arg: Box<CheckedExpr>,
+    },
+    Lambda {
+        params: Vec<(String, Type)>,
+        ret_ty: Type,
+        captures: Vec<(String, Type)>,
+        body: CheckedLambdaBody,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<CheckedExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<CheckedExpr>,
+        right: Box<CheckedExpr>,
+    },
+    StateCheck {
+        expr: Box<CheckedExpr>,
+        check: StateCheckKind,
+    },
+    OrFail {
+        expr: Box<CheckedExpr>,
+        ok_ty: Type,
+        err_ty: Type,
+        enclosing_ok_ty: Type,
+        in_generator: bool,
+    },
+    OrDefault {
+        expr: Box<CheckedExpr>,
+        fallback: Box<CheckedExpr>,
+        is_result: bool,
+    },
+    LengthOf(Box<CheckedExpr>),
+    ItemAt {
+        index: Box<CheckedExpr>,
+        list: Box<CheckedExpr>,
+    },
+    ValueAt {
+        key: Box<CheckedExpr>,
+        map: Box<CheckedExpr>,
+    },
+    IfExpr {
+        condition: Box<CheckedExpr>,
+        then_expr: Box<CheckedExpr>,
+        else_expr: Box<CheckedExpr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedStringPart {
+    Literal(String),
+    Expr(CheckedExpr),
+}
+
+#[derive(Debug, Clone)]
+pub enum CallTarget {
+    ModuleFunc { module_id: usize, name: String },
+    External { module_id: usize, name: String },
+    Builtin(BuiltinFunc),
+    Indirect(Box<CheckedExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinFunc {
+    Print,
+    ToText,
+    ParseWhole,
+    ParseDecimal,
+    SafeDivide,
+    Contains,
+    KeysOf,
+    Combine,
+    Ok,
+    Error,
+    Some,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombinatorKind {
+    ResultMap,
+    ResultAndThen,
+    ResultMapError,
+    ResultOrElse,
+    ResultUnwrapOr,
+    OptionMap,
+    OptionAndThen,
+    OptionUnwrapOr,
+    OptionOkOr,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedLambdaBody {
+    Expr(Box<CheckedExpr>),
+    Block(Vec<CheckedStmt>),
+}

@@ -1,0 +1,16 @@
+[project]
+name = "url-inspector"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/url-inspector"
+
+[targets.typescript]
+package_name = "url-inspector"
+
+[targets.rust]
+crate_name = "url_inspector"
+
+[dependencies.rust]
+url = "2.5"

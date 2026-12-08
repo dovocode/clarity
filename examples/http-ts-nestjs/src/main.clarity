@@ -1,0 +1,7 @@
+module main
+
+import from "./server" { startServer }
+
+async define function main() {
+    await startServer(port: 3002)
+}

@@ -1,0 +1,10 @@
+[project]
+name = "http-go-chi"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/http-go-chi"
+
+[dependencies.go]
+"github.com/go-chi/chi/v5" = "v5.2.1"

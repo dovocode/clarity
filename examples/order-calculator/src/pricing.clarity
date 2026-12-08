@@ -1,0 +1,69 @@
+module pricing
+
+public define type LineItem {
+    title: Text
+    cents: Whole
+    quantity: Whole
+}
+
+public define choice Discount {
+    none
+    percentage(percent: Whole)
+    fixed(cents: Whole)
+}
+
+public define choice BillingError {
+    invalid_discount(reason: Text)
+    empty_order
+}
+
+public define function calculate_subtotal(items: List of LineItem) returning Whole or fails with BillingError {
+    if length of items is 0 {
+        return error(BillingError.empty_order)
+    }
+    let mutable total = 0
+    for each item in items {
+        set total to total + (item.cents * item.quantity)
+    }
+    return ok(total)
+}
+
+public define function apply_discount(amount: Whole, discount: Discount) returning Whole or fails with BillingError {
+    match discount {
+        when none {
+            return ok(amount)
+        }
+        when percentage(percent) {
+            if percent is less than 0 or percent is greater than 100 {
+                return error(BillingError.invalid_discount("Percentage must be between 0 and 100"))
+            }
+            let saved = (amount * percent) / 100
+            return ok(amount - saved)
+        }
+        when fixed(cents) {
+            if cents is less than 0 {
+                return error(BillingError.invalid_discount("Fixed discount cannot be negative"))
+            }
+            if cents is greater than amount {
+                return ok(0)
+            }
+            return ok(amount - cents)
+        }
+    }
+}
+
+public define function apply_tax(amount: Whole) returning Whole {
+    let tax = (amount * 10) / 100
+    return amount + tax
+}
+
+public define function describe_error(err: BillingError) returning Text {
+    match err {
+        when invalid_discount(reason) {
+            return "Invalid discount: {reason}"
+        }
+        when empty_order {
+            return "Order has no items"
+        }
+    }
+}

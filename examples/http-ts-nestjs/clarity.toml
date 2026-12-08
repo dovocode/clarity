@@ -1,0 +1,18 @@
+[project]
+name = "http-ts-nestjs"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.typescript]
+package_name = "http-ts-nestjs"
+
+[dependencies.typescript]
+"@nestjs/common" = "^11.0.0"
+"@nestjs/core" = "^11.0.0"
+"@nestjs/platform-express" = "^11.0.0"
+express = "^5.1.0"
+reflect-metadata = "^0.2.2"
+rxjs = "^7.8.1"
+
+[dev-dependencies.typescript]
+"@types/express" = "^5.0.1"

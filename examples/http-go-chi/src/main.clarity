@@ -1,0 +1,14 @@
+module main
+
+import from "./server" { start_server }
+
+define function main() {
+    match start_server("127.0.0.1:8081") {
+        when ok(_done) {
+            print("Server stopped")
+        }
+        when error(reason) {
+            print("Server error: {reason}")
+        }
+    }
+}

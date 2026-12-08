@@ -1,0 +1,2029 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use crate::ast::{
+    BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
+};
+use crate::codegen::{GeneratedFile, GeneratedProject, escape_string_literal, format_float};
+use crate::diagnostics::Span;
+use crate::types::*;
+
+pub fn generate(program: &CheckedProgram) -> GeneratedProject {
+    let mut files = Vec::new();
+    files.push(GeneratedFile::plain(
+        PathBuf::from("package.json"),
+        emit_package_json(program),
+    ));
+    let needs_decorators = program
+        .modules
+        .iter()
+        .any(|m| !m.classes.is_empty() || !m.external_decorators.is_empty());
+    files.push(GeneratedFile::plain(
+        PathBuf::from("tsconfig.json"),
+        emit_tsconfig_json(needs_decorators),
+    ));
+    files.push(GeneratedFile::plain(
+        PathBuf::from("src/_clarity_runtime.ts"),
+        RUNTIME_TS.to_string(),
+    ));
+
+    for (idx, module) in program.modules.iter().enumerate() {
+        let is_entry = idx == program.entry_module_index;
+        let filename = if is_entry && program.has_main() {
+            "src/main.ts".to_string()
+        } else {
+            format!("src/{}.ts", module.name)
+        };
+        let mut emitter = TsModuleEmitter {
+            program,
+            module,
+            is_entry,
+            tmp_counter: 0,
+            out: String::new(),
+            line_spans: BTreeMap::new(),
+        };
+        emitter.emit_module();
+        files.push(GeneratedFile {
+            relative_path: PathBuf::from(filename),
+            content: emitter.out,
+            line_spans: emitter.line_spans,
+        });
+    }
+
+    GeneratedProject {
+        target: Target::TypeScript,
+        files,
+    }
+}
+
+fn emit_package_json(program: &CheckedProgram) -> String {
+    let mut deps: BTreeMap<String, String> = program.config.ts_dependencies.clone();
+    let mut dev_deps: BTreeMap<String, String> = BTreeMap::new();
+    dev_deps.insert("@types/node".to_string(), "^22.0.0".to_string());
+    dev_deps.insert("typescript".to_string(), "^5.8.0".to_string());
+    for (name, ver) in &program.config.ts_dev_dependencies {
+        dev_deps.insert(name.clone(), ver.clone());
+    }
+    for module in &program.modules {
+        for pkg in &module.external_packages {
+            if pkg.target == Target::TypeScript {
+                if !pkg.package.starts_with("node:")
+                    && let Some(ver) = &pkg.version
+                {
+                    deps.entry(pkg.package.clone())
+                        .or_insert_with(|| ver.clone());
+                }
+                if let Some((types_pkg, types_ver)) = &pkg.ts_types_package {
+                    dev_deps
+                        .entry(types_pkg.clone())
+                        .or_insert_with(|| types_ver.clone());
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"name\": {},\n",
+        escape_string_literal(&program.config.ts_package_name)
+    ));
+    out.push_str(&format!(
+        "  \"version\": {},\n",
+        escape_string_literal(&program.config.version)
+    ));
+    out.push_str("  \"private\": true,\n");
+    out.push_str("  \"type\": \"module\",\n");
+    out.push_str("  \"scripts\": {\n");
+    out.push_str("    \"build\": \"tsc\",\n");
+    if program.has_main() {
+        out.push_str("    \"start\": \"node dist/main.js\"\n");
+    } else {
+        out.push_str(&format!(
+            "    \"start\": \"node dist/{}.js\"\n",
+            program.modules[program.entry_module_index].name
+        ));
+    }
+    out.push_str("  },\n");
+    if deps.is_empty() {
+        out.push_str("  \"dependencies\": {},\n");
+    } else {
+        out.push_str("  \"dependencies\": {\n");
+        for (idx, (name, ver)) in deps.iter().enumerate() {
+            let comma = if idx + 1 < deps.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {}: {}{}\n",
+                escape_string_literal(name),
+                escape_string_literal(ver),
+                comma
+            ));
+        }
+        out.push_str("  },\n");
+    }
+    out.push_str("  \"devDependencies\": {\n");
+    for (idx, (name, ver)) in dev_deps.iter().enumerate() {
+        let comma = if idx + 1 < dev_deps.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {}: {}{}\n",
+            escape_string_literal(name),
+            escape_string_literal(ver),
+            comma
+        ));
+    }
+    out.push_str("  }\n");
+    out.push_str("}\n");
+    out
+}
+
+fn emit_tsconfig_json(needs_decorators: bool) -> String {
+    let dec_opts = if needs_decorators {
+        "\n    \"experimentalDecorators\": true,\n    \"emitDecoratorMetadata\": true,"
+    } else {
+        ""
+    };
+    format!(
+        r#"{{
+  "compilerOptions": {{
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,{dec_opts}
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  }},
+  "include": ["src/**/*.ts"]
+}}
+"#
+    )
+}
+
+const RUNTIME_TS: &str = r#"export class Ok<T, E> {
+  readonly value: T;
+
+  constructor(value: T) {
+    this.value = value;
+  }
+
+  isOk(): this is Ok<T, E> {
+    return true;
+  }
+
+  isErr(): this is Err<T, E> {
+    return false;
+  }
+
+  map<U>(fn: (value: T) => U): Result<U, E> {
+    return ok(fn(this.value));
+  }
+
+  andThen<U, F>(fn: (value: T) => Result<U, F>): Result<U, E | F> {
+    return fn(this.value);
+  }
+
+  mapErr<F>(_fn: (error: E) => F): Result<T, F> {
+    return ok(this.value);
+  }
+
+  orElse<U, F>(_fn: (error: E) => Result<U, F>): Result<T | U, F> {
+    return ok(this.value);
+  }
+
+  unwrapOr<U>(_fallback: U): T {
+    return this.value;
+  }
+
+  match<U>(onOk: (value: T) => U, _onErr: (error: E) => U): U {
+    return onOk(this.value);
+  }
+}
+
+export class Err<T, E> {
+  readonly error: E;
+
+  constructor(error: E) {
+    this.error = error;
+  }
+
+  isOk(): this is Ok<T, E> {
+    return false;
+  }
+
+  isErr(): this is Err<T, E> {
+    return true;
+  }
+
+  map<U>(_fn: (value: T) => U): Result<U, E> {
+    return err(this.error);
+  }
+
+  andThen<U, F>(_fn: (value: T) => Result<U, F>): Result<U, E | F> {
+    return err(this.error);
+  }
+
+  mapErr<F>(fn: (error: E) => F): Result<T, F> {
+    return err(fn(this.error));
+  }
+
+  orElse<U, F>(fn: (error: E) => Result<U, F>): Result<T | U, F> {
+    return fn(this.error);
+  }
+
+  unwrapOr<U>(fallback: U): U {
+    return fallback;
+  }
+
+  match<U>(_onOk: (value: T) => U, onErr: (error: E) => U): U {
+    return onErr(this.error);
+  }
+}
+
+export type Result<T, E> = Ok<T, E> | Err<T, E>;
+
+export const Result = {
+  combine<T, E>(items: readonly Result<T, E>[]): Result<T[], E> {
+    const values: T[] = [];
+    for (const item of items) {
+      if (item.isErr()) {
+        return err(item.error);
+      }
+      values.push(item.value);
+    }
+    return ok(values);
+  },
+};
+
+export function ok<T, E = never>(value: T): Ok<T, E> {
+  return new Ok<T, E>(value);
+}
+
+export function err<T = never, E = never>(error: E): Err<T, E> {
+  return new Err<T, E>(error);
+}
+
+export function fromThrowable<Args extends readonly unknown[], R, E>(
+  fn: (...args: Args) => R,
+  onError: (cause: unknown) => E,
+): (...args: Args) => Result<R, E> {
+  return (...args: Args): Result<R, E> => {
+    try {
+      return ok(fn(...args));
+    } catch (cause) {
+      return err(onError(cause));
+    }
+  };
+}
+
+export type ClarityOption<T> =
+  | { readonly some: true; readonly value: T }
+  | { readonly some: false };
+
+export function claritySome<T>(value: T): ClarityOption<T> {
+  return { some: true, value };
+}
+
+export function clarityNone<T = never>(): ClarityOption<T> {
+  return { some: false };
+}
+
+export function clarityOptionMap<T, U>(
+  opt: ClarityOption<T>,
+  fn: (value: T) => U,
+): ClarityOption<U> {
+  return opt.some ? claritySome(fn(opt.value)) : clarityNone();
+}
+
+export function clarityOptionAndThen<T, U>(
+  opt: ClarityOption<T>,
+  fn: (value: T) => ClarityOption<U>,
+): ClarityOption<U> {
+  return opt.some ? fn(opt.value) : clarityNone();
+}
+
+export function clarityOptionUnwrapOr<T>(opt: ClarityOption<T>, fallback: T): T {
+  return opt.some ? opt.value : fallback;
+}
+
+export function clarityOptionOkOr<T, E>(opt: ClarityOption<T>, errorValue: E): Result<T, E> {
+  return opt.some ? ok(opt.value) : err(errorValue);
+}
+
+export function clarityIntDiv(a: number, b: number): number {
+  return Math.trunc(a / b);
+}
+
+export function claritySafeDivide(a: number, b: number): Result<number, string> {
+  if (b === 0) {
+    return err("Division by zero");
+  }
+  return ok(Math.trunc(a / b));
+}
+
+export function clarityParseWhole(text: string): Result<number, string> {
+  const trimmed = text.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return err(`Invalid whole number: ${text}`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    return err(`Whole number out of range: ${text}`);
+  }
+  return ok(parsed);
+}
+
+export function clarityParseDecimal(text: string): Result<number, string> {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return err(`Invalid decimal number: ${text}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return err(`Invalid decimal number: ${text}`);
+  }
+  return ok(parsed);
+}
+
+export function clarityItemAt<T>(list: readonly T[], index: number): ClarityOption<T> {
+  if (!Number.isInteger(index) || index < 0 || index >= list.length) {
+    return clarityNone();
+  }
+  return claritySome(list[index] as T);
+}
+
+export function clarityValueAt<K, V>(map: ReadonlyMap<K, V>, key: K): ClarityOption<V> {
+  return map.has(key) ? claritySome(map.get(key) as V) : clarityNone();
+}
+
+export function clarityTextLength(text: string): number {
+  return Array.from(text).length;
+}
+
+export function clarityContainsList<T>(list: readonly T[], item: T): boolean {
+  return list.some((entry) => clarityEquals(entry, item));
+}
+
+export function clarityKeysOf<K, V>(map: ReadonlyMap<K, V>): K[] {
+  const keys = Array.from(map.keys());
+  keys.sort((a, b) => {
+    if (typeof a === "number" && typeof b === "number") {
+      return a - b;
+    }
+    if (typeof a === "boolean" && typeof b === "boolean") {
+      return Number(a) - Number(b);
+    }
+    const sa = String(a);
+    const sb = String(b);
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+  });
+  return keys;
+}
+
+export function clarityCloneList<T>(list: readonly T[]): T[] {
+  return [...list];
+}
+
+export function clarityCloneMap<K, V>(map: ReadonlyMap<K, V>): Map<K, V> {
+  return new Map(map);
+}
+
+export function clarityEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    return a.every((v, i) => clarityEquals(v, b[i]));
+  }
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a.entries()) {
+      if (!b.has(k) || !clarityEquals(v, b.get(k))) return false;
+    }
+    return true;
+  }
+  const ka = Object.keys(a as Record<string, unknown>);
+  const kb = Object.keys(b as Record<string, unknown>);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (
+      !clarityEquals(
+        (a as Record<string, unknown>)[k],
+        (b as Record<string, unknown>)[k],
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function clarityFormatError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+"#;
+
+struct TsModuleEmitter<'a> {
+    program: &'a CheckedProgram,
+    module: &'a CheckedModule,
+    is_entry: bool,
+    tmp_counter: usize,
+    out: String,
+    line_spans: BTreeMap<usize, Span>,
+}
+
+impl<'a> TsModuleEmitter<'a> {
+    fn mark_span(&mut self, span: Span) {
+        let line = self.out.bytes().filter(|&b| b == b'\n').count() + 1;
+        self.line_spans.entry(line).or_insert(span);
+    }
+
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        self.tmp_counter += 1;
+        format!("__{}_{}", prefix, self.tmp_counter)
+    }
+
+    fn emit_module(&mut self) {
+        for pkg in &self.module.external_packages {
+            if pkg.target == Target::TypeScript && pkg.side_effect {
+                self.out.push_str(&format!(
+                    "import {};\n",
+                    escape_string_literal(&pkg.package)
+                ));
+            }
+        }
+        self.out.push_str(
+            "import {\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n} from \"./_clarity_runtime.js\";\n",
+        );
+
+        // Local Clarity module imports grouped by source module, plus transitive types referenced in type annotations.
+        let mut by_src: BTreeMap<usize, Vec<(String, String, bool)>> = BTreeMap::new();
+        let mut already_imported: BTreeSet<(usize, String)> = BTreeSet::new();
+        for imp in &self.module.local_imports {
+            if imp.kind != ImportedSymbolKind::TypeAlias {
+                let is_type =
+                    matches!(imp.kind, ImportedSymbolKind::Record | ImportedSymbolKind::Choice);
+                already_imported.insert((imp.source_module_id, imp.symbol_name.clone()));
+                by_src.entry(imp.source_module_id).or_default().push((
+                    imp.symbol_name.clone(),
+                    imp.local_name.clone(),
+                    is_type,
+                ));
+            }
+        }
+        let mut transitive_types: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        collect_module_external_local_types(self.module, &mut transitive_types);
+        for (src_id, names) in transitive_types {
+            for name in names {
+                if !already_imported.contains(&(src_id, name.clone())) {
+                    already_imported.insert((src_id, name.clone()));
+                    by_src
+                        .entry(src_id)
+                        .or_default()
+                        .push((name.clone(), name, true));
+                }
+            }
+        }
+        for (src_id, imps) in by_src {
+            let src_mod = &self.program.modules[src_id];
+            let mut specifiers = Vec::new();
+            for (sym_raw, local_raw, is_type) in imps {
+                let sym = ts_ident(&sym_raw);
+                let local = ts_ident(&local_raw);
+                let prefix = if is_type { "type " } else { "" };
+                if sym == local {
+                    specifiers.push(format!("{}{}", prefix, sym));
+                } else {
+                    specifiers.push(format!("{}{} as {}", prefix, sym, local));
+                }
+            }
+            if !specifiers.is_empty() {
+                self.out.push_str(&format!(
+                    "import {{ {} }} from \"./{}.js\";\n",
+                    specifiers.join(", "),
+                    src_mod.name
+                ));
+            }
+        }
+
+        // External TypeScript package imports.
+        self.emit_external_imports_and_wrappers();
+
+        // Records
+        for rec in &self.module.records {
+            self.out.push('\n');
+            let kw = if rec.public { "export interface" } else { "interface" };
+            self.out
+                .push_str(&format!("{} {} {{\n", kw, ts_ident(&rec.name)));
+            for (fname, fty) in &rec.fields {
+                self.out.push_str(&format!(
+                    "  readonly {}: {};\n",
+                    ts_ident(fname),
+                    self.ts_type(fty)
+                ));
+            }
+            self.out.push_str("}\n");
+        }
+
+        // Choices (discriminated unions)
+        for ch in &self.module.choices {
+            self.out.push('\n');
+            let kw = if ch.public { "export type" } else { "type" };
+            self.out
+                .push_str(&format!("{} {} =\n", kw, ts_ident(&ch.name)));
+            for (idx, var) in ch.variants.iter().enumerate() {
+                let mut fields = vec![format!("readonly kind: {}", escape_string_literal(&var.name))];
+                for (fname, fty) in &var.fields {
+                    fields.push(format!(
+                        "readonly {}: {}",
+                        ts_ident(fname),
+                        self.ts_type(fty)
+                    ));
+                }
+                let term = if idx + 1 == ch.variants.len() { ";" } else { "" };
+                self.out
+                    .push_str(&format!("  | {{ {} }}{}\n", fields.join("; "), term));
+            }
+        }
+
+        // Classes (with optional decorators and constructor dependency injection)
+        for cls in &self.module.classes {
+            self.out.push('\n');
+            for dec in &cls.decorators {
+                self.mark_span(dec.span);
+                let d = self.emit_decorator(dec);
+                self.out.push_str(&format!("{}\n", d));
+            }
+            self.mark_span(cls.span);
+            let kw = if cls.public { "export class" } else { "class" };
+            self.out.push_str(&format!("{} {} {{\n", kw, ts_ident(&cls.name)));
+            if !cls.injected_fields.is_empty() {
+                if let Some(first_f) = cls.injected_fields.first() {
+                    self.mark_span(first_f.span);
+                }
+                let mut ctor_params = Vec::new();
+                for f in &cls.injected_fields {
+                    let decs: Vec<String> = f.decorators.iter().map(|d| self.emit_decorator(d)).collect();
+                    let dec_prefix = if decs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", decs.join(" "))
+                    };
+                    ctor_params.push(format!(
+                        "{}private readonly {}: {}",
+                        dec_prefix,
+                        ts_ident(&f.name),
+                        self.ts_type(&f.ty)
+                    ));
+                }
+                self.out.push_str(&format!(
+                    "  constructor({}) {{}}\n",
+                    ctor_params.join(", ")
+                ));
+            }
+            for meth in &cls.methods {
+                self.out.push('\n');
+                for dec in &meth.decorators {
+                    self.mark_span(dec.span);
+                    let d = self.emit_decorator(dec);
+                    self.out.push_str(&format!("  {}\n", d));
+                }
+                self.mark_span(meth.span);
+                let async_kw = if meth.is_async { "async " } else { "" };
+                let gen_star = if meth.is_generator { "*" } else { "" };
+                let params = meth
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let decs: Vec<String> =
+                            p.decorators.iter().map(|d| self.emit_decorator(d)).collect();
+                        let dec_prefix = if decs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} ", decs.join(" "))
+                        };
+                        format!("{}{}: {}", dec_prefix, ts_ident(&p.name), self.ts_type(&p.ty))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ret_ts = if meth.is_generator {
+                    let item_ty = match &meth.return_type {
+                        Type::Stream(t) => t.as_ref(),
+                        other => other,
+                    };
+                    format!("AsyncGenerator<{}, void, void>", self.ts_type(item_ty))
+                } else if meth.is_async {
+                    format!("Promise<{}>", self.ts_type(&meth.return_type))
+                } else {
+                    self.ts_type(&meth.return_type)
+                };
+                self.out.push_str(&format!(
+                    "  {}{}{}({}): {} {{\n",
+                    async_kw,
+                    gen_star,
+                    ts_ident(&meth.name),
+                    params,
+                    ret_ts
+                ));
+                self.emit_stmts(&meth.body, 2);
+                self.out.push_str("  }\n");
+            }
+            self.out.push_str("}\n");
+        }
+
+        // Functions
+        for func in &self.module.functions {
+            self.out.push('\n');
+            self.mark_span(func.span);
+            let kw = if func.public { "export " } else { "" };
+            let async_kw = if func.is_async { "async " } else { "" };
+            let gen_star = if func.is_generator { "*" } else { "" };
+            let params = func
+                .params
+                .iter()
+                .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret_ann = if func.is_generator {
+                let item_ty = match &func.return_type {
+                    Type::Stream(t) => t.as_ref(),
+                    other => other,
+                };
+                format!(": AsyncGenerator<{}, void, void>", self.ts_type(item_ty))
+            } else if func.inferred_return_type && matches!(func.return_type, Type::Host { .. }) {
+                String::new()
+            } else if func.is_async {
+                format!(": Promise<{}>", self.ts_type(&func.return_type))
+            } else {
+                format!(": {}", self.ts_type(&func.return_type))
+            };
+            self.out.push_str(&format!(
+                "{}{}function{} {}({}){} {{\n",
+                kw,
+                async_kw,
+                gen_star,
+                ts_ident(&func.name),
+                params,
+                ret_ann
+            ));
+            let stmts = match &func.body {
+                CheckedFunctionBody::Portable(s) => s,
+                CheckedFunctionBody::TargetSpecific(map) => {
+                    map.get(&Target::TypeScript).expect("ts target checked")
+                }
+            };
+            self.emit_stmts(stmts, 1);
+            self.out.push_str("}\n");
+        }
+
+        if self.is_entry && self.program.has_main() {
+            let main_is_async = self
+                .module
+                .functions
+                .iter()
+                .any(|f| f.name == "main" && f.is_async);
+            if main_is_async {
+                self.out.push_str("\nvoid main();\n");
+            } else {
+                self.out.push_str("\nmain();\n");
+            }
+        }
+    }
+
+    fn emit_decorator(&mut self, dec: &CheckedDecoratorCall) -> String {
+        let mut prelude = Vec::new();
+        let args: Vec<String> = dec
+            .args
+            .iter()
+            .map(|a| self.emit_expr(a, &mut prelude))
+            .collect();
+        format!("@{}({})", ts_ident(&dec.name), args.join(", "))
+    }
+
+    fn emit_external_imports_and_wrappers(&mut self) {
+        let mut default_imports: BTreeMap<String, String> = BTreeMap::new();
+        let mut namespace_imports: BTreeMap<String, String> = BTreeMap::new();
+        let mut named_imports: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let mut type_only_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut pkg_idx = 0usize;
+
+        for imp in &self.module.inferred_imports {
+            if imp.target != Target::TypeScript {
+                continue;
+            }
+            if imp.is_default {
+                default_imports
+                    .entry(imp.package.clone())
+                    .or_insert_with(|| ts_ident(&imp.local_name));
+            } else if imp.is_namespace {
+                namespace_imports
+                    .entry(imp.package.clone())
+                    .or_insert_with(|| ts_ident(&imp.local_name));
+            } else {
+                let orig = imp.original_name.clone().unwrap_or_else(|| imp.local_name.clone());
+                named_imports
+                    .entry(imp.package.clone())
+                    .or_default()
+                    .insert((orig, ts_ident(&imp.local_name)));
+            }
+        }
+
+        for dec in self.module.external_decorators.values() {
+            if let Some((pkg, sym)) = dec.target_packages.get(&Target::TypeScript) {
+                named_imports
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert((sym.clone(), ts_ident(&dec.name)));
+            }
+        }
+
+        // Collect declared namespace aliases first.
+        for pkg in &self.module.external_packages {
+            if pkg.target == Target::TypeScript
+                && let Some(ns) = &pkg.ts_namespace
+            {
+                namespace_imports
+                    .entry(pkg.package.clone())
+                    .or_insert_with(|| format!("__ext_ns_{}", ns));
+            }
+        }
+
+        // Collect external type imports as `import type` unless marked `global` or qualified.
+        for ext_ty in self.module.external_types.values() {
+            if let Some(spec) = ext_ty.target_types.get(&Target::TypeScript)
+                && !spec.global
+                && !spec.target_type.contains('.')
+            {
+                type_only_imports
+                    .entry(spec.package.clone())
+                    .or_default()
+                    .insert(spec.target_type.clone());
+            }
+        }
+
+        let mut wrappers = String::new();
+
+        for ext in self.module.external_callables.values() {
+            let Some(binding) = ext.bindings.get(&Target::TypeScript) else {
+                continue;
+            };
+            let call_target = match binding.kind {
+                ExternalCallableKind::Function | ExternalCallableKind::Constructor => {
+                    match binding.ts_import_style {
+                        TsImportStyle::Default => default_imports
+                            .entry(binding.package.clone())
+                            .or_insert_with(|| {
+                                pkg_idx += 1;
+                                format!("__ext_def_{}", pkg_idx)
+                            })
+                            .clone(),
+                        TsImportStyle::Namespace => {
+                            let ns = namespace_imports
+                                .entry(binding.package.clone())
+                                .or_insert_with(|| {
+                                    pkg_idx += 1;
+                                    format!("__ext_ns_{}", pkg_idx)
+                                })
+                                .clone();
+                            format!("{}.{}", ns, binding.target_symbol)
+                        }
+                        TsImportStyle::Named => {
+                            let local = format!("__ext_named_{}", ts_ident(&ext.name));
+                            named_imports
+                                .entry(binding.package.clone())
+                                .or_default()
+                                .insert((binding.target_symbol.clone(), local.clone()));
+                            local
+                        }
+                    }
+                }
+                ExternalCallableKind::Method | ExternalCallableKind::Property => {
+                    binding.target_symbol.clone()
+                }
+            };
+
+            let param_list = ext
+                .params
+                .iter()
+                .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let arg_names: Vec<String> = ext
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| {
+                    let base = ts_ident(n);
+                    if let Some(Some(cast)) = binding.param_casts.get(i) {
+                        format!("({} as {})", base, cast)
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+
+            let raw_ret_ts = if ext.is_async {
+                format!("Promise<{}>", self.ts_type(&binding.raw_return_type))
+            } else {
+                self.ts_type(&binding.raw_return_type)
+            };
+
+            let raw_expr = match binding.kind {
+                ExternalCallableKind::Function => {
+                    if binding.ts_import_style == TsImportStyle::Default {
+                        // Support both ESM default functions and CJS interop shapes under NodeNext.
+                        format!(
+                            "(({t} as unknown as {{ default?: ({pl}) => {ret} }}).default ?? ({t} as unknown as ({pl}) => {ret}))({args})",
+                            t = call_target,
+                            pl = param_list,
+                            ret = raw_ret_ts,
+                            args = arg_names.join(", ")
+                        )
+                    } else {
+                        format!("{}({})", call_target, arg_names.join(", "))
+                    }
+                }
+                ExternalCallableKind::Constructor => {
+                    format!("new {}({})", call_target, arg_names.join(", "))
+                }
+                ExternalCallableKind::Method => {
+                    let recv = &arg_names[0];
+                    let rest = &arg_names[1..];
+                    format!("{}.{}({})", recv, call_target, rest.join(", "))
+                }
+                ExternalCallableKind::Property => {
+                    let recv = &arg_names[0];
+                    format!("{}.{}", recv, call_target)
+                }
+            };
+
+            let wrapper_name = format!("__clarity_ext_{}", ts_ident(&ext.name));
+
+            if binding.fallible_text {
+                if binding.raw_return_type == Type::Nothing {
+                    wrappers.push_str(&format!(
+                        "const {w} = fromThrowable(\n  ({params}): void => {{ {expr}; }},\n  clarityFormatError,\n);\n",
+                        w = wrapper_name,
+                        params = param_list,
+                        expr = raw_expr
+                    ));
+                } else {
+                    wrappers.push_str(&format!(
+                        "const {w} = fromThrowable(\n  ({params}): {ret} => {expr},\n  clarityFormatError,\n);\n",
+                        w = wrapper_name,
+                        params = param_list,
+                        ret = raw_ret_ts,
+                        expr = raw_expr
+                    ));
+                }
+            } else if binding.raw_return_type == Type::Nothing {
+                wrappers.push_str(&format!(
+                    "function {w}({params}): void {{\n  {expr};\n}}\n",
+                    w = wrapper_name,
+                    params = param_list,
+                    expr = raw_expr
+                ));
+            } else {
+                wrappers.push_str(&format!(
+                    "function {w}({params}): {ret} {{\n  return {expr};\n}}\n",
+                    w = wrapper_name,
+                    params = param_list,
+                    ret = raw_ret_ts,
+                    expr = raw_expr
+                ));
+            }
+        }
+
+        for (pkg, local) in default_imports {
+            self.out.push_str(&format!(
+                "import {} from {};\n",
+                local,
+                escape_string_literal(&pkg)
+            ));
+        }
+        for (pkg, ns) in namespace_imports {
+            self.out.push_str(&format!(
+                "import * as {} from {};\n",
+                ns,
+                escape_string_literal(&pkg)
+            ));
+        }
+        for (pkg, syms) in named_imports {
+            let specs = syms
+                .into_iter()
+                .map(|(orig, local)| {
+                    if orig == local {
+                        orig
+                    } else {
+                        format!("{} as {}", orig, local)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.out.push_str(&format!(
+                "import {{ {} }} from {};\n",
+                specs,
+                escape_string_literal(&pkg)
+            ));
+        }
+        for (pkg, syms) in type_only_imports {
+            let specs: Vec<String> = syms.into_iter().collect();
+            if !specs.is_empty() {
+                self.out.push_str(&format!(
+                    "import type {{ {} }} from {};\n",
+                    specs.join(", "),
+                    escape_string_literal(&pkg)
+                ));
+            }
+        }
+
+        if !wrappers.is_empty() {
+            self.out.push('\n');
+            self.out.push_str(&wrappers);
+        }
+    }
+
+    fn ts_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Text => "string".to_string(),
+            Type::Whole | Type::Decimal => "number".to_string(),
+            Type::Flag => "boolean".to_string(),
+            Type::Nothing => "void".to_string(),
+            Type::ClassRef => "new (...args: never[]) => unknown".to_string(),
+            Type::Future(inner) => format!("Promise<{}>", self.ts_type(inner)),
+            Type::Stream(inner) => format!("AsyncIterable<{}>", self.ts_type(inner)),
+            Type::List(inner) => format!("Array<{}>", self.ts_type(inner)),
+            Type::Map(k, v) => format!("Map<{}, {}>", self.ts_type(k), self.ts_type(v)),
+            Type::Optional(inner) => format!("ClarityOption<{}>", self.ts_type(inner)),
+            Type::Result(ok_t, err_t) => {
+                format!("Result<{}, {}>", self.ts_type(ok_t), self.ts_type(err_t))
+            }
+            Type::Record { name, .. } | Type::Choice { name, .. } | Type::Class { name, .. } => {
+                ts_ident(name)
+            }
+            Type::External { module_id, name } => self
+                .program
+                .external_type_def(*module_id, name)
+                .and_then(|d| d.target_types.get(&Target::TypeScript))
+                .map(|spec| spec.target_type.clone())
+                .unwrap_or_else(|| ts_ident(name)),
+            Type::Function { params, ret } => {
+                let ps = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| format!("p{}: {}", i, self.ts_type(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({}) => {}", ps, self.ts_type(ret))
+            }
+            Type::Host { .. } | Type::Unknown => "unknown".to_string(),
+        }
+    }
+
+    fn emit_stmts(&mut self, stmts: &[CheckedStmt], indent: usize) {
+        for stmt in stmts {
+            self.emit_stmt(stmt, indent);
+        }
+    }
+
+    fn emit_prelude(&mut self, prelude: &[String], indent: usize) {
+        let pad = "  ".repeat(indent);
+        for line in prelude {
+            self.out.push_str(&pad);
+            self.out.push_str(line);
+            self.out.push('\n');
+        }
+    }
+
+    fn emit_stmt(&mut self, stmt: &CheckedStmt, indent: usize) {
+        self.mark_span(stmt.span);
+        let pad = "  ".repeat(indent);
+        let mut prelude = Vec::new();
+        match &stmt.kind {
+            CheckedStmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => {
+                let mut val = self.emit_expr(value, &mut prelude);
+                val = self.clone_if_collection(val, ty);
+                self.emit_prelude(&prelude, indent);
+                let kw = if *mutable { "let" } else { "const" };
+                if matches!(ty, Type::Host { .. }) {
+                    self.out
+                        .push_str(&format!("{}{} {} = {};\n", pad, kw, ts_ident(name), val));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}{} {}: {} = {};\n",
+                        pad,
+                        kw,
+                        ts_ident(name),
+                        self.ts_type(ty),
+                        val
+                    ));
+                }
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let val = self.emit_expr(value, &mut prelude);
+                let val = self.clone_if_collection(val, &value.ty);
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}{} = {};\n", pad, ts_ident(name), val));
+            }
+            CheckedStmtKind::Append { value, target, .. } => {
+                let val = self.emit_expr(value, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}{}.push({});\n", pad, ts_ident(target), val));
+            }
+            CheckedStmtKind::Put {
+                value, key, target, ..
+            } => {
+                let k = self.emit_expr(key, &mut prelude);
+                let v = self.emit_expr(value, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!(
+                    "{}{}.set({}, {});\n",
+                    pad,
+                    ts_ident(target),
+                    k,
+                    v
+                ));
+            }
+            CheckedStmtKind::Remove { key, target, .. } => {
+                let k = self.emit_expr(key, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}{}.delete({});\n", pad, ts_ident(target), k));
+            }
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => {
+                let cond = self.emit_expr(condition, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}if ({}) {{\n", pad, cond));
+                self.emit_stmts(then_stmts, indent + 1);
+                if let Some(es) = else_stmts {
+                    self.out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_stmts(es, indent + 1);
+                }
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::ForEachList {
+                var, list, body, ..
+            } => {
+                let l = self.emit_expr(list, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!(
+                    "{}for (const {} of {}) {{\n",
+                    pad,
+                    ts_ident(var),
+                    l
+                ));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::ForEachMap {
+                key_var,
+                val_var,
+                map,
+                body,
+                ..
+            } => {
+                let m = self.emit_expr(map, &mut prelude);
+                let tmp = self.fresh_tmp("map");
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}const {} = {};\n", pad, tmp, m));
+                self.out.push_str(&format!(
+                    "{}for (const {} of clarityKeysOf({})) {{\n",
+                    pad,
+                    ts_ident(key_var),
+                    tmp
+                ));
+                self.out.push_str(&format!(
+                    "{}  const {} = {}.get({})!;\n",
+                    pad,
+                    ts_ident(val_var),
+                    tmp,
+                    ts_ident(key_var)
+                ));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                let s = self.emit_expr(start, &mut prelude);
+                let e = self.emit_expr(end, &mut prelude);
+                let end_tmp = self.fresh_tmp("end");
+                let cmp = if *inclusive { "<=" } else { "<" };
+                let v = ts_ident(var);
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}const {} = {};\n", pad, end_tmp, e));
+                self.out.push_str(&format!(
+                    "{}for (let {} = {}; {} {} {}; {}++) {{\n",
+                    pad, v, s, v, cmp, end_tmp, v
+                ));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::ForEachAwait {
+                var, stream, body, ..
+            } => {
+                let s = self.emit_expr(stream, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!(
+                    "{}for await (const {} of {}) {{\n",
+                    pad,
+                    ts_ident(var),
+                    s
+                ));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::While { condition, body } => {
+                let cond = self.emit_expr(condition, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}while ({}) {{\n", pad, cond));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::MatchChoice { subject, arms, .. } => {
+                let subj = self.emit_expr(subject, &mut prelude);
+                let tmp = self.fresh_tmp("match");
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
+                self.out
+                    .push_str(&format!("{}switch ({}.kind) {{\n", pad, tmp));
+                for arm in arms {
+                    if let Some(vname) = &arm.variant_name {
+                        self.out.push_str(&format!(
+                            "{}  case {}: {{\n",
+                            pad,
+                            escape_string_literal(vname)
+                        ));
+                        for (local, field, _) in &arm.bindings {
+                            self.out.push_str(&format!(
+                                "{}    const {} = {}.{};\n",
+                                pad,
+                                ts_ident(local),
+                                tmp,
+                                ts_ident(field)
+                            ));
+                        }
+                        self.emit_stmts(&arm.body, indent + 2);
+                        self.out.push_str(&format!("{}    break;\n", pad));
+                        self.out.push_str(&format!("{}  }}\n", pad));
+                    } else {
+                        self.out.push_str(&format!("{}  default: {{\n", pad));
+                        self.emit_stmts(&arm.body, indent + 2);
+                        self.out.push_str(&format!("{}    break;\n", pad));
+                        self.out.push_str(&format!("{}  }}\n", pad));
+                    }
+                }
+                if !arms.iter().any(|a| a.variant_name.is_none()) {
+                    self.out.push_str(&format!(
+                        "{}  default: {{\n{}    const __exhaustive: never = {};\n{}    throw new Error(`Unhandled choice variant: ${{String(__exhaustive)}}`);\n{}  }}\n",
+                        pad, pad, tmp, pad, pad
+                    ));
+                }
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::MatchOptional {
+                subject,
+                some_arm,
+                none_arm,
+                wildcard_arm,
+                ..
+            } => {
+                let subj = self.emit_expr(subject, &mut prelude);
+                let tmp = self.fresh_tmp("opt");
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
+                self.out
+                    .push_str(&format!("{}if ({}.some) {{\n", pad, tmp));
+                if let Some((b, body)) = some_arm {
+                    self.out.push_str(&format!(
+                        "{}  const {} = {}.value;\n",
+                        pad,
+                        ts_ident(b),
+                        tmp
+                    ));
+                    self.emit_stmts(body, indent + 1);
+                } else if let Some(body) = wildcard_arm {
+                    self.emit_stmts(body, indent + 1);
+                }
+                self.out.push_str(&format!("{}}} else {{\n", pad));
+                if let Some(body) = none_arm {
+                    self.emit_stmts(body, indent + 1);
+                } else if let Some(body) = wildcard_arm {
+                    self.emit_stmts(body, indent + 1);
+                }
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::MatchResult {
+                subject,
+                ok_arm,
+                err_arm,
+                wildcard_arm,
+                ..
+            } => {
+                let subj = self.emit_expr(subject, &mut prelude);
+                let tmp = self.fresh_tmp("res");
+                self.emit_prelude(&prelude, indent);
+                self.out
+                    .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
+                self.out
+                    .push_str(&format!("{}if ({}.isOk()) {{\n", pad, tmp));
+                if let Some((b, body)) = ok_arm {
+                    self.out.push_str(&format!(
+                        "{}  const {} = {}.value;\n",
+                        pad,
+                        ts_ident(b),
+                        tmp
+                    ));
+                    self.emit_stmts(body, indent + 1);
+                } else if let Some(body) = wildcard_arm {
+                    self.emit_stmts(body, indent + 1);
+                }
+                self.out.push_str(&format!("{}}} else {{\n", pad));
+                if let Some((b, body)) = err_arm {
+                    self.out.push_str(&format!(
+                        "{}  const {} = {}.error;\n",
+                        pad,
+                        ts_ident(b),
+                        tmp
+                    ));
+                    self.emit_stmts(body, indent + 1);
+                } else if let Some(body) = wildcard_arm {
+                    self.emit_stmts(body, indent + 1);
+                }
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedStmtKind::Return(opt_expr) => {
+                if let Some(e) = opt_expr {
+                    let val = self.emit_expr(e, &mut prelude);
+                    self.emit_prelude(&prelude, indent);
+                    self.out.push_str(&format!("{}return {};\n", pad, val));
+                } else {
+                    self.out.push_str(&format!("{}return;\n", pad));
+                }
+            }
+            CheckedStmtKind::Yield(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}yield {};\n", pad, val));
+            }
+            CheckedStmtKind::YieldAll(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}yield* {};\n", pad, val));
+            }
+            CheckedStmtKind::Stop => {
+                self.out.push_str(&format!("{}break;\n", pad));
+            }
+            CheckedStmtKind::Skip => {
+                self.out.push_str(&format!("{}continue;\n", pad));
+            }
+            CheckedStmtKind::Expr(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}{};\n", pad, val));
+            }
+        }
+    }
+
+    fn clone_if_collection(&self, expr: String, ty: &Type) -> String {
+        match ty {
+            Type::List(_) => format!("clarityCloneList({})", expr),
+            Type::Map(_, _) => format!("clarityCloneMap({})", expr),
+            _ => expr,
+        }
+    }
+
+    fn emit_expr(&mut self, expr: &CheckedExpr, prelude: &mut Vec<String>) -> String {
+        match &expr.kind {
+            CheckedExprKind::IntLit(v) => v.to_string(),
+            CheckedExprKind::DecimalLit(v) => format_float(*v),
+            CheckedExprKind::BoolLit(v) => if *v { "true" } else { "false" }.to_string(),
+            CheckedExprKind::StringLit(s) => escape_string_literal(s),
+            CheckedExprKind::InterpolatedString(parts) => {
+                let mut out = String::from("`");
+                for p in parts {
+                    match p {
+                        CheckedStringPart::Literal(lit) => {
+                            for ch in lit.chars() {
+                                match ch {
+                                    '\\' => out.push_str("\\\\"),
+                                    '`' => out.push_str("\\`"),
+                                    '$' => out.push_str("\\$"),
+                                    '\n' => out.push_str("\\n"),
+                                    '\r' => out.push_str("\\r"),
+                                    '\t' => out.push_str("\\t"),
+                                    c => out.push(c),
+                                }
+                            }
+                        }
+                        CheckedStringPart::Expr(e) => {
+                            let v = self.emit_expr(e, prelude);
+                            out.push_str("${");
+                            out.push_str(&v);
+                            out.push('}');
+                        }
+                    }
+                }
+                out.push('`');
+                out
+            }
+            CheckedExprKind::LocalVar(name) => ts_ident(name),
+            CheckedExprKind::SelfField(name) => format!("this.{}", ts_ident(name)),
+            CheckedExprKind::ClassRef { name, .. } => ts_ident(name),
+            CheckedExprKind::ClassMethodCall {
+                receiver,
+                method_name,
+                args,
+                ..
+            } => {
+                let recv = self.emit_expr(receiver, prelude);
+                let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a, prelude)).collect();
+                format!("{}.{}({})", recv, ts_ident(method_name), ra.join(", "))
+            }
+            CheckedExprKind::Await(inner) => {
+                format!("(await {})", self.emit_expr(inner, prelude))
+            }
+            CheckedExprKind::ObjectLit(fields) => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", ts_ident(k), self.emit_expr(v, prelude)))
+                    .collect();
+                format!("({{ {} }})", fs.join(", "))
+            }
+            CheckedExprKind::TargetCast {
+                expr: inner,
+                target_type,
+            } => {
+                format!("({} as {})", self.emit_expr(inner, prelude), target_type)
+            }
+            CheckedExprKind::HostSymbol { local_name, .. } => ts_ident(local_name),
+            CheckedExprKind::HostMember {
+                target_expr,
+                member,
+                ..
+            } => {
+                format!("{}.{}", self.emit_expr(target_expr, prelude), member)
+            }
+            CheckedExprKind::HostCall { callee, args, .. } => {
+                let c = self.emit_expr(callee, prelude);
+                let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a, prelude)).collect();
+                format!("{}({})", c, ra.join(", "))
+            }
+            CheckedExprKind::HostNew { callee, args, .. } => {
+                let c = self.emit_expr(callee, prelude);
+                let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a, prelude)).collect();
+                format!("new {}({})", c, ra.join(", "))
+            }
+            CheckedExprKind::FuncRef { name, .. } => ts_ident(name),
+            CheckedExprKind::ExternalFuncRef { name, .. } => {
+                format!("__clarity_ext_{}", ts_ident(name))
+            }
+            CheckedExprKind::NoneLit => {
+                if let Type::Optional(inner) = &expr.ty {
+                    format!("clarityNone<{}>()", self.ts_type(inner))
+                } else {
+                    "clarityNone()".to_string()
+                }
+            }
+            CheckedExprKind::ListLit(items) => {
+                let vals: Vec<String> = items
+                    .iter()
+                    .map(|i| self.emit_expr(i, prelude))
+                    .collect();
+                format!("[{}]", vals.join(", "))
+            }
+            CheckedExprKind::MapLit(entries) => {
+                let (k_ts, v_ts) = match &expr.ty {
+                    Type::Map(k, v) => (self.ts_type(k), self.ts_type(v)),
+                    _ => ("unknown".to_string(), "unknown".to_string()),
+                };
+                if entries.is_empty() {
+                    format!("new Map<{}, {}>()", k_ts, v_ts)
+                } else {
+                    let pairs: Vec<String> = entries
+                        .iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "[{}, {}]",
+                                self.emit_expr(k, prelude),
+                                self.emit_expr(v, prelude)
+                            )
+                        })
+                        .collect();
+                    format!("new Map<{}, {}>([{}])", k_ts, v_ts, pairs.join(", "))
+                }
+            }
+            CheckedExprKind::RecordLit { fields, .. } => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(n, e)| format!("{}: {}", ts_ident(n), self.emit_expr(e, prelude)))
+                    .collect();
+                format!("({{ {} }})", fs.join(", "))
+            }
+            CheckedExprKind::RecordUpdate { base, updates, .. } => {
+                let b = self.emit_expr(base, prelude);
+                let us: Vec<String> = updates
+                    .iter()
+                    .map(|(n, e)| format!("{}: {}", ts_ident(n), self.emit_expr(e, prelude)))
+                    .collect();
+                format!("({{ ...{}, {} }})", b, us.join(", "))
+            }
+            CheckedExprKind::ChoiceUnit { variant_name, .. } => {
+                format!("({{ kind: {} }} as const)", escape_string_literal(variant_name))
+            }
+            CheckedExprKind::ChoiceConstruct {
+                variant_name, args, ..
+            } => {
+                let mut fields = vec![format!("kind: {} as const", escape_string_literal(variant_name))];
+                for (fname, fexpr) in args {
+                    fields.push(format!("{}: {}", ts_ident(fname), self.emit_expr(fexpr, prelude)));
+                }
+                format!("({{ {} }})", fields.join(", "))
+            }
+            CheckedExprKind::FieldAccess { target, field } => {
+                format!("{}.{}", self.emit_expr(target, prelude), ts_ident(field))
+            }
+            CheckedExprKind::Call { callee, args } => {
+                let rendered_args: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, prelude))
+                    .collect();
+                match callee {
+                    CallTarget::ModuleFunc { name, .. } => {
+                        format!("{}({})", ts_ident(name), rendered_args.join(", "))
+                    }
+                    CallTarget::External { name, .. } => {
+                        format!("__clarity_ext_{}({})", ts_ident(name), rendered_args.join(", "))
+                    }
+                    CallTarget::Indirect(e) => {
+                        let f = self.emit_expr(e, prelude);
+                        format!("({})({})", f, rendered_args.join(", "))
+                    }
+                    CallTarget::Builtin(b) => match b {
+                        BuiltinFunc::Print => format!("console.log({})", rendered_args[0]),
+                        BuiltinFunc::ToText => format!("String({})", rendered_args[0]),
+                        BuiltinFunc::ParseWhole => {
+                            format!("clarityParseWhole({})", rendered_args[0])
+                        }
+                        BuiltinFunc::ParseDecimal => {
+                            format!("clarityParseDecimal({})", rendered_args[0])
+                        }
+                        BuiltinFunc::SafeDivide => {
+                            format!("claritySafeDivide({}, {})", rendered_args[0], rendered_args[1])
+                        }
+                        BuiltinFunc::Contains => match args[0].ty {
+                            Type::Text => {
+                                format!("({}).includes({})", rendered_args[0], rendered_args[1])
+                            }
+                            Type::List(_) => format!(
+                                "clarityContainsList({}, {})",
+                                rendered_args[0], rendered_args[1]
+                            ),
+                            Type::Map(_, _) => {
+                                format!("({}).has({})", rendered_args[0], rendered_args[1])
+                            }
+                            _ => "false".to_string(),
+                        },
+                        BuiltinFunc::KeysOf => format!("clarityKeysOf({})", rendered_args[0]),
+                        BuiltinFunc::Combine => format!("Result.combine({})", rendered_args[0]),
+                        BuiltinFunc::Ok => {
+                            if let Type::Result(ok_t, err_t) = &expr.ty
+                                && !ok_t.contains_unknown()
+                                && !err_t.contains_unknown()
+                            {
+                                format!(
+                                    "ok<{}, {}>({})",
+                                    self.ts_type(ok_t),
+                                    self.ts_type(err_t),
+                                    rendered_args[0]
+                                )
+                            } else {
+                                format!("ok({})", rendered_args[0])
+                            }
+                        }
+                        BuiltinFunc::Error => {
+                            if let Type::Result(ok_t, err_t) = &expr.ty
+                                && !ok_t.contains_unknown()
+                                && !err_t.contains_unknown()
+                            {
+                                format!(
+                                    "err<{}, {}>({})",
+                                    self.ts_type(ok_t),
+                                    self.ts_type(err_t),
+                                    rendered_args[0]
+                                )
+                            } else {
+                                format!("err({})", rendered_args[0])
+                            }
+                        }
+                        BuiltinFunc::Some => format!("claritySome({})", rendered_args[0]),
+                    },
+                }
+            }
+            CheckedExprKind::Combinator {
+                receiver,
+                kind,
+                arg,
+            } => {
+                let r = self.emit_expr(receiver, prelude);
+                let a = self.emit_expr(arg, prelude);
+                match kind {
+                    CombinatorKind::ResultMap => format!("({}).map({})", r, a),
+                    CombinatorKind::ResultAndThen => format!("({}).andThen({})", r, a),
+                    CombinatorKind::ResultMapError => format!("({}).mapErr({})", r, a),
+                    CombinatorKind::ResultOrElse => format!("({}).orElse({})", r, a),
+                    CombinatorKind::ResultUnwrapOr => format!("({}).unwrapOr({})", r, a),
+                    CombinatorKind::OptionMap => format!("clarityOptionMap({}, {})", r, a),
+                    CombinatorKind::OptionAndThen => format!("clarityOptionAndThen({}, {})", r, a),
+                    CombinatorKind::OptionUnwrapOr => {
+                        format!("clarityOptionUnwrapOr({}, {})", r, a)
+                    }
+                    CombinatorKind::OptionOkOr => format!("clarityOptionOkOr({}, {})", r, a),
+                }
+            }
+            CheckedExprKind::Lambda {
+                params,
+                ret_ty,
+                body,
+                ..
+            } => {
+                let ps = params
+                    .iter()
+                    .map(|(n, t)| {
+                        if matches!(t, Type::Host { .. } | Type::Unknown) {
+                            ts_ident(n)
+                        } else {
+                            format!("{}: {}", ts_ident(n), self.ts_type(t))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ret_ann = if matches!(ret_ty, Type::Host { .. } | Type::Unknown) {
+                    String::new()
+                } else {
+                    format!(": {}", self.ts_type(ret_ty))
+                };
+                match body {
+                    CheckedLambdaBody::Expr(e) => {
+                        let mut body_prelude = Vec::new();
+                        let val = self.emit_expr(e, &mut body_prelude);
+                        if body_prelude.is_empty() {
+                            format!("(({}){} => {})", ps, ret_ann, val)
+                        } else {
+                            let pre = body_prelude.join(" ");
+                            format!("(({}){} => {{ {} return {}; }})", ps, ret_ann, pre, val)
+                        }
+                    }
+                    CheckedLambdaBody::Block(stmts) => {
+                        let saved = std::mem::take(&mut self.out);
+                        self.emit_stmts(stmts, 2);
+                        let body_code = std::mem::replace(&mut self.out, saved);
+                        format!("(({}){} => {{\n{}}})", ps, ret_ann, body_code)
+                    }
+                }
+            }
+            CheckedExprKind::Unary { op, expr: inner } => {
+                let v = self.emit_expr(inner, prelude);
+                match op {
+                    UnaryOp::Neg => format!("(-({}))", v),
+                    UnaryOp::Not => format!("(!({}))", v),
+                }
+            }
+            CheckedExprKind::Binary { op, left, right } => {
+                let l = self.emit_expr(left, prelude);
+                let r = self.emit_expr(right, prelude);
+                match op {
+                    BinaryOp::Add => format!("({} + {})", l, r),
+                    BinaryOp::Sub => format!("({} - {})", l, r),
+                    BinaryOp::Mul => format!("({} * {})", l, r),
+                    BinaryOp::Div => {
+                        if left.ty == Type::Whole {
+                            format!("clarityIntDiv({}, {})", l, r)
+                        } else {
+                            format!("({} / {})", l, r)
+                        }
+                    }
+                    BinaryOp::Mod => format!("({} % {})", l, r),
+                    BinaryOp::JoinText => format!("({} + {})", l, r),
+                    BinaryOp::Eq => {
+                        if left.ty.is_printable_scalar() {
+                            format!("({} === {})", l, r)
+                        } else {
+                            format!("clarityEquals({}, {})", l, r)
+                        }
+                    }
+                    BinaryOp::Neq => {
+                        if left.ty.is_printable_scalar() {
+                            format!("({} !== {})", l, r)
+                        } else {
+                            format!("(!clarityEquals({}, {}))", l, r)
+                        }
+                    }
+                    BinaryOp::Lt => format!("({} < {})", l, r),
+                    BinaryOp::Gt => format!("({} > {})", l, r),
+                    BinaryOp::Lte => format!("({} <= {})", l, r),
+                    BinaryOp::Gte => format!("({} >= {})", l, r),
+                    BinaryOp::And => format!("({} && {})", l, r),
+                    BinaryOp::Or => format!("({} || {})", l, r),
+                }
+            }
+            CheckedExprKind::StateCheck { expr: inner, check } => {
+                let v = self.emit_expr(inner, prelude);
+                match check {
+                    StateCheckKind::IsOk => format!("({}).isOk()", v),
+                    StateCheckKind::IsError => format!("({}).isErr()", v),
+                    StateCheckKind::IsSome => format!("({}).some", v),
+                    StateCheckKind::IsNone => format!("(!({}).some)", v),
+                }
+            }
+            CheckedExprKind::OrFail {
+                expr: inner,
+                in_generator,
+                ..
+            } => {
+                let v = self.emit_expr(inner, prelude);
+                let tmp = self.fresh_tmp("try");
+                prelude.push(format!("const {} = {};", tmp, v));
+                if *in_generator {
+                    prelude.push(format!(
+                        "if ({}.isErr()) {{ yield err({}.error); return; }}",
+                        tmp, tmp
+                    ));
+                } else {
+                    prelude.push(format!(
+                        "if ({}.isErr()) {{ return err({}.error); }}",
+                        tmp, tmp
+                    ));
+                }
+                format!("{}.value", tmp)
+            }
+            CheckedExprKind::OrDefault {
+                expr: inner,
+                fallback,
+                is_result,
+            } => {
+                let v = self.emit_expr(inner, prelude);
+                let fb = self.emit_expr(fallback, prelude);
+                if *is_result {
+                    format!("({}).unwrapOr({})", v, fb)
+                } else {
+                    format!("clarityOptionUnwrapOr({}, {})", v, fb)
+                }
+            }
+            CheckedExprKind::LengthOf(inner) => {
+                let v = self.emit_expr(inner, prelude);
+                match inner.ty {
+                    Type::Text => format!("clarityTextLength({})", v),
+                    Type::Map(_, _) => format!("({}).size", v),
+                    _ => format!("({}).length", v),
+                }
+            }
+            CheckedExprKind::ItemAt { index, list } => {
+                let l = self.emit_expr(list, prelude);
+                let i = self.emit_expr(index, prelude);
+                format!("clarityItemAt({}, {})", l, i)
+            }
+            CheckedExprKind::ValueAt { key, map } => {
+                let m = self.emit_expr(map, prelude);
+                let k = self.emit_expr(key, prelude);
+                format!("clarityValueAt({}, {})", m, k)
+            }
+            CheckedExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.emit_expr(condition, prelude);
+                let t = self.emit_expr(then_expr, prelude);
+                let e = self.emit_expr(else_expr, prelude);
+                format!("({} ? {} : {})", c, t, e)
+            }
+        }
+    }
+}
+
+fn collect_module_external_local_types(
+    module: &CheckedModule,
+    out: &mut BTreeMap<usize, BTreeSet<String>>,
+) {
+    let self_id = module.id;
+    for rec in &module.records {
+        for (_, t) in &rec.fields {
+            collect_local_types_in_type(t, self_id, out);
+        }
+    }
+    for ch in &module.choices {
+        for v in &ch.variants {
+            for (_, t) in &v.fields {
+                collect_local_types_in_type(t, self_id, out);
+            }
+        }
+    }
+    for cls in &module.classes {
+        for f in &cls.injected_fields {
+            collect_local_types_in_type(&f.ty, self_id, out);
+        }
+        for m in &cls.methods {
+            for p in &m.params {
+                collect_local_types_in_type(&p.ty, self_id, out);
+            }
+            collect_local_types_in_type(&m.return_type, self_id, out);
+            collect_local_types_in_stmts(&m.body, self_id, out);
+        }
+    }
+    for func in &module.functions {
+        for (_, t) in &func.params {
+            collect_local_types_in_type(t, self_id, out);
+        }
+        collect_local_types_in_type(&func.return_type, self_id, out);
+        match &func.body {
+            CheckedFunctionBody::Portable(s) => collect_local_types_in_stmts(s, self_id, out),
+            CheckedFunctionBody::TargetSpecific(map) => {
+                if let Some(s) = map.get(&Target::TypeScript) {
+                    collect_local_types_in_stmts(s, self_id, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_local_types_in_type(
+    ty: &Type,
+    self_id: usize,
+    out: &mut BTreeMap<usize, BTreeSet<String>>,
+) {
+    match ty {
+        Type::Record { module_id, name }
+        | Type::Choice { module_id, name }
+        | Type::Class { module_id, name } => {
+            if *module_id != self_id {
+                out.entry(*module_id).or_default().insert(name.clone());
+            }
+        }
+        Type::List(t) | Type::Optional(t) | Type::Future(t) | Type::Stream(t) => {
+            collect_local_types_in_type(t, self_id, out);
+        }
+        Type::Map(k, v) | Type::Result(k, v) => {
+            collect_local_types_in_type(k, self_id, out);
+            collect_local_types_in_type(v, self_id, out);
+        }
+        Type::Function { params, ret } => {
+            for p in params {
+                collect_local_types_in_type(p, self_id, out);
+            }
+            collect_local_types_in_type(ret, self_id, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_types_in_stmts(
+    stmts: &[CheckedStmt],
+    self_id: usize,
+    out: &mut BTreeMap<usize, BTreeSet<String>>,
+) {
+    for s in stmts {
+        match &s.kind {
+            CheckedStmtKind::Let { ty, value, .. } => {
+                collect_local_types_in_type(ty, self_id, out);
+                collect_local_types_in_expr(value, self_id, out);
+            }
+            CheckedStmtKind::Set { value, .. }
+            | CheckedStmtKind::Append { value, .. }
+            | CheckedStmtKind::Expr(value) => collect_local_types_in_expr(value, self_id, out),
+            CheckedStmtKind::Put { value, key, .. } => {
+                collect_local_types_in_expr(value, self_id, out);
+                collect_local_types_in_expr(key, self_id, out);
+            }
+            CheckedStmtKind::Remove { key, .. } => collect_local_types_in_expr(key, self_id, out),
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => {
+                collect_local_types_in_expr(condition, self_id, out);
+                collect_local_types_in_stmts(then_stmts, self_id, out);
+                if let Some(es) = else_stmts {
+                    collect_local_types_in_stmts(es, self_id, out);
+                }
+            }
+            CheckedStmtKind::ForEachList { list, body, .. } => {
+                collect_local_types_in_expr(list, self_id, out);
+                collect_local_types_in_stmts(body, self_id, out);
+            }
+            CheckedStmtKind::ForEachMap { map, body, .. } => {
+                collect_local_types_in_expr(map, self_id, out);
+                collect_local_types_in_stmts(body, self_id, out);
+            }
+            CheckedStmtKind::ForRange {
+                start, end, body, ..
+            } => {
+                collect_local_types_in_expr(start, self_id, out);
+                collect_local_types_in_expr(end, self_id, out);
+                collect_local_types_in_stmts(body, self_id, out);
+            }
+            CheckedStmtKind::While { condition, body } => {
+                collect_local_types_in_expr(condition, self_id, out);
+                collect_local_types_in_stmts(body, self_id, out);
+            }
+            CheckedStmtKind::MatchChoice { subject, arms, .. } => {
+                collect_local_types_in_expr(subject, self_id, out);
+                for arm in arms {
+                    collect_local_types_in_stmts(&arm.body, self_id, out);
+                }
+            }
+            CheckedStmtKind::MatchOptional {
+                subject,
+                some_arm,
+                none_arm,
+                wildcard_arm,
+                ..
+            } => {
+                collect_local_types_in_expr(subject, self_id, out);
+                if let Some((_, b)) = some_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+                if let Some(b) = none_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+                if let Some(b) = wildcard_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+            }
+            CheckedStmtKind::MatchResult {
+                subject,
+                ok_arm,
+                err_arm,
+                wildcard_arm,
+                ..
+            } => {
+                collect_local_types_in_expr(subject, self_id, out);
+                if let Some((_, b)) = ok_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+                if let Some((_, b)) = err_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+                if let Some(b) = wildcard_arm {
+                    collect_local_types_in_stmts(b, self_id, out);
+                }
+            }
+            CheckedStmtKind::ForEachAwait { stream, body, .. } => {
+                collect_local_types_in_expr(stream, self_id, out);
+                collect_local_types_in_stmts(body, self_id, out);
+            }
+            CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) => {
+                collect_local_types_in_expr(e, self_id, out);
+            }
+            CheckedStmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    collect_local_types_in_expr(e, self_id, out);
+                }
+            }
+            CheckedStmtKind::Stop | CheckedStmtKind::Skip => {}
+        }
+    }
+}
+
+fn collect_local_types_in_expr(
+    expr: &CheckedExpr,
+    self_id: usize,
+    out: &mut BTreeMap<usize, BTreeSet<String>>,
+) {
+    collect_local_types_in_type(&expr.ty, self_id, out);
+    match &expr.kind {
+        CheckedExprKind::Lambda {
+            params,
+            body,
+            ..
+        } => {
+            for (_, t) in params {
+                collect_local_types_in_type(t, self_id, out);
+            }
+            match body {
+                CheckedLambdaBody::Expr(e) => collect_local_types_in_expr(e, self_id, out),
+                CheckedLambdaBody::Block(s) => collect_local_types_in_stmts(s, self_id, out),
+            }
+        }
+        CheckedExprKind::Call { args, .. }
+        | CheckedExprKind::HostCall { args, .. }
+        | CheckedExprKind::HostNew { args, .. } => {
+            for a in args {
+                collect_local_types_in_expr(a, self_id, out);
+            }
+        }
+        CheckedExprKind::ClassMethodCall { receiver, args, .. } => {
+            collect_local_types_in_expr(receiver, self_id, out);
+            for a in args {
+                collect_local_types_in_expr(a, self_id, out);
+            }
+        }
+        CheckedExprKind::Combinator { receiver, arg, .. } => {
+            collect_local_types_in_expr(receiver, self_id, out);
+            collect_local_types_in_expr(arg, self_id, out);
+        }
+        CheckedExprKind::ListLit(items) => {
+            for i in items {
+                collect_local_types_in_expr(i, self_id, out);
+            }
+        }
+        CheckedExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                collect_local_types_in_expr(k, self_id, out);
+                collect_local_types_in_expr(v, self_id, out);
+            }
+        }
+        CheckedExprKind::ObjectLit(fields)
+        | CheckedExprKind::RecordLit { fields, .. }
+        | CheckedExprKind::ChoiceConstruct { args: fields, .. } => {
+            for (_, v) in fields {
+                collect_local_types_in_expr(v, self_id, out);
+            }
+        }
+        CheckedExprKind::RecordUpdate { base, updates, .. } => {
+            collect_local_types_in_expr(base, self_id, out);
+            for (_, v) in updates {
+                collect_local_types_in_expr(v, self_id, out);
+            }
+        }
+        CheckedExprKind::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_local_types_in_expr(condition, self_id, out);
+            collect_local_types_in_expr(then_expr, self_id, out);
+            collect_local_types_in_expr(else_expr, self_id, out);
+        }
+        CheckedExprKind::Binary { left, right, .. } => {
+            collect_local_types_in_expr(left, self_id, out);
+            collect_local_types_in_expr(right, self_id, out);
+        }
+        CheckedExprKind::OrDefault { expr: e, fallback, .. } => {
+            collect_local_types_in_expr(e, self_id, out);
+            collect_local_types_in_expr(fallback, self_id, out);
+        }
+        CheckedExprKind::ItemAt { index, list } => {
+            collect_local_types_in_expr(index, self_id, out);
+            collect_local_types_in_expr(list, self_id, out);
+        }
+        CheckedExprKind::ValueAt { key, map } => {
+            collect_local_types_in_expr(key, self_id, out);
+            collect_local_types_in_expr(map, self_id, out);
+        }
+        CheckedExprKind::Unary { expr: e, .. }
+        | CheckedExprKind::Await(e)
+        | CheckedExprKind::FieldAccess { target: e, .. }
+        | CheckedExprKind::HostMember { target_expr: e, .. }
+        | CheckedExprKind::TargetCast { expr: e, .. }
+        | CheckedExprKind::StateCheck { expr: e, .. }
+        | CheckedExprKind::OrFail { expr: e, .. }
+        | CheckedExprKind::LengthOf(e) => collect_local_types_in_expr(e, self_id, out),
+        CheckedExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let CheckedStringPart::Expr(e) = p {
+                    collect_local_types_in_expr(e, self_id, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ts_ident(name: &str) -> String {
+    match name {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+        | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
+        | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
+        | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
+        | "void" | "while" | "with" | "yield" | "let" | "static" | "implements" | "interface"
+        | "package" | "private" | "protected" | "public" | "await" => format!("c_{}", name),
+        _ => name.to_string(),
+    }
+}

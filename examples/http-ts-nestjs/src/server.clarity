@@ -1,0 +1,70 @@
+module server
+
+import from "./orders" {
+    OrderError,
+    lookupOrderText,
+    statusForError,
+    messageForError,
+}
+
+use typescript "reflect-metadata"
+use typescript "express" { type Response }
+use typescript "@nestjs/common" {
+    Controller,
+    Get,
+    Param,
+    Res,
+    Injectable,
+    Inject,
+    Module,
+}
+use typescript "@nestjs/core" { NestFactory }
+
+mark as Injectable()
+public define class OrdersService {
+    public define method getOrderSummary(id: Text) returning Text or fails with OrderError {
+        return lookupOrderText(rawId: id)
+    }
+}
+
+mark as Controller("")
+public define class OrdersController {
+    inject ordersService: OrdersService using Inject(OrdersService)
+
+    handle Get("health")
+    public define method health() returning Text {
+        return "ok"
+    }
+
+    handle Get("orders/:id")
+    public define method getOrder(
+        orderId: Text from Param("id"),
+        response: Response from Res(),
+    ) {
+        let summary = call getOrderSummary(id: orderId) on ordersService
+        match summary {
+            when ok(body) => call status(200) on response then send(body)
+            when error(err) {
+                let statusCode = statusForError(err)
+                let errorMessage = messageForError(err)
+                call status(statusCode) on response then send(errorMessage)
+            }
+        }
+    }
+}
+
+mark as Module({
+    controllers: [OrdersController],
+    providers: [OrdersService],
+})
+public define class AppModule {}
+
+public async define function createApp() {
+    return await NestFactory.create(AppModule, { logger: false })
+}
+
+public async define function startServer(port: Whole) {
+    let app = await createApp()
+    await app.listen(port)
+    print("NestJS server listening on http://127.0.0.1:{port}")
+}

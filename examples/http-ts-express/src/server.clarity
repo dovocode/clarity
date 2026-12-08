@@ -1,0 +1,39 @@
+module server
+
+import from "./orders" {
+    lookupOrderText,
+    statusForError,
+    messageForError,
+}
+
+use typescript "express" default as express
+
+public define function createApp() {
+    let app = express()
+
+    app.get("/health", (_req, response) => {
+        call status(200) on response then send("ok")
+    })
+
+    app.get("/orders/:id", (req, response) => {
+        let orderId: Text = req.params.id
+        let summary = lookupOrderText(rawId: orderId)
+        match summary {
+            when ok(body) => call status(200) on response then send(body)
+            when error(err) {
+                let statusCode = statusForError(err)
+                let errorMessage = messageForError(err)
+                call status(statusCode) on response then send(errorMessage)
+            }
+        }
+    })
+
+    return app
+}
+
+public define function startServer(port: Whole) {
+    let app = createApp()
+    app.listen(port, () => {
+        print("Express server listening on http://127.0.0.1:{port}")
+    })
+}

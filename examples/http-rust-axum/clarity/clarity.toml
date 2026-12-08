@@ -1,0 +1,7 @@
+[project]
+name = "clarity-axum-orders"
+version = "0.1.0"
+entry = "src/orders.clarity"
+
+[targets.rust]
+crate_name = "clarity_axum_orders"

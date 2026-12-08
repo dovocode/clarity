@@ -1,0 +1,7 @@
+[project]
+name = "http-ts-express"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.typescript]
+package_name = "http-ts-express"

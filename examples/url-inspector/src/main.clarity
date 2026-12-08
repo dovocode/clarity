@@ -1,0 +1,61 @@
+module main
+
+use typescript "node:url" {
+    type TsUrl as "URL"
+    constructor ts_parse_url(raw: Text) returning TsUrl or fails with Text as "URL"
+    property ts_hostname(self: TsUrl) returning Text as "hostname"
+}
+
+use go "net/url" {
+    type GoUrl as "*url.URL"
+    function go_parse_url(raw: Text) returning GoUrl or fails with Text as "Parse"
+    method go_hostname(self: GoUrl) returning Text as "Hostname"
+}
+
+use rust "url" {
+    type RustUrl as "url::Url"
+    function rust_parse_url(borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
+    method rust_host(borrowed self: RustUrl) returning Optional Text as "host_str"
+}
+
+define function extract_host(raw: Text) returning Text or fails with Text {
+    for typescript {
+        return ts_parse_url(raw) then try (parsed) => {
+            let host = ts_hostname(parsed)
+            if length of host is 0 {
+                return error("URL has no host")
+            }
+            return ok(host)
+        }
+    }
+    for go {
+        return go_parse_url(raw) then try (parsed) => {
+            let host = go_hostname(parsed)
+            if length of host is 0 {
+                return error("URL has no host")
+            }
+            return ok(host)
+        }
+    }
+    for rust {
+        return rust_parse_url(raw)
+            then try (parsed) => rust_host(parsed) or error "URL has no host"
+    }
+}
+
+define function inspect(raw: Text) returning Text {
+    return extract_host(raw)
+        then transform (host) => "OK: {raw} -> {host}"
+        or default "INVALID: {raw}"
+}
+
+define function main() {
+    let urls = [
+        "https://docs.clarity-lang.dev/guide",
+        "https://api.example.com:8443/v1/orders",
+        "not a valid url",
+    ]
+    for each raw in urls {
+        print(inspect(raw))
+    }
+}

@@ -1,0 +1,101 @@
+module main
+
+import from "./pricing" {
+    LineItem,
+    Discount,
+    BillingError,
+    calculate_subtotal,
+    apply_discount,
+    apply_tax,
+    describe_error,
+}
+
+use typescript "slugify" {
+    default function make_slug(input: Text) returning Text
+}
+
+use go "github.com/gosimple/slug" {
+    function make_slug(input: Text) returning Text as "Make"
+}
+
+use rust "slug" {
+    function make_slug(input: Text) returning Text as "slug::slugify"
+}
+
+define type OrderSummary {
+    slug: Text
+    total_cents: Whole
+    tier: Text
+}
+
+define function quote_order(
+    title: Text,
+    items: List of LineItem,
+    discount: Discount,
+) returning OrderSummary or fails with Text {
+    let slug = make_slug(title)
+
+    return calculate_subtotal(items)
+        then try (subtotal) => apply_discount(discount: discount, amount: subtotal)
+        then transform apply_tax
+        then transform (total) => OrderSummary {
+            slug: slug,
+            total_cents: total,
+            tier: if total is at least 3000 { "priority" } otherwise { "standard" },
+        }
+        on error transform describe_error
+}
+
+define function main() {
+    let base_item = LineItem { title: "Coffee Beans", cents: 1800, quantity: 1 }
+    let items = [
+        base_item with { quantity: 2 },
+        LineItem { title: "Paper Filters", cents: 600, quantity: 1 },
+    ]
+
+    let first_title = item at 0 in items
+        then transform (line) => line.title
+        or default "Unknown"
+    print("First item: {first_title}")
+
+    let valid_quote = quote_order("morning brew order", items, Discount.percentage(10))
+    match valid_quote {
+        when ok(summary) {
+            print("Valid: {summary.slug} -> {summary.total_cents} cents ({summary.tier})")
+        }
+        when error(message) {
+            print("Unexpected error: {message}")
+        }
+    }
+
+    let recovered = quote_order("bad discount order", items, Discount.percentage(150))
+        then transform (summary) => "{summary.slug}: {summary.total_cents}"
+        on error recover (reason) => ok("Recovered from [{reason}]")
+        or default "Unreachable"
+    print(recovered)
+
+    let batch = all ok of [
+        parse_whole("100"),
+        parse_whole("250"),
+        safe_divide(90, 3),
+    ]
+    match batch {
+        when ok(numbers) {
+            let mutable sum = 0
+            for each n in numbers {
+                set sum to sum + n
+            }
+            print("Batch sum: {sum}")
+        }
+        when error(reason) {
+            print("Batch failed: {reason}")
+        }
+    }
+
+    let mutable counts: Map from Text to Whole = {}
+    put 2 at "coffee" in counts
+    put 1 at "filters" in counts
+    for each key, count in counts {
+        print("Count {key}={count}")
+    }
+}

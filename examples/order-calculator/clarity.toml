@@ -1,0 +1,22 @@
+[project]
+name = "order-calculator"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/order-calculator"
+
+[targets.typescript]
+package_name = "order-calculator"
+
+[targets.rust]
+crate_name = "order_calculator"
+
+[dependencies.typescript]
+slugify = "^1.6.6"
+
+[dependencies.go]
+"github.com/gosimple/slug" = "v1.15.0"
+
+[dependencies.rust]
+slug = "0.1"

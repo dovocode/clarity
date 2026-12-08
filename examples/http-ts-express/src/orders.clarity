@@ -1,0 +1,43 @@
+module orders
+
+public define type OrderRecord {
+    id: Whole
+    item: Text
+    totalCents: Whole
+}
+
+public define choice OrderError {
+    invalidId(raw: Text)
+    notFound(id: Whole)
+}
+
+define function findOrder(id: Whole) returning OrderRecord or fails with OrderError {
+    if id is 42 {
+        return ok(OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 })
+    }
+    if id is 7 {
+        return ok(OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 })
+    }
+    return error(OrderError.notFound(id: id))
+}
+
+public define function lookupOrderText(rawId: Text) returning Text or fails with OrderError {
+    return parse_whole(rawId)
+        on error transform (_msg) => OrderError.invalidId(raw: rawId)
+        then try findOrder
+        then transform (order) => "order#{order.id}: {order.item} ({order.totalCents} cents)"
+}
+
+public define function statusForError(err: OrderError) returning Whole {
+    match err {
+        when invalidId(_raw) => return 400
+        when notFound(_id) => return 404
+    }
+}
+
+public define function messageForError(err: OrderError) returning Text {
+    match err {
+        when invalidId(raw) => return "Invalid order id: {raw}"
+        when notFound(id) => return "Order {id} not found"
+    }
+}

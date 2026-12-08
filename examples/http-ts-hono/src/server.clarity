@@ -1,0 +1,42 @@
+module server
+
+import from "./orders" {
+    lookupOrderText,
+}
+
+use typescript "hono" { Hono }
+use typescript "@hono/node-server" { serve }
+
+public define function createApp() {
+    let app = new Hono()
+
+    app.get("/health", (ctx) => ctx.text("ok", 200))
+
+    app.get("/orders/:id", (ctx) => {
+        let orderId: Text = ctx.req.param("id")
+        let summary = lookupOrderText(rawId: orderId)
+        match summary {
+            when ok(body) {
+                return ctx.text(body, 200)
+            }
+            when error(err) {
+                match err {
+                    when invalidId(raw) {
+                        return ctx.text("Invalid order id: {raw}", 400)
+                    }
+                    when notFound(id) {
+                        return ctx.text("Order {id} not found", 404)
+                    }
+                }
+            }
+        }
+    })
+
+    return app
+}
+
+public define function startServer(port: Whole) {
+    let app = createApp()
+    serve({ fetch: app.fetch, port: port })
+    print("Hono server listening on http://127.0.0.1:{port}")
+}

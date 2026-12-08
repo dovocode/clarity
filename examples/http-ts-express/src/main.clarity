@@ -1,0 +1,7 @@
+module main
+
+import from "./server" { startServer }
+
+define function main() {
+    startServer(port: 3001)
+}

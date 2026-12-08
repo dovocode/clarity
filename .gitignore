@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target/
+**/target/
+
+# Clarity build and host type-check caches
+/build/
+.clarity-check/
+
+# TypeScript / Node
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Go
+*.test
+*.out
+
+# OS / editor artifacts
+.DS_Store

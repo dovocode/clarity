@@ -1,0 +1,10 @@
+[project]
+name = "http-rust-tiny-http"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.rust]
+crate_name = "http_rust_tiny_http"
+
+[dependencies.rust]
+tiny_http = "0.12"

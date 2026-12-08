@@ -1,0 +1,11 @@
+[project]
+name = "http-ts-hono"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.typescript]
+package_name = "http-ts-hono"
+
+[dependencies.typescript]
+"@hono/node-server" = "^1.13.0"
+hono = "^4.7.0"
