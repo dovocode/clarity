@@ -146,5 +146,6 @@ cargo run -- run examples/order-calculator --target rust
 - `examples/http-go-chi` & `examples/http-go-stdlib` — Go Chi and `net/http` servers
 - `examples/http-rust-tiny-http` & `examples/http-rust-axum` — Rust `tiny_http` and Axum servers
 - `examples/rust-diff-review`, `examples/ts-diff-review`, & `examples/go-diff-review` — Non-Clarity Rust, TypeScript, and Go before/after files with interactive HTML Clarity diffs (`Clarity` / `Original` / `Side by side` toggle)
+- `examples/rust-diff-tough`, `examples/ts-diff-tough`, & `examples/go-diff-tough` — Complex real-world Rust (circuit breaker + rate limiter), TypeScript (async streaming webhook dispatcher + retry pipeline), and Go (job scheduler + lease manager) interactive HTML Clarity diffs
 
 See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for the complete syntax and diagnostics reference.

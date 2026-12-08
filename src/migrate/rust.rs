@@ -791,7 +791,7 @@ impl RustMigrator {
                 return Some(out);
             }
 
-            let lb = cursor.find('{')?;
+            let lb = find_top_level(cursor, "{")?;
             let cond = self.translate_expr(&cursor[..lb], local_map);
             let rb = find_matching_delim(cursor, lb, b'{', b'}')?;
             let inner = self.translate_block(
@@ -1005,13 +1005,50 @@ impl RustMigrator {
             return translated;
         }
 
-        // Struct literal `LineItem { title: "Coffee", cents: 1800 }`
+        // Enum struct-variant literal `EnumName::Variant { field: val }` -> `Enum Name.variant(field: val)`
         if let Some(lb) = s.find('{')
             && s.ends_with('}')
         {
             let type_part = s[..lb].trim();
+            if let Some((enum_part, variant_part)) = type_part.split_once("::")
+                && enum_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && variant_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && enum_part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                let clarity_enum = local_map
+                    .get(enum_part)
+                    .cloned()
+                    .unwrap_or_else(|| to_clarity_type_name(enum_part));
+                let clarity_variant = to_clarity_variant_name(variant_part);
+                let inner = &s[lb + 1..s.len() - 1];
+                let mut fields = Vec::new();
+                for pair in split_top_level(inner, ',', false) {
+                    let pair = pair.trim();
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    if let Some((k, v)) = pair.split_once(':') {
+                        fields.push(format!(
+                            "{}: {}",
+                            to_clarity_value_name(k.trim()),
+                            self.translate_expr(v.trim(), local_map)
+                        ));
+                    } else {
+                        fields.push(self.translate_expr(pair, local_map));
+                    }
+                }
+                return format!("{}.{}({})", clarity_enum, clarity_variant, fields.join(", "));
+            }
             if !type_part.is_empty()
                 && !type_part.contains(' ')
+                && !type_part.contains("::")
                 && type_part
                     .chars()
                     .next()

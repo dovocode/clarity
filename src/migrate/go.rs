@@ -46,6 +46,29 @@ pub fn migrate_go_source(source: &str, go_module: Option<&str>) -> MigratedSourc
 impl<'a> GoMigrator<'a> {
     fn migrate_all(&mut self) {
         let src = self.cleaned.clone();
+        // Pre-scan top-level Go function names so forward calls resolve cleanly
+        for raw_line in src.lines() {
+            let t = raw_line.trim();
+            if let Some(rest) = t.strip_prefix("func ") {
+                let mut cur = rest.trim_start();
+                if cur.starts_with('(')
+                    && let Some(rp) = find_matching_delim(cur, 0, b'(', b')')
+                {
+                    cur = cur[rp + 1..].trim_start();
+                }
+                if let Some(lp) = cur.find('(') {
+                    let fname = cur[..lp].trim();
+                    if !fname.is_empty()
+                        && fname
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        self.ident_map
+                            .insert(fname.to_string(), to_clarity_action_name(fname));
+                    }
+                }
+            }
+        }
         let bytes = src.as_bytes();
         let mut pos = 0usize;
 
@@ -952,8 +975,34 @@ impl<'a> GoMigrator<'a> {
             }
         }
 
-        rewrite_common_expr(s, local_map, false)
+        let rewritten = rewrite_common_expr(s, local_map, false);
+        rewrite_go_inline_len(&rewritten)
     }
+}
+
+fn rewrite_go_inline_len(s: &str) -> String {
+    let mut out = s.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = out[search_from..].find("len(") {
+        let pos = search_from + rel;
+        let prev_is_ident = pos > 0
+            && out.as_bytes()[pos - 1]
+                .is_ascii_alphanumeric()
+            || (pos > 0 && out.as_bytes()[pos - 1] == b'_');
+        if prev_is_ident {
+            search_from = pos + 4;
+            continue;
+        }
+        if let Some(close) = find_matching_delim(&out, pos + 3, b'(', b')') {
+            let inner = out[pos + 4..close].trim().to_string();
+            let replacement = format!("length of ({})", inner);
+            out.replace_range(pos..=close, &replacement);
+            search_from = pos + replacement.len();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn unwrap_go_error_expr(

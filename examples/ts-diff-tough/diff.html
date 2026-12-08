@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Clarity Diff Review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 24px auto; max-width: 1320px; padding: 0 16px; line-height: 1.5; }
+  h1 { margin: 0 0 12px; }
+  h2 { font-size: 1.02rem; margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; position: sticky; top: 0; padding: 10px 0; backdrop-filter: blur(8px); z-index: 10; }
+  .seg { display: inline-flex; border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; overflow: hidden; }
+  .seg-btn { appearance: none; border: 0; background: transparent; color: inherit; padding: 6px 14px; font-size: 0.9rem; font-weight: 500; cursor: pointer; }
+  .seg-btn:hover { background: rgba(128,128,128,0.14); }
+  .seg-btn.active { background: #0284c7; color: #fff; }
+  .kbd-hint { font-size: 0.8rem; opacity: 0.72; }
+  kbd { border: 1px solid rgba(128,128,128,0.4); border-radius: 4px; padding: 1px 5px; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+  .file { border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; }
+  .file-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .file-toggle { appearance: none; border: 1px solid rgba(128,128,128,0.35); background: transparent; color: inherit; border-radius: 6px; padding: 4px 10px; font-size: 0.82rem; font-weight: 500; cursor: pointer; }
+  .file-toggle:hover { background: rgba(128,128,128,0.14); }
+  .badge { font-size: 0.78rem; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: rgba(100,116,139,0.18); }
+  .panes { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .pane-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; margin-bottom: 6px; }
+  body[data-view="clarity"] .pane-original { display: none; }
+  body[data-view="clarity"] .stat-original { display: none; }
+  body[data-view="original"] .pane-clarity { display: none; }
+  body[data-view="original"] .stat-clarity { display: none; }
+  body[data-view="split"] .panes { grid-template-columns: 1fr 1fr; }
+  body[data-view="split"] .file-toggle { display: none; }
+  .file[data-file-view="clarity"] .pane-clarity { display: block; }
+  .file[data-file-view="clarity"] .pane-original { display: none; }
+  .file[data-file-view="clarity"] .stat-clarity { display: inline; }
+  .file[data-file-view="clarity"] .stat-original { display: none; }
+  .file[data-file-view="original"] .pane-original { display: block; }
+  .file[data-file-view="original"] .pane-clarity { display: none; }
+  .file[data-file-view="original"] .stat-original { display: inline; }
+  .file[data-file-view="original"] .stat-clarity { display: none; }
+  @media (max-width: 860px) { body[data-view="split"] .panes { grid-template-columns: 1fr; } }
+  pre { margin: 0; padding: 12px; border-radius: 6px; background: rgba(128,128,128,0.1); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; }
+  .hunk { color: #0284c7; font-weight: 600; padding: 2px 4px; }
+  .add { background: rgba(34,197,94,0.18); padding: 1px 4px; }
+  .rem { background: rgba(239,68,68,0.18); padding: 1px 4px; }
+  .ctx { padding: 1px 4px; }
+  .add-stat { color: #16a34a; font-weight: 600; }
+  .rem-stat { color: #dc2626; font-weight: 600; }
+  .muted { opacity: 0.7; font-style: italic; margin: 4px 0; }
+</style>
+</head>
+<body data-view="clarity">
+<h1>Clarity Diff Review</h1>
+<div class="toolbar" role="group" aria-label="Syntax view toggle"><div class="seg"><button type="button" data-set-view="clarity" class="seg-btn active">Clarity</button><button type="button" data-set-view="original" class="seg-btn">TypeScript</button><button type="button" data-set-view="split" class="seg-btn">Side by side</button></div><span class="kbd-hint">Keys: <kbd>c</kbd> Clarity &middot; <kbd>o</kbd> TypeScript &middot; <kbd>s</kbd> Split</span></div>
+<p class="summary"><strong>1 file(s)</strong> &middot; Clarity (<span class="add-stat">+34</span> / <span class="rem-stat">-5</span>) &middot; TypeScript (<span class="add-stat">+35</span> / <span class="rem-stat">-5</span>)</p>
+<section class="file">
+<div class="file-header"><h2>examples/ts-diff-tough/before.ts -&gt; examples/ts-diff-tough/after.ts <span class="badge">modified &middot; TypeScript &harr; Clarity</span> <span class="stat-clarity"><span class="add-stat">+34</span> <span class="rem-stat">-5</span></span><span class="stat-original"><span class="add-stat">+35</span> <span class="rem-stat">-5</span></span></h2><button type="button" class="file-toggle" data-lang="TypeScript">Show TypeScript</button></div>
+<div class="panes">
+<div class="pane pane-clarity"><div class="pane-label">Clarity</div><pre class="diff"><div class="hunk">@@ -4,21 +4,27 @@</div><div class="ctx">      endpoint url: Text</div><div class="ctx">      payload: Text</div><div class="ctx">      attempt: Whole</div><div class="add">+     idempotency key: optional Text</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public record Retry Policy {</div><div class="ctx">      max attempts: Whole</div><div class="ctx">      base delay ms: Whole</div><div class="ctx">      max delay ms: Whole</div><div class="add">+     dead letter enabled: Boolean</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public choice Delivery Outcome {</div><div class="ctx">      delivered(status code: Whole)</div><div class="ctx">      retryable(status code: Whole, delay ms: Whole)</div><div class="add">+     dead letter(status code: Whole, reason: Text)</div><div class="ctx">      dropped(reason: Text)</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public to compute retry delay (attempt: Whole, policy: Retry Policy) returning Whole {</div><div class="add">+     if attempt is at most 0 {</div><div class="add">+         return policy.base delay ms</div><div class="add">+     }</div><div class="ctx">      mutable delay = policy.base delay ms</div><div class="ctx">      for each i from 0 to attempt {</div><div class="ctx">          set delay to delay * 2</div><div class="hunk">@@ -33,35 +39,58 @@</div><div class="ctx">      if status code is at least 200 and status code is below 300 {</div><div class="ctx">          return { kind: &quot;delivered&quot;, status code }</div><div class="ctx">      }</div><div class="add">+     if status code is at least 400 and status code is below 500 and status code is not 408 and status code is not 429 {</div><div class="add">+         reason = &quot;Permanent client error HTTP {status code}&quot;</div><div class="add">+         if policy.dead letter enabled {</div><div class="add">+             return { kind: &quot;deadLetter&quot;, status code, reason }</div><div class="add">+         }</div><div class="add">+         return { kind: &quot;dropped&quot;, reason }</div><div class="add">+     }</div><div class="ctx">      if event.attempt is at least policy.max attempts {</div><div class="rem">-         return { kind: &quot;dropped&quot;, reason: &quot;Max attempts ({policy.max attempts}) exhausted&quot; }</div><div class="add">+         reason = &quot;Max attempts ({policy.max attempts}) exhausted&quot;</div><div class="add">+         if policy.dead letter enabled {</div><div class="add">+             return { kind: &quot;deadLetter&quot;, status code, reason }</div><div class="add">+         }</div><div class="add">+         return { kind: &quot;dropped&quot;, reason }</div><div class="ctx">      }</div><div class="ctx">      delay ms = compute retry delay(event.attempt, policy)</div><div class="ctx">      return { kind: &quot;retryable&quot;, status code, delay ms }</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public stream to dispatch batch (events: List of Webhook Event, policy: Retry Policy, send event: action(Webhook Event) returning Whole) emitting Text {</div><div class="add">+     mutable delivered count = 0</div><div class="add">+     mutable failed count = 0</div><div class="ctx">      for each event in events {</div><div class="add">+         key = event.idempotency key or default event.id</div><div class="ctx">          status code = wait for send event(event)</div><div class="ctx">          outcome = classify response(status code, event, policy)</div><div class="ctx">          check outcome.kind {</div><div class="ctx">              when &quot;delivered&quot; {</div><div class="rem">-                 emit &quot;delivered:{event.id}:{status code}&quot;</div><div class="add">+                 increase delivered count by 1</div><div class="add">+                 emit &quot;delivered:{key}:{status code}&quot;</div><div class="ctx">              }</div><div class="ctx">              when &quot;retryable&quot; {</div><div class="rem">-                 emit &quot;retry:{event.id}&quot;</div><div class="add">+                 increase failed count by 1</div><div class="add">+                 emit &quot;retry:{key}:{status code}&quot;</div><div class="ctx">              }</div><div class="add">+             when &quot;deadLetter&quot; {</div><div class="add">+                 increase failed count by 1</div><div class="add">+                 emit &quot;dlq:{key}:{status code}&quot;</div><div class="add">+             }</div><div class="ctx">              when anything else {</div><div class="rem">-                 emit &quot;dropped:{event.id}&quot;</div><div class="add">+                 increase failed count by 1</div><div class="add">+                 emit &quot;dropped:{key}&quot;</div><div class="ctx">              }</div><div class="ctx">          }</div><div class="ctx">      }</div><div class="add">+     emit &quot;summary:delivered={delivered count},failed={failed count}&quot;</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  public class Webhook Controller marked with Controller(&quot;/webhooks&quot;) {</div><div class="ctx">      needs policy: Retry Policy</div><div class="ctx">      async to preview delay (attempt: Whole) returning Whole handling Post(&quot;/preview&quot;) {</div><div class="rem">-         return compute retry delay(attempt, this.policy)</div><div class="add">+         safe attempt = if attempt is below 0 { 0 } else { attempt }</div><div class="add">+         return compute retry delay(safe attempt, this.policy)</div><div class="ctx">      }</div><div class="ctx">  }</div><div class="ctx">  </div></pre></div>
+<div class="pane pane-original"><div class="pane-label">TypeScript</div><pre class="diff"><div class="hunk">@@ -4,20 +4,26 @@</div><div class="ctx">      endpointUrl: string;</div><div class="ctx">      payload: string;</div><div class="ctx">      attempt: number;</div><div class="add">+     idempotencyKey?: string;</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  export interface RetryPolicy {</div><div class="ctx">      maxAttempts: number;</div><div class="ctx">      baseDelayMs: number;</div><div class="ctx">      maxDelayMs: number;</div><div class="add">+     deadLetterEnabled: boolean;</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  export type DeliveryOutcome =</div><div class="ctx">      | { kind: &quot;delivered&quot;; statusCode: number }</div><div class="ctx">      | { kind: &quot;retryable&quot;; statusCode: number; delayMs: number }</div><div class="add">+     | { kind: &quot;deadLetter&quot;; statusCode: number; reason: string }</div><div class="ctx">      | { kind: &quot;dropped&quot;; reason: string };</div><div class="ctx">  </div><div class="ctx">  export function computeRetryDelay(attempt: number, policy: RetryPolicy): number {</div><div class="add">+     if (attempt &lt;= 0) {</div><div class="add">+         return policy.baseDelayMs;</div><div class="add">+     }</div><div class="ctx">      let delay = policy.baseDelayMs;</div><div class="ctx">      for (let i = 0; i &lt; attempt; i++) {</div><div class="ctx">          delay = delay * 2;</div><div class="hunk">@@ -36,8 +42,20 @@</div><div class="ctx">      if (statusCode &gt;= 200 &amp;&amp; statusCode &lt; 300) {</div><div class="ctx">          return { kind: &quot;delivered&quot;, statusCode };</div><div class="ctx">      }</div><div class="add">+     // Permanent 4xx errors (except 408 Request Timeout and 429 Too Many Requests) should never retry</div><div class="add">+     if (statusCode &gt;= 400 &amp;&amp; statusCode &lt; 500 &amp;&amp; statusCode !== 408 &amp;&amp; statusCode !== 429) {</div><div class="add">+         const reason = `Permanent client error HTTP ${statusCode}`;</div><div class="add">+         if (policy.deadLetterEnabled) {</div><div class="add">+             return { kind: &quot;deadLetter&quot;, statusCode, reason };</div><div class="add">+         }</div><div class="add">+         return { kind: &quot;dropped&quot;, reason };</div><div class="add">+     }</div><div class="ctx">      if (event.attempt &gt;= policy.maxAttempts) {</div><div class="rem">-         return { kind: &quot;dropped&quot;, reason: `Max attempts (${policy.maxAttempts}) exhausted` };</div><div class="add">+         const reason = `Max attempts (${policy.maxAttempts}) exhausted`;</div><div class="add">+         if (policy.deadLetterEnabled) {</div><div class="add">+             return { kind: &quot;deadLetter&quot;, statusCode, reason };</div><div class="add">+         }</div><div class="add">+         return { kind: &quot;dropped&quot;, reason };</div><div class="ctx">      }</div><div class="ctx">      const delayMs = computeRetryDelay(event.attempt, policy);</div><div class="ctx">      return { kind: &quot;retryable&quot;, statusCode, delayMs };</div><div class="hunk">@@ -48,21 +66,32 @@</div><div class="ctx">      policy: RetryPolicy,</div><div class="ctx">      sendEvent: (event: WebhookEvent) =&gt; Promise&lt;number&gt;,</div><div class="ctx">  ): AsyncGenerator&lt;string&gt; {</div><div class="add">+     let deliveredCount = 0;</div><div class="add">+     let failedCount = 0;</div><div class="ctx">      for (const event of events) {</div><div class="add">+         const key = event.idempotencyKey ?? event.id;</div><div class="ctx">          const statusCode = await sendEvent(event);</div><div class="ctx">          const outcome = classifyResponse(statusCode, event, policy);</div><div class="ctx">          switch (outcome.kind) {</div><div class="ctx">              case &quot;delivered&quot;:</div><div class="rem">-                 yield `delivered:${event.id}:${statusCode}`;</div><div class="add">+                 deliveredCount++;</div><div class="add">+                 yield `delivered:${key}:${statusCode}`;</div><div class="ctx">                  break;</div><div class="ctx">              case &quot;retryable&quot;:</div><div class="rem">-                 yield `retry:${event.id}`;</div><div class="add">+                 failedCount++;</div><div class="add">+                 yield `retry:${key}:${statusCode}`;</div><div class="ctx">                  break;</div><div class="add">+             case &quot;deadLetter&quot;:</div><div class="add">+                 failedCount++;</div><div class="add">+                 yield `dlq:${key}:${statusCode}`;</div><div class="add">+                 break;</div><div class="ctx">              default:</div><div class="rem">-                 yield `dropped:${event.id}`;</div><div class="add">+                 failedCount++;</div><div class="add">+                 yield `dropped:${key}`;</div><div class="ctx">                  break;</div><div class="ctx">          }</div><div class="ctx">      }</div><div class="add">+     yield `summary:delivered=${deliveredCount},failed=${failedCount}`;</div><div class="ctx">  }</div><div class="ctx">  </div><div class="ctx">  @Controller(&quot;/webhooks&quot;)</div><div class="hunk">@@ -71,6 +100,7 @@</div><div class="ctx">  </div><div class="ctx">      @Post(&quot;/preview&quot;)</div><div class="ctx">      async previewDelay(attempt: number): Promise&lt;number&gt; {</div><div class="rem">-         return computeRetryDelay(attempt, this.policy);</div><div class="add">+         const safeAttempt = attempt &lt; 0 ? 0 : attempt;</div><div class="add">+         return computeRetryDelay(safeAttempt, this.policy);</div><div class="ctx">      }</div><div class="ctx">  }</div></pre></div>
+</div>
+</section>
+
+<script>
+(() => {
+  const setGlobalView = (view) => {
+    document.body.dataset.view = view;
+    document.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.setView === view);
+    });
+    document.querySelectorAll('.file').forEach((sec) => {
+      delete sec.dataset.fileView;
+      const btn = sec.querySelector('.file-toggle');
+      if (btn) {
+        btn.textContent = view === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+      }
+    });
+  };
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setGlobalView(btn.dataset.setView));
+  });
+  document.querySelectorAll('.file-toggle').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = btn.closest('.file');
+      const current = sec.dataset.fileView || document.body.dataset.view;
+      const next = current === 'original' ? 'clarity' : 'original';
+      sec.dataset.fileView = next;
+      btn.textContent = next === 'original' ? 'Show Clarity' : 'Show ' + btn.dataset.lang;
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'c' || e.key === '1') setGlobalView('clarity');
+    else if (e.key === 'o' || e.key === '2') setGlobalView('original');
+    else if (e.key === 's' || e.key === '3') setGlobalView('split');
+  });
+})();
+</script>
+</body>
+</html>
