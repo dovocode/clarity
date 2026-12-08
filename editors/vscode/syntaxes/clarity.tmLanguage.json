@@ -1,0 +1,226 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Clarity",
+  "scopeName": "source.clarity",
+  "fileTypes": [
+    "clarity"
+  ],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#imports" },
+    { "include": "#declarations" },
+    { "include": "#control-phrases" },
+    { "include": "#operators" },
+    { "include": "#keywords" },
+    { "include": "#builtin-types" },
+    { "include": "#builtin-functions" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#type-names" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.clarity",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.clarity",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.clarity",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.clarity" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.clarity" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.clarity",
+              "match": "\\\\[nrt\\\\\"{}]|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.clarity",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.clarity" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.clarity" }
+              },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "imports": {
+      "patterns": [
+        {
+          "match": "\\b(from)\\s+(typescript|go|rust)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.clarity" },
+            "2": { "name": "support.constant.target.clarity" }
+          }
+        },
+        {
+          "match": "\\b(for\\s+target)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.conditional.clarity" }
+          }
+        },
+        {
+          "match": "^\\s*(on)\\s+((?:typescript|go|rust)(?:\\s*,\\s*(?:typescript|go|rust))*)(?=\\s*\\{)",
+          "captures": {
+            "1": { "name": "keyword.control.conditional.clarity" },
+            "2": { "name": "support.constant.target.clarity" }
+          }
+        },
+        {
+          "match": "\\b(from|use|as|default)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.clarity" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "^\\s*(?:(public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*(?:\\s+[A-Z][A-Za-z0-9_]*)*)",
+          "captures": {
+            "1": { "name": "storage.modifier.clarity" },
+            "2": { "name": "storage.type.clarity" },
+            "3": { "name": "entity.name.type.clarity" }
+          }
+        },
+        {
+          "match": "^\\s*(?:(public)\\s+)?(?:(async|stream)\\s+)?(to|method)\\s+([a-z_][a-z0-9_]*(?:\\s+[a-z_][a-z0-9_]*)*?)(?=\\s*(?:\\(|returning|emitting|handling|\\{|$))",
+          "captures": {
+            "1": { "name": "storage.modifier.clarity" },
+            "2": { "name": "storage.modifier.clarity" },
+            "3": { "name": "storage.type.function.clarity" },
+            "4": { "name": "entity.name.function.clarity" }
+          }
+        },
+        {
+          "match": "\\b(marked\\s+with|handling|needs|using|borrowed|mutable|public|async|stream)\\b",
+          "captures": {
+            "1": { "name": "storage.modifier.clarity" }
+          }
+        }
+      ]
+    },
+    "control-phrases": {
+      "patterns": [
+        {
+          "name": "keyword.control.flow.clarity",
+          "match": "\\b(?:succeed\\s+with|fail\\s+with|or\\s+fail\\s+via|or\\s+fail\\s+with|or\\s+fail|or\\s+return|or\\s+default|or\\s+error|then\\s+transform|then\\s+try|then\\s+change\\s+error|then\\s+recover|wait\\s+for\\s+each|wait\\s+for|for\\s+each|anything\\s+else|else\\s+if|fails\\s+with)\\b"
+        },
+        {
+          "name": "keyword.control.clarity",
+          "match": "\\b(?:if|else|check|when|where|while|break|continue|return|succeed|fail|emit|wait|ignore|returning|emitting|through|via)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.word.clarity",
+          "match": "\\b(?:is\\s+not\\s+empty|is\\s+empty|is\\s+at\\s+least|is\\s+at\\s+most|is\\s+above|is\\s+below|is\\s+not|is\\s+ok|is\\s+error|is\\s+some|is\\s+none|is|contains|and|or|not)\\b"
+        },
+        {
+          "name": "keyword.operator.arithmetic.clarity",
+          "match": "[+\\-*/%]"
+        },
+        {
+          "name": "keyword.operator.assignment.clarity",
+          "match": "="
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.clarity",
+          "match": "\\b(?:set|add|subtract|increase|decrease|append|remove|ask|tell|then|with|do|to|in|at|by|of|for)\\b"
+        }
+      ]
+    },
+    "builtin-types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.clarity",
+          "match": "\\b(?:Whole|Decimal|Text|Boolean|Nothing|List|Map|Stream|Future|ClassRef|optional|action)\\b"
+        }
+      ]
+    },
+    "builtin-functions": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.clarity",
+          "match": "\\b(?:parse\\s+whole\\s+from|parse\\s+decimal\\s+from|all\\s+ok\\s+from|length\\s+of|first\\s+of|keys\\s+of|text\\s+of|value\\s+for|item\\s+at|divide|print|ok|error|some)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.clarity",
+          "match": "\\b(?:true|false|none)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.clarity",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.clarity",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "type-names": {
+      "patterns": [
+        {
+          "name": "entity.name.type.clarity",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.section.braces.begin.clarity", "match": "\\{" },
+        { "name": "punctuation.section.braces.end.clarity", "match": "\\}" },
+        { "name": "punctuation.section.parens.begin.clarity", "match": "\\(" },
+        { "name": "punctuation.section.parens.end.clarity", "match": "\\)" },
+        { "name": "punctuation.section.brackets.begin.clarity", "match": "\\[" },
+        { "name": "punctuation.section.brackets.end.clarity", "match": "\\]" },
+        { "name": "punctuation.separator.colon.clarity", "match": ":" },
+        { "name": "punctuation.separator.comma.clarity", "match": "," },
+        { "name": "punctuation.accessor.dot.clarity", "match": "\\." }
+      ]
+    }
+  }
+}

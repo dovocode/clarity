@@ -404,3 +404,335 @@ export function risky(x: number): number {
     assert!(!ts_res.warnings.is_empty());
     assert!(ts_res.clarity_code.contains("TODO(clarity-migrate)"));
 }
+
+#[test]
+fn handles_rust_edge_cases_self_tuples_if_let_raw_strings_and_consts() {
+    let rs = migrate_source(
+        SourceLanguage::Rust,
+        r###"
+pub const MAX_ITEMS: i64 = 100;
+
+pub enum Mode {
+    Fast,
+    Safe,
+}
+
+impl Mode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw == "fast" {
+            Some(Self::Fast)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn summarize(opt: Option<i64>, pairs: Vec<(usize, String)>) -> String {
+    let raw_tpl = r#"hello // not a comment {braces}"#;
+    let count = opt.unwrap_or_else(|| 0);
+    if let Some(v) = opt {
+        return format!("{}: {} ({})", raw_tpl, v, pairs.len());
+    } else {
+        return format!("empty: {}", count);
+    }
+}
+"###,
+    );
+
+    let code = &rs.clarity_code;
+    assert!(code.contains("// public constant max items: Whole = 100"), "got:\n{}", code);
+    assert!(code.contains("returning optional Mode"), "got:\n{}", code);
+    assert!(code.contains("some(Mode.fast)"), "got:\n{}", code);
+    assert!(code.contains("pairs: List of (Whole, Text)"), "got:\n{}", code);
+    assert!(code.contains("\"hello // not a comment {{braces}}\""), "got:\n{}", code);
+    assert!(code.contains("count = opt or default 0"), "got:\n{}", code);
+    assert!(code.contains("check opt {"), "got:\n{}", code);
+    assert!(code.contains("when some(v) {"), "got:\n{}", code);
+    assert!(code.contains("when none {"), "got:\n{}", code);
+}
+
+#[test]
+fn handles_typescript_edge_cases_optional_chaining_maps_try_catch_and_forward_calls() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export function runCheck(items: string[], other: string[], user: any): boolean {
+    const cache = new Map<string, number>();
+    cache.set("a", 1);
+    const hit = cache.get("a");
+    const hasA = cache.has("a");
+    cache.delete("a");
+    const name = user?.profile?.name ?? "anon";
+    try {
+        if (items.length > 0 && other.length < 5 && items.includes(name)) {
+            return helperCheck(hasA);
+        }
+    } catch (err) {
+        console.log(err);
+    }
+    return false;
+}
+
+function helperCheck(flag: boolean): boolean {
+    return flag;
+}
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(code.contains("mutable cache = {}"), "got:\n{}", code);
+    assert!(code.contains("set cache at \"a\" to 1"), "got:\n{}", code);
+    assert!(code.contains("hit = value for (\"a\") in (cache)"), "got:\n{}", code);
+    assert!(code.contains("has a = cache contains \"a\""), "got:\n{}", code);
+    assert!(code.contains("remove \"a\" from cache"), "got:\n{}", code);
+    assert!(code.contains("user?.profile?.name or default \"anon\""), "got:\n{}", code);
+    assert!(!code.contains("or fail .profile"), "optional chaining should not become 'or fail':\n{}", code);
+    assert!(code.contains("length of (items) is above 0 and length of (other) is below 5"), "got:\n{}", code);
+    assert!(code.contains("return helper_check(has a)"), "got:\n{}", code);
+    assert!(code.contains("// on error (err):"), "got:\n{}", code);
+}
+
+#[test]
+fn handles_go_edge_cases_if_init_defer_go_make_and_sprintf() {
+    let go = migrate_source(
+        SourceLanguage::Go,
+        r#"package worker
+
+import (
+	"fmt"
+)
+
+func ProcessOrder(id int64, name string) (string, error) {
+	defer ReleaseLock(id)
+	go TrackMetrics(id)
+	items := make([]string, 0)
+	counts := make(map[string]int64)
+	if err := ValidateID(id); err != nil {
+		return "", fmt.Errorf("invalid order %d: %s", id, name)
+	}
+	label := fmt.Sprintf("order#%d:%s", id, name)
+	return label, nil
+}
+"#,
+    );
+
+    let code = &go.clarity_code;
+    assert!(code.contains("// on exit: ReleaseLock(id)"), "got:\n{}", code);
+    assert!(code.contains("// in background: TrackMetrics(id)"), "got:\n{}", code);
+    assert!(code.contains("items = []"), "got:\n{}", code);
+    assert!(code.contains("counts = {}"), "got:\n{}", code);
+    assert!(code.contains("err = ValidateID(id)"), "got:\n{}", code);
+    assert!(code.contains("if err is not none {"), "got:\n{}", code);
+    assert!(code.contains("fail with \"invalid order {id}: {name}\""), "got:\n{}", code);
+    assert!(code.contains("label = \"order#{id}:{name}\""), "got:\n{}", code);
+}
+
+#[test]
+fn handles_advanced_rust_edge_cases_let_else_while_let_traits_closures_and_patterns() {
+    let rs = migrate_source(
+        SourceLanguage::Rust,
+        r###"
+pub struct UserId(pub String);
+pub struct Marker;
+
+pub trait Repository {
+    async fn find(&self, id: &str) -> Option<String>;
+}
+
+impl Repository for Marker {
+    async fn find(&self, id: &str) -> Option<String> {
+        let mut cache = HashMap::new();
+        cache.insert(id.to_string(), "ok".to_string());
+        cache.get(id).cloned()
+    }
+}
+
+pub fn process_batch(
+    input: Option<i64>,
+    pair: (i64, String),
+    items: Vec<(String, i64)>,
+) -> Result<i64, String> {
+    let Some(val) = input else {
+        return Err(format!("missing input for {}", pair.1));
+    };
+    let (count, label) = pair;
+    let mut acc = Vec::new();
+    let double = |n: i64| n * 2;
+    for (k, v) in items {
+        if v >= 10 || matches!(k.as_str(), "vip" | "admin") {
+            acc.push(double(v));
+        }
+    }
+    let mut iter = acc.into_iter();
+    let mut sum = val + count;
+    let bonus = if sum > 5 { 10 } else { 0 };
+    sum += bonus;
+    while let Some(x) = iter.next() {
+        sum += x;
+    }
+    match (sum, label.as_str()) {
+        (0..=10, _) => Ok(sum),
+        (n, "vip") => Ok(n * 2),
+        _ => Ok(sum),
+    }
+}
+"###,
+    );
+
+    let code = &rs.clarity_code;
+    assert!(code.contains("bonus = if sum is above 5 {\n        10\n    } else {\n        0\n    }"), "if-else expr must not be treated as let-else:\n{}", code);
+    assert!(code.contains("public record User Id {\n    value: Text\n}"), "got:\n{}", code);
+    assert!(code.contains("public record Marker {}"), "got:\n{}", code);
+    assert!(code.contains("// public interface Repository"), "got:\n{}", code);
+    assert!(code.contains("// implement Repository for Marker"), "got:\n{}", code);
+    assert!(code.contains("mutable cache = {}"), "got:\n{}", code);
+    assert!(code.contains("set cache at id to \"ok\""), "got:\n{}", code);
+    assert!(code.contains("val = check input {"), "got:\n{}", code);
+    assert!(code.contains("when some(val) { val }"), "got:\n{}", code);
+    assert!(code.contains("fail with \"missing input for {pair.1}\""), "got:\n{}", code);
+    assert!(code.contains("(count, label) = pair"), "got:\n{}", code);
+    assert!(code.contains("mutable acc = []"), "got:\n{}", code);
+    assert!(code.contains("double = with (n: Whole) { n * 2 }"), "got:\n{}", code);
+    assert!(code.contains("for each k, v in items"), "got:\n{}", code);
+    assert!(code.contains("check k { when \"vip\" or \"admin\" { true } when anything else { false } }"), "got:\n{}", code);
+    assert!(code.contains("while true {\n        check iter.next() {"), "got:\n{}", code);
+    assert!(code.contains("when (0 through 10, anything else)"), "got:\n{}", code);
+    assert!(!code.contains("variant("), "tuple pattern should not become variant():\n{}", code);
+}
+
+#[test]
+fn handles_advanced_typescript_edge_cases_arrows_destructuring_switch_and_types() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export const MAX_RETRIES: number = 3;
+export const double = x => x * 2;
+
+export async function processUsers(
+    { id, name }: { id: string; name: string },
+    scores: [string, number][],
+    tags: Set<string>,
+): Promise<number[]> {
+    const { role = "member" } = { role: "admin" };
+    const [first, second] = [1, 2];
+    if (scores.length === 0) return [];
+    const doubled = scores.map((entry) => entry[1] * 2);
+    const all = await Promise.all([fetchOne(id), fetchOne(name)]);
+    const keys = Object.keys(all);
+    if (typeof role === "string" && tags.has("vip")) {
+        switch (role) {
+            case "admin":
+            case "owner":
+                return doubled;
+            default:
+                break;
+        }
+    }
+    try {
+        console.warn(keys);
+    } catch (err) {
+        console.error(err);
+    } finally {
+        console.log(first + second);
+    }
+    return doubled;
+}
+"#,
+    );
+
+    let code = &ts.clarity_code;
+    assert!(code.contains("// public constant max retries: Whole = 3"), "got:\n{}", code);
+    assert!(code.contains("public to double (x: Text)"), "got:\n{}", code);
+    assert!(code.contains("scores: List of (Text, Whole)"), "got:\n{}", code);
+    assert!(code.contains("tags: Set of Text"), "got:\n{}", code);
+    assert!(code.contains("{ role or default \"member\" } ="), "got:\n{}", code);
+    assert!(code.contains("[first, second] = [1, 2]"), "got:\n{}", code);
+    assert!(code.contains("if scores is empty {\n        return []\n    }"), "got:\n{}", code);
+    assert!(code.contains("scores.map(with (entry) { entry[1] * 2 })"), "got:\n{}", code);
+    assert!(!code.contains("= is above"), "arrow function => must not become '= is above':\n{}", code);
+    assert!(code.contains("wait for all (["), "got:\n{}", code);
+    assert!(code.contains("keys of (all)"), "got:\n{}", code);
+    assert!(code.contains("when \"admin\" or \"owner\" {"), "got:\n{}", code);
+    assert!(code.contains("// finally:"), "got:\n{}", code);
+}
+
+#[test]
+fn handles_advanced_go_edge_cases_iota_interfaces_select_channels_and_switches() {
+    let go = migrate_source(
+        SourceLanguage::Go,
+        r#"package pipeline
+
+import "fmt"
+
+const (
+	StatePending State = iota
+	StateRunning
+	StateDone
+)
+
+type JobRunner interface {
+	Run(id string) (int64, error)
+}
+
+type Worker struct {
+	X, Y int64
+	BaseModel
+}
+
+func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal any) (total int64, err error) {
+	val, ok := lookup["primary"]
+	if !ok {
+		ch <- "missing"
+	}
+	scores := map[string]int64{"a": 1, "b": 2}
+	fmt.Printf("val=%d scores=%v", val, scores)
+
+	switch {
+	case val > 10:
+		total = val
+	default:
+		total = 0
+	}
+
+	switch v := anyVal.(type) {
+	case string:
+		fmt.Println(v)
+	default:
+		fmt.Println("other")
+	}
+
+	select {
+	case msg := <-ch:
+		fmt.Println(msg)
+	case <-done:
+		return 0, nil
+	}
+	return total, nil
+}
+"#,
+    );
+
+    let code = &go.clarity_code;
+    assert!(code.contains("// public constant state pending: State = 0"), "got:\n{}", code);
+    assert!(code.contains("// public constant state running: State = 1"), "got:\n{}", code);
+    assert!(code.contains("// public constant state done: State = 2"), "got:\n{}", code);
+    assert!(code.contains("// public interface Job Runner"), "got:\n{}", code);
+    assert!(code.contains("x: Whole\n    y: Whole"), "got:\n{}", code);
+    assert!(code.contains("// embeds base model"), "got:\n{}", code);
+    assert!(code.contains("ch: Channel of Text"), "got:\n{}", code);
+    assert!(code.contains("done: Channel of Boolean"), "got:\n{}", code);
+    assert!(code.contains("any val: Any"), "got:\n{}", code);
+    assert!(code.contains("returning Whole or fails with Text"), "got:\n{}", code);
+    assert!(code.contains("(val, ok_val) = value for (\"primary\") in (lookup)"), "got:\n{}", code);
+    assert!(code.contains("send \"missing\" to ch"), "got:\n{}", code);
+    assert!(code.contains("scores = { \"a\": 1, \"b\": 2 }"), "got:\n{}", code);
+    assert!(code.contains("print(\"val={val} scores={scores}\")"), "got:\n{}", code);
+    assert!(code.contains("if val is above 10 {"), "got:\n{}", code);
+    assert!(code.contains("check type of (any val) {"), "got:\n{}", code);
+    assert!(code.contains("when Text as v {"), "got:\n{}", code);
+    assert!(code.contains("wait for first {"), "got:\n{}", code);
+    assert!(code.contains("when msg from ch {"), "got:\n{}", code);
+    assert!(code.contains("when receive from done {"), "got:\n{}", code);
+}
+
+

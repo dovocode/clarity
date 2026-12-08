@@ -36,6 +36,7 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
         "migrate" => cmd_migrate(&args[1..]),
         "review" => cmd_review(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "lsp" => crate::lsp::run_stdio(),
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -54,6 +55,7 @@ USAGE:\n  \
   clarity migrate <path> [--from ts|go|rust|auto] [--out <dir>] [--entry <file>] [--dry-run] [--verify] [--report]\n  \
   clarity diff    [<range> | <old-file> <new-file>] [--staged] [--repo <dir>] [--from ts|go|rust] [--format text|markdown|html] [--out <file>] [--context <n>]\n  \
   clarity review  <path|-> [--from ts|go|rust|auto] [--side-by-side] [--format text|markdown|html] [--out <file>] [--no-color]\n  \
+  clarity lsp\n  \
   clarity check   <path> [--target ts|go|rust|all] [--clarity-only]\n  \
   clarity build   <path> [--target ts|go|rust|all] [--out <dir>] [--verify]\n  \
   clarity run     <path> --target ts|go|rust [--out <dir>]"

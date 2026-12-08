@@ -78,6 +78,48 @@ impl SourceFile {
             .unwrap_or(self.source.len());
         self.source[start..end].trim_end_matches(['\r', '\n'])
     }
+
+    /// Returns 0-based LSP `(line, utf16_character)` for a byte offset.
+    pub fn lsp_position(&self, offset: usize) -> (u32, u32) {
+        let clamped = offset.min(self.source.len());
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line_idx];
+        let mut safe_end = clamped;
+        while safe_end > line_start && !self.source.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        let utf16_col: usize = self.source[line_start..safe_end]
+            .chars()
+            .map(char::len_utf16)
+            .sum();
+        (line_idx as u32, utf16_col as u32)
+    }
+
+    /// Converts a 0-based LSP `(line, utf16_character)` into a byte offset.
+    pub fn byte_offset_at_lsp(&self, line: u32, character: u32) -> usize {
+        let line_idx = line as usize;
+        let Some(&line_start) = self.line_starts.get(line_idx) else {
+            return self.source.len();
+        };
+        let line_end = self
+            .line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(self.source.len());
+        let mut utf16_seen = 0u32;
+        let mut offset = line_start;
+        for ch in self.source[line_start..line_end].chars() {
+            if utf16_seen >= character || ch == '\n' || ch == '\r' {
+                break;
+            }
+            utf16_seen += ch.len_utf16() as u32;
+            offset += ch.len_utf8();
+        }
+        offset
+    }
 }
 
 #[derive(Debug, Default, Clone)]

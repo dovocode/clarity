@@ -1,0 +1,278 @@
+name: "Clarity Diff Review"
+description: "Render TypeScript, Go, and Rust PR diffs (or full codebases) in Clarity's plain-English syntax with an interactive HTML viewer and PR summary."
+author: "dovocode"
+branding:
+  icon: "eye"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Run mode: 'diff' (Git/PR diff, default) or 'review' (full file/directory Clarity view)."
+    required: false
+    default: "diff"
+  range:
+    description: "Optional Git range for diff mode (e.g. 'origin/main...HEAD'). Auto-detected on pull_request and push events."
+    required: false
+    default: ""
+  path:
+    description: "File or directory path to review when mode is 'review'."
+    required: false
+    default: "."
+  language:
+    description: "Filter language: 'auto' (all supported), 'rust', 'typescript', or 'go'."
+    required: false
+    default: "auto"
+  context:
+    description: "Number of unchanged context lines around diff hunks."
+    required: false
+    default: "3"
+  comment-pr:
+    description: "Post or update a sticky Clarity diff comment on pull requests ('true' or 'false')."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Write the Clarity diff Markdown into the GitHub Actions job summary ('true' or 'false')."
+    required: false
+    default: "true"
+  upload-artifact:
+    description: "Upload the interactive self-contained HTML diff viewer as a workflow artifact ('true' or 'false')."
+    required: false
+    default: "true"
+  artifact-name:
+    description: "Name of the uploaded HTML artifact."
+    required: false
+    default: "clarity-diff"
+  artifact-retention-days:
+    description: "Retention days for the uploaded HTML artifact."
+    required: false
+    default: "14"
+  output-html:
+    description: "Output path for the generated HTML diff file."
+    required: false
+    default: "clarity-diff.html"
+  output-markdown:
+    description: "Output path for the generated Markdown diff file."
+    required: false
+    default: "clarity-diff.md"
+  max-comment-chars:
+    description: "Maximum characters for the PR comment body before truncating with a link to the HTML artifact."
+    required: false
+    default: "58000"
+  github-token:
+    description: "GitHub token used to post/update PR comments (defaults to github.token)."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  html-path:
+    description: "Path to the generated interactive HTML diff/review file."
+    value: ${{ steps.run-clarity.outputs.html-path }}
+  markdown-path:
+    description: "Path to the generated Markdown diff/review file."
+    value: ${{ steps.run-clarity.outputs.markdown-path }}
+  has-diff:
+    description: "Whether any supported TypeScript, Go, or Rust changes/files were rendered ('true' or 'false')."
+    value: ${{ steps.run-clarity.outputs.has-diff }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compute Clarity binary cache key
+      id: clarity-key
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if command -v sha256sum >/dev/null 2>&1; then
+          HASH=$(find "$ACTION_PATH/src" "$ACTION_PATH/Cargo.toml" "$ACTION_PATH/Cargo.lock" -type f 2>/dev/null | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')
+        else
+          HASH=$(find "$ACTION_PATH/src" "$ACTION_PATH/Cargo.toml" "$ACTION_PATH/Cargo.lock" -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+        fi
+        echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached Clarity binary
+      id: cache-clarity
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/clarity-bin
+        key: clarity-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.clarity-key.outputs.hash }}
+
+    - name: Build Clarity CLI (if not cached)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BIN_DIR: ${{ runner.temp }}/clarity-bin
+        TARGET_DIR: ${{ runner.temp }}/clarity-target
+      run: |
+        set -euo pipefail
+        mkdir -p "$BIN_DIR"
+        if [ -x "$BIN_DIR/clarity" ]; then
+          echo "Using cached Clarity binary at $BIN_DIR/clarity"
+          exit 0
+        fi
+        if ! command -v cargo >/dev/null 2>&1; then
+          echo "::error::cargo is required to build the Clarity CLI on this runner."
+          exit 1
+        fi
+        cargo build --release --manifest-path "$ACTION_PATH/Cargo.toml" --target-dir "$TARGET_DIR"
+        cp "$TARGET_DIR/release/clarity" "$BIN_DIR/clarity"
+        chmod +x "$BIN_DIR/clarity"
+
+    - name: Generate Clarity Diff / Review
+      id: run-clarity
+      shell: bash
+      env:
+        CLARITY_BIN: ${{ runner.temp }}/clarity-bin/clarity
+        MODE: ${{ inputs.mode }}
+        INPUT_RANGE: ${{ inputs.range }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_LANG: ${{ inputs.language }}
+        INPUT_CONTEXT: ${{ inputs.context }}
+        OUT_HTML: ${{ inputs.output-html }}
+        OUT_MD: ${{ inputs.output-markdown }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        PUSH_AFTER: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+
+        LANG_ARGS=()
+        if [ -n "$INPUT_LANG" ] && [ "$INPUT_LANG" != "auto" ]; then
+          LANG_ARGS=(--from "$INPUT_LANG")
+        fi
+
+        if [ "$MODE" = "review" ]; then
+          "$CLARITY_BIN" review "$INPUT_PATH" "${LANG_ARGS[@]}" --format html --out "$OUT_HTML"
+          "$CLARITY_BIN" review "$INPUT_PATH" "${LANG_ARGS[@]}" --format markdown --out "$OUT_MD"
+          HAS_DIFF="true"
+        else
+          RANGE="$INPUT_RANGE"
+          if [ -z "$RANGE" ]; then
+            if [ -n "$BASE_REF" ]; then
+              if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+                git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
+              fi
+              if ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+                git fetch --no-tags --unshallow >/dev/null 2>&1 || git fetch --no-tags --deepen=100 >/dev/null 2>&1 || true
+              fi
+              if git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+                RANGE="origin/${BASE_REF}...HEAD"
+              else
+                RANGE="HEAD~1..HEAD"
+              fi
+            elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "$PUSH_BEFORE" >/dev/null 2>&1 || true
+              fi
+              if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
+              else
+                RANGE="HEAD~1..HEAD"
+              fi
+            else
+              if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                RANGE="HEAD~1..HEAD"
+              fi
+            fi
+          fi
+
+          if [ -n "$RANGE" ]; then
+            echo "Running Clarity diff for range: $RANGE"
+            "$CLARITY_BIN" diff "$RANGE" --repo "$GITHUB_WORKSPACE" "${LANG_ARGS[@]}" --context "$INPUT_CONTEXT" --format html --out "$OUT_HTML"
+            "$CLARITY_BIN" diff "$RANGE" --repo "$GITHUB_WORKSPACE" "${LANG_ARGS[@]}" --context "$INPUT_CONTEXT" --format markdown --out "$OUT_MD"
+          else
+            echo "Single-commit repository detected; falling back to full Clarity review."
+            "$CLARITY_BIN" review "$INPUT_PATH" "${LANG_ARGS[@]}" --format html --out "$OUT_HTML"
+            "$CLARITY_BIN" review "$INPUT_PATH" "${LANG_ARGS[@]}" --format markdown --out "$OUT_MD"
+          fi
+
+          if grep -q "_No changed TypeScript, Go, or Rust files found._" "$OUT_MD"; then
+            HAS_DIFF="false"
+          else
+            HAS_DIFF="true"
+          fi
+        fi
+
+        echo "html-path=${OUT_HTML}" >> "$GITHUB_OUTPUT"
+        echo "markdown-path=${OUT_MD}" >> "$GITHUB_OUTPUT"
+        echo "has-diff=${HAS_DIFF}" >> "$GITHUB_OUTPUT"
+
+    - name: Write GitHub Actions Job Summary
+      if: inputs.write-summary == 'true'
+      shell: bash
+      env:
+        OUT_MD: ${{ inputs.output-markdown }}
+        UPLOAD_ARTIFACT: ${{ inputs.upload-artifact }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+      run: |
+        set -euo pipefail
+        if [ -f "$OUT_MD" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$OUT_MD" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$UPLOAD_ARTIFACT" = "true" ]; then
+            printf '\n---\n_Download the **`%s`** artifact from this workflow run to open the interactive HTML viewer (Clarity / Original / Side-by-side toggle, intraline diff highlights, syntax highlighting, and file checklist)._\n' "$ARTIFACT_NAME" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+    - name: Upload Interactive HTML Diff Artifact
+      if: inputs.upload-artifact == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.output-html }}
+        retention-days: ${{ inputs.artifact-retention-days }}
+        if-no-files-found: warn
+
+    - name: Post or Update Sticky PR Comment
+      if: inputs.comment-pr == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        OUT_MD: ${{ inputs.output-markdown }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        UPLOAD_ARTIFACT: ${{ inputs.upload-artifact }}
+        MAX_CHARS: ${{ inputs.max-comment-chars }}
+        HAS_DIFF: ${{ steps.run-clarity.outputs.has-diff }}
+      run: |
+        set -euo pipefail
+        if [ "$HAS_DIFF" != "true" ] || [ -z "$PR_NUMBER" ]; then
+          echo "No supported TS/Go/Rust changes to comment on."
+          exit 0
+        fi
+        if ! command -v gh >/dev/null 2>&1; then
+          echo "::warning::gh CLI not available; skipping PR comment."
+          exit 0
+        fi
+
+        MARKER="<!-- clarity-diff-review -->"
+        BODY_FILE="$(mktemp)"
+        {
+          echo "$MARKER"
+          if [ "$UPLOAD_ARTIFACT" = "true" ]; then
+            echo "> Open the interactive **Clarity / Original / Side-by-side** HTML diff by downloading the [\`${ARTIFACT_NAME}\` artifact](${RUN_URL})."
+            echo ""
+          fi
+          head -c "$MAX_CHARS" "$OUT_MD"
+          ACTUAL_SIZE=$(wc -c < "$OUT_MD" | tr -d ' ')
+          if [ "$ACTUAL_SIZE" -gt "$MAX_CHARS" ]; then
+            printf '\n\n```\n\n> _Diff truncated for GitHub comment size limits. Download the [`%s` HTML artifact](%s) for the full interactive diff._\n' "$ARTIFACT_NAME" "$RUN_URL"
+          fi
+        } > "$BODY_FILE"
+
+        EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+          --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 || true)
+
+        if [ -n "$EXISTING_ID" ]; then
+          if ! gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@${BODY_FILE}" >/dev/null 2>&1; then
+            echo "::notice::Could not update PR comment (check pull-requests: write permission)."
+          fi
+        else
+          if ! gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@${BODY_FILE}" >/dev/null 2>&1; then
+            echo "::notice::Could not post PR comment (check pull-requests: write permission)."
+          fi
+        fi
+        rm -f "$BODY_FILE"

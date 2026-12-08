@@ -1,0 +1,35 @@
+name: Clarity Diff Review
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode: 'diff' (last commit) or 'review' (full codebase)"
+        required: false
+        default: "diff"
+      path:
+        description: "Path to review when mode is 'review'"
+        required: false
+        default: "src"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  clarity-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Render Clarity Diff
+        uses: ./
+        with:
+          mode: ${{ inputs.mode || 'diff' }}
+          path: ${{ inputs.path || 'src' }}
+          comment-pr: ${{ github.event_name == 'pull_request' }}
+          upload-artifact: true
+          write-summary: true

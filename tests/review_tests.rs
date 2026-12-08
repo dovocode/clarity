@@ -254,6 +254,10 @@ fn git_diff_review_works_for_working_tree_staged_and_commit_range_via_cli() {
     assert!(html.contains("const tax = (amount * 15) / 100;"));
     assert!(html.contains("data-set-view=\"original\""));
     assert!(html.contains("file-toggle"));
+    assert!(html.contains("diff-table"));
+    assert!(html.contains("toggle-theme"));
+    assert!(html.contains("viewed-cb"));
+    assert!(html.contains("hl-add"));
 }
 
 #[test]

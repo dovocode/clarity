@@ -11,6 +11,78 @@ pub fn line_number_at(src: &str, offset: usize) -> usize {
     src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
+/// Scans a Rust raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`)
+/// starting at `start`.
+pub fn scan_rust_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() {
+        return None;
+    }
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    let mut i = if bytes[start] == b'r' {
+        start + 1
+    } else if (bytes[start] == b'b' || bytes[start] == b'c')
+        && start + 1 < bytes.len()
+        && bytes[start + 1] == b'r'
+    {
+        start + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && i + 1 + matched < bytes.len() && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Scans a Rust byte string (`b"..."`) or byte char literal (`b'x'`, `b'\n'`) starting at `start`.
+pub fn scan_rust_byte_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 1 >= bytes.len() || bytes[start] != b'b' {
+        return None;
+    }
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    if bytes[start + 1] == b'"' {
+        let mut i = start + 2;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes[start + 1] == b'\'' {
+        return scan_single_quote(bytes, start + 1);
+    }
+    None
+}
+
 /// Strips `//` line comments and `/* ... */` block comments while preserving
 /// string literals and newline counts (so line numbers stay accurate).
 pub fn strip_c_style_comments(src: &str) -> String {
@@ -19,6 +91,15 @@ pub fn strip_c_style_comments(src: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        // Rust raw string literal `r"..."` / `r#"..."#` / `br#"..."#` and byte literals `b"..."` / `b'x'`
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
         // Double-quoted or backtick string
         if b == b'"' || b == b'`' {
             let quote = b;
@@ -133,6 +214,13 @@ pub fn find_matching_delim(
     let mut i = open_pos;
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -197,6 +285,13 @@ pub fn split_top_level(s: &str, sep: char, track_angles: bool) -> Vec<&str> {
 
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -264,6 +359,13 @@ pub fn find_top_level(s: &str, needle: &str) -> Option<usize> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -322,6 +424,14 @@ pub fn split_block_statements(body: &str) -> Vec<String> {
 
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            current.push_str(&body[i..end]);
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'`' {
             let quote = b;
             let start = i;
@@ -351,20 +461,33 @@ pub fn split_block_statements(body: &str) -> Vec<String> {
         if paren == 0 && bracket == 0 && brace == 0 {
             if b == b';' {
                 let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    stmts.push(trimmed.to_string());
+                // Keep Go `if init; cond {` and `for init; cond; post {` headers intact
+                let in_go_header = (trimmed.starts_with("if ") || trimmed.starts_with("for "))
+                    && !trimmed.contains('{');
+                if !in_go_header {
+                    if !trimmed.is_empty() {
+                        stmts.push(trimmed.to_string());
+                    }
+                    current.clear();
+                    i += 1;
+                    continue;
                 }
-                current.clear();
-                i += 1;
-                continue;
             }
             if b == b'\n' {
                 let trimmed = current.trim();
                 if !trimmed.is_empty() {
                     // Check if the next non-whitespace token continues the statement
                     let rest = body[i + 1..].trim_start();
-                    let continues_else = trimmed.ends_with('}')
-                        && (rest.starts_with("else ") || rest.starts_with("else{") || rest.starts_with("else\n"));
+                    let starts_else = rest.starts_with("else ")
+                        || rest.starts_with("else{")
+                        || rest.starts_with("else\n");
+                    let starts_catch_finally = rest.starts_with("catch ")
+                        || rest.starts_with("catch(")
+                        || rest.starts_with("catch{")
+                        || rest.starts_with("finally ")
+                        || rest.starts_with("finally{");
+                    let continues_else = starts_else
+                        || (trimmed.ends_with('}') && starts_catch_finally);
                     let continues_chain = rest.starts_with('.')
                         || rest.starts_with("&&")
                         || rest.starts_with("||")
@@ -377,7 +500,10 @@ pub fn split_block_statements(body: &str) -> Vec<String> {
                         || trimmed.ends_with("||")
                         || trimmed.ends_with('=')
                         || trimmed.ends_with(',')
-                        || trimmed.ends_with('.');
+                        || trimmed.ends_with('.')
+                        || trimmed.ends_with("->")
+                        || trimmed.ends_with("=>")
+                        || trimmed.ends_with('|');
                     if !continues_else && !continues_chain && !continues_op {
                         stmts.push(trimmed.to_string());
                         current.clear();
@@ -475,6 +601,13 @@ pub fn find_plain_assignment(s: &str) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+                .or_else(|| scan_rust_byte_literal(bytes, i))
+        {
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -551,6 +684,54 @@ pub fn rewrite_common_expr(
     while i < bytes.len() {
         let b = bytes[i];
 
+        // Rust raw string literal `r"..."` / `r#"..."#` / `br#"..."#` -> regular Clarity string
+        if matches!(b, b'r' | b'b' | b'c')
+            && let Some(end) = scan_rust_raw_string(bytes, i)
+        {
+            let raw_tok = &expr[i..end];
+            if let Some(first_q) = raw_tok.find('"')
+                && let Some(last_q) = raw_tok.rfind('"')
+                && last_q > first_q
+            {
+                let body = &raw_tok[first_q + 1..last_q];
+                let escaped = body
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('{', "{{")
+                    .replace('}', "}}");
+                out.push('"');
+                out.push_str(&escaped);
+                out.push('"');
+            } else {
+                out.push_str(raw_tok);
+            }
+            i = end;
+            continue;
+        }
+
+        // Rust byte string / byte char literal `b"..."` / `b'x'` -> Clarity string
+        if b == b'b'
+            && let Some(end) = scan_rust_byte_literal(bytes, i)
+        {
+            let raw_tok = &expr[i + 1..end];
+            if raw_tok.len() >= 2 && raw_tok.starts_with('"') && raw_tok.ends_with('"') {
+                let body = &raw_tok[1..raw_tok.len() - 1];
+                out.push('"');
+                out.push_str(&escape_braces_in_quoted_body(body));
+                out.push('"');
+            } else if raw_tok.len() >= 2 && raw_tok.starts_with('\'') && raw_tok.ends_with('\'') {
+                let body = &raw_tok[1..raw_tok.len() - 1];
+                let unescaped = body.replace("\\'", "'").replace('"', "\\\"");
+                out.push('"');
+                out.push_str(&escape_braces_in_quoted_body(&unescaped));
+                out.push('"');
+            } else {
+                out.push_str(&expr[i..end]);
+            }
+            i = end;
+            continue;
+        }
+
         // Double-quoted string literal
         if b == b'"' {
             let start = i + 1;
@@ -588,12 +769,15 @@ pub fn rewrite_common_expr(
             }
         }
 
-        // Backtick template literal (TS: `Hello ${name}` -> "Hello {name}")
+        // Backtick template literal (TS: `Hello ${name}` -> "Hello {name}") or Go raw string
         if b == b'`' {
             let start = i + 1;
             i += 1;
             while i < bytes.len() && bytes[i] != b'`' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i] == b'\\'
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'`' | b'$')
+                {
                     i += 2;
                     continue;
                 }
@@ -609,16 +793,31 @@ pub fn rewrite_common_expr(
             continue;
         }
 
-        // Operators
-        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"===" {
-            push_spaced_op(&mut out, "is");
-            i += 3;
-            continue;
-        }
-        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"!==" {
-            push_spaced_op(&mut out, "is not");
-            i += 3;
-            continue;
+        // 3-char operators
+        if i + 3 <= bytes.len() {
+            match &bytes[i..i + 3] {
+                b"===" => {
+                    push_spaced_op(&mut out, "is");
+                    i += 3;
+                    continue;
+                }
+                b"!==" => {
+                    push_spaced_op(&mut out, "is not");
+                    i += 3;
+                    continue;
+                }
+                b">>>" | b"<<=" | b">>=" | b"..=" => {
+                    out.push_str(&expr[i..i + 3]);
+                    i += 3;
+                    continue;
+                }
+                b"??=" | b"&&=" | b"||=" => {
+                    out.push_str(&expr[i..i + 3]);
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if i + 2 <= bytes.len() {
             match &bytes[i..i + 2] {
@@ -639,6 +838,16 @@ pub fn rewrite_common_expr(
                 }
                 b"<=" => {
                     push_spaced_op(&mut out, "is at most");
+                    i += 2;
+                    continue;
+                }
+                b"=>" | b"->" | b"<<" | b">>" | b".." => {
+                    out.push_str(&expr[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                b"?." | b"?[" | b"?(" => {
+                    out.push_str(&expr[i..i + 2]);
                     i += 2;
                     continue;
                 }
@@ -706,6 +915,12 @@ pub fn rewrite_common_expr(
                 continue;
             }
             b'?' => {
+                // TypeScript optional chaining `?.`
+                if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                    out.push_str("?.");
+                    i += 2;
+                    continue;
+                }
                 // Rust `?` postfix error propagation
                 push_spaced_op(&mut out, "or fail");
                 i += 1;

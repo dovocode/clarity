@@ -46,6 +46,25 @@ pub fn migrate_rust_source(source: &str) -> MigratedSource {
 impl RustMigrator {
     fn migrate_all(&mut self) {
         let src = self.cleaned.clone();
+        // Pre-scan top-level `fn` names so forward references resolve cleanly
+        for raw_line in src.lines() {
+            let t = raw_line.trim();
+            let (_, after_pub, _) = strip_rust_vis(t);
+            let after_quals = strip_rust_fn_quals(after_pub).0;
+            if let Some(after_fn) = after_quals.strip_prefix("fn ")
+                && let Some(lp) = after_fn.find('(')
+            {
+                let fname = after_fn[..lp].split('<').next().unwrap_or("").trim();
+                if !fname.is_empty()
+                    && fname
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    self.ident_map
+                        .insert(fname.to_string(), to_clarity_action_name(fname));
+                }
+            }
+        }
         let bytes = src.as_bytes();
         let mut pos = 0usize;
 
@@ -73,14 +92,39 @@ impl RustMigrator {
             // Optional `pub` / `pub(crate)`
             let (is_public, after_pub, pub_len) = strip_rust_vis(rest);
 
-            // `mod foo;` (external file module declaration -> skipped in Clarity)
+            // `mod foo;` (external file module) or inline `mod foo { ... }`
             if starts_with_kw(after_pub, "mod") {
-                if let Some(semi) = after_pub.find(';') {
-                    let brace = after_pub.find('{').unwrap_or(usize::MAX);
-                    if semi < brace {
-                        pos += pub_len + semi + 1;
-                        continue;
+                let semi = after_pub.find(';').unwrap_or(usize::MAX);
+                let brace = after_pub.find('{').unwrap_or(usize::MAX);
+                if semi < brace {
+                    pos += pub_len + semi + 1;
+                    continue;
+                }
+                if brace != usize::MAX
+                    && let Some(rb) = find_matching_delim(after_pub, brace, b'{', b'}')
+                {
+                    let mod_name = after_pub["mod".len()..brace].trim();
+                    let inner = &after_pub[brace + 1..rb];
+                    let inner_migrated = migrate_rust_source(inner);
+                    if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                        self.out.push('\n');
                     }
+                    let vis = if is_public { "public " } else { "" };
+                    self.out.push_str(&format!(
+                        "// {}module {} {{\n",
+                        vis,
+                        to_clarity_value_name(mod_name)
+                    ));
+                    for l in inner_migrated.clarity_code.lines() {
+                        if l.trim().is_empty() {
+                            self.out.push_str("//\n");
+                        } else {
+                            self.out.push_str(&format!("//     {}\n", l));
+                        }
+                    }
+                    self.out.push_str("// }\n\n");
+                    pos += pub_len + rb + 1;
+                    continue;
                 }
             }
 
@@ -120,12 +164,30 @@ impl RustMigrator {
                 }
             }
 
-            // `[async] fn name(...) ... { ... }`
-            if starts_with_kw(after_pub, "fn")
-                || (starts_with_kw(after_pub, "async")
-                    && starts_with_kw(after_pub["async".len()..].trim_start(), "fn"))
-            {
+            // `const NAME: T = val;` or `static NAME: T = val;`
+            if starts_with_kw(after_pub, "const") || starts_with_kw(after_pub, "static") {
+                if let Some(semi) = find_top_level(after_pub, ";") {
+                    let decl = after_pub[..semi].trim();
+                    self.emit_const_decl(decl, is_public);
+                    pos += pub_len + semi + 1;
+                    continue;
+                }
+            }
+
+            // `[const] [async] [unsafe] [extern "..."] fn name(...) ... { ... }`
+            if is_rust_fn_start(after_pub) {
                 if let Some(consumed) = self.emit_fn(after_pub, is_public, None, line) {
+                    pos += pub_len + consumed;
+                    continue;
+                }
+            }
+
+            // `trait Name { ... }`
+            if starts_with_kw(after_pub, "trait")
+                || (starts_with_kw(after_pub, "unsafe")
+                    && starts_with_kw(after_pub["unsafe".len()..].trim_start(), "trait"))
+            {
+                if let Some(consumed) = self.emit_trait(after_pub, is_public, line) {
                     pos += pub_len + consumed;
                     continue;
                 }
@@ -141,10 +203,19 @@ impl RustMigrator {
                 }
             }
 
-            // `impl Type { ... }`
-            if starts_with_kw(after_pub, "impl") {
-                if let Some(consumed) = self.emit_impl(after_pub, line) {
-                    pos += pub_len + consumed;
+            // `[unsafe] impl [Trait for] Type { ... }`
+            if starts_with_kw(after_pub, "impl")
+                || (starts_with_kw(after_pub, "unsafe")
+                    && starts_with_kw(after_pub["unsafe".len()..].trim_start(), "impl"))
+            {
+                let impl_slice = if starts_with_kw(after_pub, "unsafe") {
+                    after_pub["unsafe".len()..].trim_start()
+                } else {
+                    after_pub
+                };
+                let unsafe_off = after_pub.len() - impl_slice.len();
+                if let Some(consumed) = self.emit_impl(impl_slice, line) {
+                    pos += pub_len + unsafe_off + consumed;
                     continue;
                 }
             }
@@ -248,6 +319,74 @@ impl RustMigrator {
     }
 
     fn emit_struct(&mut self, rest: &str, is_public: bool) -> Option<usize> {
+        let after_kw = rest.strip_prefix("struct")?.trim_start();
+        let kw_offset = rest.len() - after_kw.len();
+        let lb = after_kw.find('{').unwrap_or(usize::MAX);
+        let lp = after_kw.find('(').unwrap_or(usize::MAX);
+        let semi = after_kw.find(';').unwrap_or(usize::MAX);
+
+        // Unit struct: `struct Marker;`
+        if semi < lb && semi < lp {
+            let raw_name = after_kw[..semi].split(['<', ' ']).next()?.trim();
+            let clarity_name = to_clarity_type_name(raw_name);
+            self.ident_map
+                .insert(raw_name.to_string(), clarity_name.clone());
+            self.known_records.insert(clarity_name.clone());
+            if is_public {
+                self.exported_symbols.push(clarity_name.clone());
+            }
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+            let vis = if is_public { "public " } else { "" };
+            self.out
+                .push_str(&format!("{}record {} {{}}\n\n", vis, clarity_name));
+            return Some(kw_offset + semi + 1);
+        }
+
+        // Tuple struct: `struct UserId(pub String);`
+        if lp < lb {
+            let rp = find_matching_delim(after_kw, lp, b'(', b')')?;
+            let raw_name = after_kw[..lp].split(['<', ' ']).next()?.trim();
+            let clarity_name = to_clarity_type_name(raw_name);
+            self.ident_map
+                .insert(raw_name.to_string(), clarity_name.clone());
+            self.known_records.insert(clarity_name.clone());
+            if is_public {
+                self.exported_symbols.push(clarity_name.clone());
+            }
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+            let vis = if is_public { "public " } else { "" };
+            self.out
+                .push_str(&format!("{}record {} {{\n", vis, clarity_name));
+            let elems: Vec<&str> = split_top_level(&after_kw[lp + 1..rp], ',', true)
+                .into_iter()
+                .map(|e| strip_rust_vis(strip_leading_attrs(e.trim())).1.trim())
+                .filter(|e| !e.is_empty())
+                .collect();
+            for (idx, ty) in elems.iter().enumerate() {
+                let fname = if elems.len() == 1 {
+                    "value".to_string()
+                } else {
+                    format!("field_{}", idx + 1)
+                };
+                self.out.push_str(&format!(
+                    "    {}: {}\n",
+                    fname,
+                    map_rust_type(ty, &self.ident_map)
+                ));
+            }
+            self.out.push_str("}\n\n");
+            let mut end = rp + 1;
+            if let Some(semi_rel) = after_kw[end..].find(';') {
+                end += semi_rel + 1;
+            }
+            return Some(kw_offset + end);
+        }
+
+        // Named-field struct: `struct Name { ... }`
         let lb = rest.find('{')?;
         let rb = find_matching_delim(rest, lb, b'{', b'}')?;
         let header = rest["struct".len()..lb].trim();
@@ -379,32 +518,209 @@ impl RustMigrator {
         ));
     }
 
+    fn emit_const_decl(&mut self, decl: &str, is_public: bool) {
+        let rest = decl
+            .strip_prefix("const")
+            .or_else(|| decl.strip_prefix("static"))
+            .unwrap_or(decl)
+            .trim();
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            return;
+        };
+        let (raw_name, ty_opt) = if let Some((n, t)) = lhs.split_once(':') {
+            (n.trim(), Some(map_rust_type(t.trim(), &self.ident_map)))
+        } else {
+            (lhs.trim(), None)
+        };
+        let cname = to_clarity_value_name(raw_name);
+        self.ident_map.insert(raw_name.to_string(), cname.clone());
+        let val = self.translate_expr(rhs.trim(), &self.ident_map);
+        let vis = if is_public { "public " } else { "" };
+        if let Some(ty) = ty_opt {
+            self.out
+                .push_str(&format!("// {}constant {}: {} = {}\n\n", vis, cname, ty, val));
+        } else {
+            self.out
+                .push_str(&format!("// {}constant {} = {}\n\n", vis, cname, val));
+        }
+    }
+
+    fn emit_trait(&mut self, rest: &str, is_public: bool, line: usize) -> Option<usize> {
+        let after_unsafe = if starts_with_kw(rest, "unsafe") {
+            rest["unsafe".len()..].trim_start()
+        } else {
+            rest
+        };
+        let after_kw = after_unsafe.strip_prefix("trait")?.trim_start();
+        let lb = after_kw.find('{')?;
+        let rb = find_matching_delim(after_kw, lb, b'{', b'}')?;
+        let header = after_kw[..lb].trim();
+        let raw_name = header.split(['<', ':', ' ']).next()?.trim();
+        let clarity_name = to_clarity_type_name(raw_name);
+        self.ident_map
+            .insert(raw_name.to_string(), clarity_name.clone());
+
+        if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+            self.out.push('\n');
+        }
+        let vis = if is_public { "public " } else { "" };
+        self.out
+            .push_str(&format!("// {}interface {} {{\n", vis, clarity_name));
+
+        let body = &after_kw[lb + 1..rb];
+        let bbytes = body.as_bytes();
+        let mut pos = 0usize;
+        while pos < bbytes.len() {
+            while pos < bbytes.len() && bbytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bbytes.len() {
+                break;
+            }
+            let mrest = &body[pos..];
+            if mrest.starts_with("#[") {
+                if let Some(alb) = mrest.find('[')
+                    && let Some(arb) = find_matching_delim(mrest, alb, b'[', b']')
+                {
+                    pos += arb + 1;
+                    continue;
+                }
+            }
+            if is_rust_fn_start(mrest) {
+                let semi = mrest.find(';').unwrap_or(usize::MAX);
+                let mlb = mrest.find('{').unwrap_or(usize::MAX);
+                if semi < mlb {
+                    // Trait method signature without default body
+                    let sig_raw = mrest[..semi].trim();
+                    let (after_q, is_async) = strip_rust_fn_quals(sig_raw);
+                    if let Some(after_fn) = after_q.strip_prefix("fn")
+                        && let Some(lp) = after_fn.find('(')
+                        && let Some(rp) = find_matching_delim(after_fn, lp, b'(', b')')
+                    {
+                        let mname = to_clarity_action_name(
+                            after_fn[..lp].trim().split('<').next().unwrap_or("").trim(),
+                        );
+                        let params_raw = &after_fn[lp + 1..rp];
+                        let ret_raw = after_fn[rp + 1..]
+                            .trim()
+                            .strip_prefix("->")
+                            .map(|r| r.split("where").next().unwrap_or(r).trim());
+                        let mut pmap = self.ident_map.clone();
+                        pmap.insert("Self".to_string(), clarity_name.clone());
+                        let mut plist = Vec::new();
+                        for p in split_top_level(params_raw, ',', true) {
+                            let p = p.trim();
+                            if p.is_empty()
+                                || matches!(p, "self" | "&self" | "&mut self" | "mut self")
+                            {
+                                continue;
+                            }
+                            if let Some((pn, pt)) = p.split_once(':') {
+                                let pn = pn.trim().strip_prefix("mut ").unwrap_or(pn.trim());
+                                plist.push(format!(
+                                    "{}: {}",
+                                    to_clarity_value_name(pn),
+                                    map_rust_type(pt.trim(), &pmap)
+                                ));
+                            }
+                        }
+                        let async_kw = if is_async { "async " } else { "" };
+                        let ret_clause = ret_raw
+                            .map(|r| {
+                                let m = map_rust_type(r, &pmap);
+                                if m == "Nothing" {
+                                    String::new()
+                                } else {
+                                    format!(" returning {}", m)
+                                }
+                            })
+                            .unwrap_or_default();
+                        let sig = if plist.is_empty() {
+                            mname
+                        } else {
+                            format!("{} ({})", mname, plist.join(", "))
+                        };
+                        self.out
+                            .push_str(&format!("//     {}to {}{}\n", async_kw, sig, ret_clause));
+                    }
+                    pos += semi + 1;
+                    continue;
+                } else if mlb != usize::MAX
+                    && let Some(mrb) = find_matching_delim(mrest, mlb, b'{', b'}')
+                {
+                    let mut sub = RustMigrator {
+                        cleaned: String::new(),
+                        out: String::new(),
+                        warnings: Vec::new(),
+                        has_main: false,
+                        exported_symbols: Vec::new(),
+                        ident_map: self.ident_map.clone(),
+                        known_records: self.known_records.clone(),
+                        known_enums: self.known_enums.clone(),
+                    };
+                    sub.emit_fn(&mrest[..=mrb], false, Some(&clarity_name), line);
+                    for l in sub.out.lines() {
+                        if !l.trim().is_empty() {
+                            self.out.push_str(&format!("//     {}\n", l));
+                        }
+                    }
+                    pos += mrb + 1;
+                    continue;
+                }
+            }
+            let end = find_rust_item_end(mrest).max(1);
+            pos += end;
+        }
+        self.out.push_str("// }\n\n");
+        Some((rest.len() - after_kw.len()) + rb + 1)
+    }
+
     fn emit_impl(&mut self, rest: &str, line: usize) -> Option<usize> {
         let lb = rest.find('{')?;
         let rb = find_matching_delim(rest, lb, b'{', b'}')?;
         let header = rest["impl".len()..lb].trim();
-        // Ignore trait impls like `impl Display for Foo` with a warning
-        if header.contains(" for ") {
-            self.warnings.push((
-                line,
-                format!(
-                    "Rust trait impl '{}' skipped; convert needed methods into standalone Clarity actions.",
-                    truncate_snippet(header)
-                ),
-            ));
-            self.out.push_str(&format!(
-                "// TODO(clarity-migrate): impl {}\n\n",
-                header
-            ));
-            return Some(rb + 1);
-        }
+        // Strip leading generic params `impl<T> ...`
+        let header_no_gen = if header.starts_with('<')
+            && let Some(gt) = find_matching_delim(header, 0, b'<', b'>')
+        {
+            header[gt + 1..].trim()
+        } else {
+            header
+        };
+        let header_no_where = header_no_gen
+            .split(" where ")
+            .next()
+            .unwrap_or(header_no_gen)
+            .trim();
 
-        let target_raw = header.split('<').next().unwrap_or(header).trim();
+        // Trait impl: `impl Display for Order { ... }` -> translate methods cleanly for review!
+        let (trait_header, target_raw) = if let Some((tr, ty)) = header_no_where.split_once(" for ")
+        {
+            let tr_name = to_clarity_type_name(tr.trim().split('<').next().unwrap_or(tr.trim()));
+            let ty_clean = ty.trim().split('<').next().unwrap_or(ty.trim()).trim();
+            (Some(tr_name), ty_clean)
+        } else {
+            let ty_clean = header_no_where
+                .split('<')
+                .next()
+                .unwrap_or(header_no_where)
+                .trim();
+            (None, ty_clean)
+        };
+
         let target_clarity = self
             .ident_map
             .get(target_raw)
             .cloned()
             .unwrap_or_else(|| to_clarity_type_name(target_raw));
+
+        if let Some(ref tr_name) = trait_header {
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
+            self.out
+                .push_str(&format!("// implement {} for {}\n", tr_name, target_clarity));
+        }
 
         let body = &rest[lb + 1..rb];
         let bbytes = body.as_bytes();
@@ -426,10 +742,7 @@ impl RustMigrator {
                 }
             }
             let (is_pub, after_pub, pub_len) = strip_rust_vis(mrest);
-            if starts_with_kw(after_pub, "fn")
-                || (starts_with_kw(after_pub, "async")
-                    && starts_with_kw(after_pub["async".len()..].trim_start(), "fn"))
-            {
+            if is_rust_fn_start(after_pub) {
                 if let Some(consumed) =
                     self.emit_fn(after_pub, is_pub, Some(&target_clarity), line)
                 {
@@ -450,13 +763,7 @@ impl RustMigrator {
         self_type: Option<&str>,
         line: usize,
     ) -> Option<usize> {
-        let mut cursor = rest;
-        let is_async = if starts_with_kw(cursor, "async") {
-            cursor = cursor["async".len()..].trim_start();
-            true
-        } else {
-            false
-        };
+        let (mut cursor, is_async) = strip_rust_fn_quals(rest);
         cursor = cursor.strip_prefix("fn")?.trim_start();
 
         let lp = cursor.find('(')?;
@@ -484,6 +791,9 @@ impl RustMigrator {
         }
 
         let mut local_map = self.ident_map.clone();
+        if let Some(sty) = self_type {
+            local_map.insert("Self".to_string(), sty.to_string());
+        }
         let mut params = Vec::new();
         for p in split_top_level(params_raw, ',', true) {
             let p = p.trim();
@@ -499,7 +809,7 @@ impl RustMigrator {
             if let Some((pname_raw, pty_raw)) = p.split_once(':') {
                 let raw_id = pname_raw.trim().strip_prefix("mut ").unwrap_or(pname_raw.trim());
                 let cname = to_clarity_value_name(raw_id);
-                let cty = map_rust_type(pty_raw.trim(), &self.ident_map);
+                let cty = map_rust_type(pty_raw.trim(), &local_map);
                 local_map.insert(raw_id.to_string(), cname.clone());
                 params.push((cname, cty));
             }
@@ -507,7 +817,7 @@ impl RustMigrator {
 
         let (ret_clause, is_fallible, has_return_value) = match ret_raw {
             Some(r) => {
-                let mapped = map_rust_type(r, &self.ident_map);
+                let mapped = map_rust_type(r, &local_map);
                 let fallible = mapped.contains(" or fails with ");
                 if mapped == "Nothing" {
                     (String::new(), false, false)
@@ -565,22 +875,75 @@ impl RustMigrator {
             }
             let is_last = idx + 1 == total;
 
-            // `let [mut] x [: T] = expr`
+            // `let [mut] x [: T] = expr [else { ... }]`
             if let Some(rest) = s.strip_prefix("let ") {
                 if let Some(eq) = find_plain_assignment(rest) {
                     let lhs = rest[..eq].trim();
                     let rhs = rest[eq + 1..].trim();
-                    let (is_mut, lhs_clean) = if let Some(after_mut) = lhs.strip_prefix("mut ") {
-                        (true, after_mut.trim())
+
+                    // Rust `let Pat = expr else { ... }` (let-else) — never hijack `let x = if ... { ... } else { ... }`!
+                    if !starts_with_kw(rhs, "if")
+                        && let Some(else_pos) = find_top_level_else_block(rhs)
+                    {
+                        let expr_raw = rhs[..else_pos].trim();
+                        let after_else = rhs[else_pos..].trim_start().strip_prefix("else").unwrap_or("").trim_start();
+                        if let Some(elb) = after_else.find('{')
+                            && let Some(erb) = find_matching_delim(after_else, elb, b'{', b'}')
+                        {
+                            let scrutinee = self.translate_expr(expr_raw, local_map);
+                            let mut pat_bindings = HashMap::new();
+                            let pat = translate_rust_pattern(lhs, &mut pat_bindings);
+                            for (k, v) in &pat_bindings {
+                                local_map.insert(k.clone(), v.clone());
+                            }
+                            let fallback_pat = if pat.starts_with("some(") || pat == "some" {
+                                "none"
+                            } else {
+                                "anything else"
+                            };
+                            let else_body = self.translate_block(
+                                &after_else[elb + 1..erb],
+                                local_map,
+                                is_fallible,
+                                false,
+                                base_line,
+                            );
+                            let bound_vals: Vec<String> = {
+                                let mut vs: Vec<String> = pat_bindings.values().cloned().collect();
+                                vs.sort();
+                                vs
+                            };
+                            if bound_vals.len() == 1 {
+                                let b = &bound_vals[0];
+                                out.push_str(&format!("{} = check {} {{\n", b, scrutinee));
+                                out.push_str(&format!("    when {} {{ {} }}\n", pat, b));
+                                out.push_str(&format!("    when {} {{\n", fallback_pat));
+                                out.push_str(&indent_lines(&else_body, 8));
+                                out.push_str("    }\n}\n");
+                            } else if bound_vals.len() > 1 {
+                                let tup = format!("({})", bound_vals.join(", "));
+                                out.push_str(&format!("{} = check {} {{\n", tup, scrutinee));
+                                out.push_str(&format!("    when {} {{ {} }}\n", pat, tup));
+                                out.push_str(&format!("    when {} {{\n", fallback_pat));
+                                out.push_str(&indent_lines(&else_body, 8));
+                                out.push_str("    }\n}\n");
+                            } else {
+                                out.push_str(&format!("check {} {{\n", scrutinee));
+                                out.push_str(&format!("    when {} {{}}\n", pat));
+                                out.push_str(&format!("    when {} {{\n", fallback_pat));
+                                out.push_str(&indent_lines(&else_body, 8));
+                                out.push_str("    }\n}\n");
+                            }
+                            continue;
+                        }
+                    }
+
+                    let (lhs_no_ty, ty_ann) = if let Some(colon) = find_top_level(lhs, ":") {
+                        (lhs[..colon].trim(), Some(map_rust_type(lhs[colon + 1..].trim(), local_map)))
                     } else {
-                        (false, lhs)
+                        (lhs, None)
                     };
-                    let (raw_var, ty_ann) = if let Some((v, t)) = lhs_clean.split_once(':') {
-                        (v.trim(), Some(map_rust_type(t.trim(), local_map)))
-                    } else {
-                        (lhs_clean, None)
-                    };
-                    let cvar = to_clarity_value_name(raw_var);
+
                     let expr = if starts_with_kw(rhs, "if") {
                         self.translate_if_chain(rhs, local_map, is_fallible, false, base_line)
                             .map(|s| s.trim_end().to_string())
@@ -592,6 +955,73 @@ impl RustMigrator {
                     } else {
                         self.translate_expr(rhs, local_map)
                     };
+
+                    // Tuple destructuring: `let (a, mut b) = expr`
+                    if lhs_no_ty.starts_with('(') && lhs_no_ty.ends_with(')') {
+                        let inner = &lhs_no_ty[1..lhs_no_ty.len() - 1];
+                        let mut vars = Vec::new();
+                        for part in split_top_level(inner, ',', false) {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                continue;
+                            }
+                            let (m, raw_v) = if let Some(am) = p.strip_prefix("mut ") {
+                                (true, am.trim())
+                            } else {
+                                (false, p)
+                            };
+                            let cv = to_clarity_value_name(raw_v);
+                            if raw_v != "_" {
+                                local_map.insert(raw_v.to_string(), cv.clone());
+                            }
+                            if m {
+                                vars.push(format!("mutable {}", cv));
+                            } else {
+                                vars.push(cv);
+                            }
+                        }
+                        if let Some(ty) = ty_ann {
+                            out.push_str(&format!("({}): {} = {}\n", vars.join(", "), ty, expr));
+                        } else {
+                            out.push_str(&format!("({}) = {}\n", vars.join(", "), expr));
+                        }
+                        continue;
+                    }
+
+                    // Struct destructuring: `let User { name, age } = user`
+                    if let Some(lb) = lhs_no_ty.find('{')
+                        && lhs_no_ty.ends_with('}')
+                    {
+                        let ty_raw = lhs_no_ty[..lb].trim();
+                        let clarity_ty = local_map
+                            .get(ty_raw)
+                            .cloned()
+                            .unwrap_or_else(|| to_clarity_type_name(ty_raw));
+                        let inner = &lhs_no_ty[lb + 1..lhs_no_ty.len() - 1];
+                        let mut fields = Vec::new();
+                        for part in split_top_level(inner, ',', false) {
+                            let p = part.trim();
+                            if p.is_empty() || p == ".." {
+                                continue;
+                            }
+                            let bind_raw = p.split(':').last().unwrap_or(p).trim();
+                            let bind_raw = bind_raw.strip_prefix("mut ").unwrap_or(bind_raw).trim();
+                            let cv = to_clarity_value_name(bind_raw);
+                            if bind_raw != "_" {
+                                local_map.insert(bind_raw.to_string(), cv.clone());
+                            }
+                            fields.push(cv);
+                        }
+                        out.push_str(&format!("{} {{ {} }} = {}\n", clarity_ty, fields.join(", "), expr));
+                        continue;
+                    }
+
+                    let (is_mut, raw_var) = if let Some(after_mut) = lhs_no_ty.strip_prefix("mut ") {
+                        (true, after_mut.trim())
+                    } else {
+                        (false, lhs_no_ty)
+                    };
+                    let cvar = to_clarity_value_name(raw_var);
                     local_map.insert(raw_var.to_string(), cvar.clone());
                     let mut_kw = if is_mut { "mutable " } else { "" };
                     if let Some(ty) = ty_ann {
@@ -599,6 +1029,43 @@ impl RustMigrator {
                     } else {
                         out.push_str(&format!("{}{} = {}\n", mut_kw, cvar, expr));
                     }
+                    continue;
+                } else {
+                    // Uninitialized `let [mut] x [: T]`
+                    let (is_mut, rest_clean) = if let Some(am) = rest.trim().strip_prefix("mut ") {
+                        (true, am.trim())
+                    } else {
+                        (false, rest.trim())
+                    };
+                    let (raw_var, ty_ann) = if let Some((v, t)) = rest_clean.split_once(':') {
+                        (v.trim(), Some(map_rust_type(t.trim(), local_map)))
+                    } else {
+                        (rest_clean, None)
+                    };
+                    let cvar = to_clarity_value_name(raw_var);
+                    local_map.insert(raw_var.to_string(), cvar.clone());
+                    let mut_kw = if is_mut { "mutable " } else { "" };
+                    if let Some(ty) = ty_ann {
+                        out.push_str(&format!("{}{}: {} = none\n", mut_kw, cvar, ty));
+                    } else {
+                        out.push_str(&format!("{}{} = none\n", mut_kw, cvar));
+                    }
+                    continue;
+                }
+            }
+
+            // `if let Pat = expr { ... } [else { ... }]` -> `check expr { when pat { ... } ... }`
+            if starts_with_kw(s, "if")
+                && starts_with_kw(s["if".len()..].trim_start(), "let")
+            {
+                if let Some(translated) = self.translate_if_let(
+                    s,
+                    local_map,
+                    is_fallible,
+                    has_tail_return && is_last,
+                    base_line,
+                ) {
+                    out.push_str(&translated);
                     continue;
                 }
             }
@@ -633,9 +1100,21 @@ impl RustMigrator {
                 }
             }
 
+            // `while let Pat = expr { ... }`
+            if starts_with_kw(s, "while")
+                && starts_with_kw(s["while".len()..].trim_start(), "let")
+            {
+                if let Some(translated) =
+                    self.translate_while_let(s, local_map, is_fallible, base_line)
+                {
+                    out.push_str(&translated);
+                    continue;
+                }
+            }
+
             // `while ... { ... }`
             if starts_with_kw(s, "while") {
-                if let Some(lb) = s.find('{')
+                if let Some(lb) = find_top_level(s, "{")
                     && let Some(rb) = find_matching_delim(s, lb, b'{', b'}')
                 {
                     let cond = self.translate_expr(s["while".len()..lb].trim(), local_map);
@@ -688,10 +1167,37 @@ impl RustMigrator {
             // `xs.push(v)` -> `append v to xs`
             if let Some((lhs, rhs)) = s.split_once(".push(")
                 && let Some(arg) = rhs.strip_suffix(')')
+                && is_simple_receiver(lhs)
             {
                 let target = self.translate_expr(lhs.trim(), local_map);
                 let val = self.translate_expr(arg.trim(), local_map);
                 out.push_str(&format!("append {} to {}\n", val, target));
+                continue;
+            }
+
+            // `map.insert(k, v)` -> `set map at k to v`
+            if let Some((lhs, rhs)) = s.split_once(".insert(")
+                && let Some(inner) = rhs.strip_suffix(')')
+                && is_simple_receiver(lhs)
+            {
+                let args = split_top_level(inner, ',', false);
+                if args.len() == 2 {
+                    let target = self.translate_expr(lhs.trim(), local_map);
+                    let k = self.translate_expr(args[0].trim(), local_map);
+                    let v = self.translate_expr(args[1].trim(), local_map);
+                    out.push_str(&format!("set {} at {} to {}\n", target, k, v));
+                    continue;
+                }
+            }
+
+            // `map.remove(k)` -> `remove k from map`
+            if let Some((lhs, rhs)) = s.split_once(".remove(")
+                && let Some(arg) = rhs.strip_suffix(')')
+                && is_simple_receiver(lhs)
+            {
+                let target = self.translate_expr(lhs.trim(), local_map);
+                let k = self.translate_expr(arg.trim(), local_map);
+                out.push_str(&format!("remove {} from {}\n", k, target));
                 continue;
             }
 
@@ -749,6 +1255,147 @@ impl RustMigrator {
             }
         }
         format!("return {}\n", self.translate_expr(s, local_map))
+    }
+
+    fn translate_while_let(
+        &mut self,
+        s: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        base_line: usize,
+    ) -> Option<String> {
+        let after = s
+            .strip_prefix("while")?
+            .trim_start()
+            .strip_prefix("let")?
+            .trim_start();
+        let lb = find_top_level(after, "{")?;
+        let header = after[..lb].trim();
+        let eq = find_plain_assignment(header)?;
+        let pat_raw = header[..eq].trim();
+        let expr_raw = header[eq + 1..].trim();
+        let rb = find_matching_delim(after, lb, b'{', b'}')?;
+
+        let scrutinee = self.translate_expr(expr_raw, local_map);
+        let mut arm_map = local_map.clone();
+        let pat = translate_rust_pattern(pat_raw, &mut arm_map);
+        let body = self.translate_block(&after[lb + 1..rb], &mut arm_map, is_fallible, false, base_line);
+        let fallback = if pat.starts_with("some(") || pat == "some" {
+            "none"
+        } else {
+            "anything else"
+        };
+
+        let mut out = String::from("while true {\n");
+        out.push_str(&format!("    check {} {{\n", scrutinee));
+        out.push_str(&format!("        when {} {{\n", pat));
+        out.push_str(&indent_lines(&body, 12));
+        out.push_str("        }\n");
+        out.push_str(&format!("        when {} {{ break }}\n", fallback));
+        out.push_str("    }\n}\n");
+        Some(out)
+    }
+
+    fn translate_if_let(
+        &mut self,
+        s: &str,
+        local_map: &mut HashMap<String, String>,
+        is_fallible: bool,
+        has_tail_return: bool,
+        base_line: usize,
+    ) -> Option<String> {
+        let after_if_let = s.strip_prefix("if")?.trim_start().strip_prefix("let")?.trim_start();
+        let lb = find_top_level(after_if_let, "{")?;
+        let header = after_if_let[..lb].trim();
+        let eq = find_plain_assignment(header)?;
+        let pat_raw = header[..eq].trim();
+        let rhs_all = header[eq + 1..].trim();
+
+        // Support Rust let-chain `if let Some(x) = expr && guard`
+        let (expr_raw, guard_raw) = if let Some(amp) = find_top_level(rhs_all, "&&") {
+            let after_amp = rhs_all[amp + 2..].trim();
+            if starts_with_kw(after_amp, "let") {
+                return None;
+            }
+            (rhs_all[..amp].trim(), Some(after_amp))
+        } else {
+            (rhs_all, None)
+        };
+        let rb = find_matching_delim(after_if_let, lb, b'{', b'}')?;
+
+        let scrutinee = self.translate_expr(expr_raw, local_map);
+        let mut arm_map = local_map.clone();
+        let pat = translate_rust_pattern(pat_raw, &mut arm_map);
+        let guard_opt = guard_raw.map(|g| self.translate_expr(g, &arm_map));
+        let then_body = self.translate_block(
+            &after_if_let[lb + 1..rb],
+            &mut arm_map,
+            is_fallible,
+            has_tail_return,
+            base_line,
+        );
+
+        let fallback_arm_pat = if guard_opt.is_none() && (pat.starts_with("some(") || pat == "some")
+        {
+            "none"
+        } else {
+            "anything else"
+        };
+
+        let mut out = format!("check {} {{\n", scrutinee);
+        if let Some(guard) = guard_opt {
+            out.push_str(&format!("    when {} where {} {{\n", pat, guard));
+        } else {
+            out.push_str(&format!("    when {} {{\n", pat));
+        }
+        out.push_str(&indent_lines(&then_body, 8));
+        out.push_str("    }\n");
+
+        let after_rb = after_if_let[rb + 1..].trim_start();
+        if let Some(after_else) = after_rb.strip_prefix("else") {
+            let after_else = after_else.trim_start();
+            if starts_with_kw(after_else, "if") {
+                let nested = if starts_with_kw(after_else["if".len()..].trim_start(), "let") {
+                    self.translate_if_let(
+                        after_else,
+                        local_map,
+                        is_fallible,
+                        has_tail_return,
+                        base_line,
+                    )
+                } else {
+                    self.translate_if_chain(
+                        after_else,
+                        local_map,
+                        is_fallible,
+                        has_tail_return,
+                        base_line,
+                    )
+                };
+                if let Some(else_body) = nested {
+                    out.push_str(&format!("    when {} {{\n", fallback_arm_pat));
+                    out.push_str(&indent_lines(&else_body, 8));
+                    out.push_str("    }\n");
+                }
+            } else if let Some(elb) = after_else.find('{')
+                && let Some(erb) = find_matching_delim(after_else, elb, b'{', b'}')
+            {
+                let else_body = self.translate_block(
+                    &after_else[elb + 1..erb],
+                    local_map,
+                    is_fallible,
+                    has_tail_return,
+                    base_line,
+                );
+                out.push_str(&format!("    when {} {{\n", fallback_arm_pat));
+                out.push_str(&indent_lines(&else_body, 8));
+                out.push_str("    }\n");
+            }
+        } else {
+            out.push_str(&format!("    when {} {{}}\n", fallback_arm_pat));
+        }
+        out.push_str("}\n");
+        Some(out)
     }
 
     fn translate_if_chain(
@@ -830,8 +1477,28 @@ impl RustMigrator {
 
         let (var_raw, iter_raw) = header.split_once(" in ")?;
         let raw_var = var_raw.trim();
-        let cvar = to_clarity_value_name(raw_var);
-        local_map.insert(raw_var.to_string(), cvar.clone());
+        let cvar = if raw_var.starts_with('(') && raw_var.ends_with(')') {
+            let parts: Vec<String> = split_top_level(&raw_var[1..raw_var.len() - 1], ',', false)
+                .into_iter()
+                .map(|p| {
+                    let p = p.trim().strip_prefix("mut ").unwrap_or(p.trim()).trim();
+                    let p = p.trim_start_matches('&').trim();
+                    let cv = to_clarity_value_name(p);
+                    if p != "_" {
+                        local_map.insert(p.to_string(), cv.clone());
+                    }
+                    cv
+                })
+                .collect();
+            parts.join(", ")
+        } else {
+            let clean_v = raw_var.trim_start_matches('&').strip_prefix("mut ").unwrap_or(raw_var.trim_start_matches('&')).trim();
+            let cv = to_clarity_value_name(clean_v);
+            if clean_v != "_" {
+                local_map.insert(clean_v.to_string(), cv.clone());
+            }
+            cv
+        };
 
         let iter_trim = iter_raw.trim();
         let loop_hdr = if let Some((start, end)) = iter_trim.split_once("..=") {
@@ -948,6 +1615,27 @@ impl RustMigrator {
             }
         }
 
+        // Common Rust collection / string constructors
+        match s {
+            "Vec::new()" => return "[]".to_string(),
+            "HashMap::new()" | "BTreeMap::new()" | "HashSet::new()" | "BTreeSet::new()" => {
+                return "{}".to_string();
+            }
+            "String::new()" => return "\"\"".to_string(),
+            _ => {}
+        }
+        if let Some(inner) = s
+            .strip_prefix("String::from(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            return self.translate_expr(inner, local_map);
+        }
+
+        // Rust closure `[move] |a, b| expr` -> `with (a, b) { expr }`
+        if let Some(translated) = self.try_translate_rust_closure(s, local_map) {
+            return translated;
+        }
+
         // `expr.await` -> `wait for expr`
         if let Some(stripped) = s.strip_suffix(".await") {
             return format!("wait for {}", self.translate_expr(stripped, local_map));
@@ -965,6 +1653,18 @@ impl RustMigrator {
             && is_simple_receiver(stripped)
         {
             return format!("length of ({})", self.translate_expr(stripped, local_map));
+        }
+
+        // `x.ok_or(err)?` -> `x or fail with err`
+        if let Some(no_q) = s.strip_suffix('?')
+            && let Some((lhs, rhs)) = no_q.split_once(".ok_or(")
+            && let Some(inner) = rhs.strip_suffix(')')
+        {
+            return format!(
+                "{} or fail with {}",
+                self.translate_expr(lhs, local_map),
+                self.translate_expr(inner.trim(), local_map)
+            );
         }
 
         // `x.ok_or_else(|| err)?` -> `x or fail with err`
@@ -989,12 +1689,78 @@ impl RustMigrator {
             );
         }
 
+        // `x.unwrap_or_default()` -> `x or default`
+        if let Some(lhs) = s.strip_suffix(".unwrap_or_default()") {
+            return format!("{} or default", self.translate_expr(lhs, local_map));
+        }
+
+        // `x.unwrap()` -> `x or fail`
+        if let Some(lhs) = s.strip_suffix(".unwrap()") {
+            return format!("{} or fail", self.translate_expr(lhs, local_map));
+        }
+
+        // `x.get(k)` -> `value for (k) in (x)`
+        if let Some((lhs, rhs)) = s.split_once(".get(")
+            && let Some(arg) = rhs.strip_suffix(')')
+            && is_simple_receiver(lhs)
+        {
+            return format!(
+                "value for ({}) in ({})",
+                self.translate_expr(arg.trim(), local_map),
+                self.translate_expr(lhs.trim(), local_map)
+            );
+        }
+
+        // `x.contains(y)` -> `x contains y`
+        if let Some((lhs, rhs)) = s.split_once(".contains(")
+            && let Some(arg) = rhs.strip_suffix(')')
+            && is_simple_receiver(lhs)
+        {
+            return format!(
+                "{} contains {}",
+                self.translate_expr(lhs.trim(), local_map),
+                self.translate_expr(arg.trim(), local_map)
+            );
+        }
+
         // `x.unwrap_or(d)` -> `x or default d`
         if let Some((lhs, rhs)) = s.split_once(".unwrap_or(")
             && let Some(arg) = rhs.strip_suffix(')')
         {
             return format!(
                 "{} or default {}",
+                self.translate_expr(lhs, local_map),
+                self.translate_expr(arg, local_map)
+            );
+        }
+
+        // `x.unwrap_or_else(|| d)` -> `x or default d`
+        if let Some((lhs, rhs)) = s.split_once(".unwrap_or_else(")
+            && let Some(inner) = rhs.strip_suffix(')')
+        {
+            let body = inner
+                .trim()
+                .strip_prefix("||")
+                .map(str::trim)
+                .unwrap_or(inner.trim());
+            let body = if body.starts_with('{') && body.ends_with('}') {
+                body[1..body.len() - 1].trim()
+            } else {
+                body
+            };
+            return format!(
+                "{} or default {}",
+                self.translate_expr(lhs, local_map),
+                self.translate_expr(body, local_map)
+            );
+        }
+
+        // `x.expect("msg")` -> `x or fail with "msg"`
+        if let Some((lhs, rhs)) = s.split_once(".expect(")
+            && let Some(arg) = rhs.strip_suffix(')')
+        {
+            return format!(
+                "{} or fail with {}",
                 self.translate_expr(lhs, local_map),
                 self.translate_expr(arg, local_map)
             );
@@ -1108,8 +1874,115 @@ impl RustMigrator {
             }
         }
 
-        let rewritten = rewrite_common_expr(s, local_map, false);
+        // Rewrite inline nested macros (`matches!(...)`, `format!(...)`, `vec![...]`)
+        // and Rust closures before falling back to common expression rewriting.
+        let pre = self.rewrite_inline_macros_and_closures(s, local_map);
+        let rewritten = rewrite_common_expr(&pre, local_map, false);
         rewrite_rust_inline_idioms(&rewritten)
+    }
+
+    fn try_translate_rust_closure(
+        &self,
+        s: &str,
+        local_map: &HashMap<String, String>,
+    ) -> Option<String> {
+        let rest = s.strip_prefix("move ").unwrap_or(s).trim_start();
+        let after_first = rest.strip_prefix('|')?;
+        let close_bar = after_first.find('|')?;
+        let params_raw = after_first[..close_bar].trim();
+        // Guard against `a | b` or multiline garbage inside params
+        if params_raw.contains('\n') || params_raw.contains(';') || params_raw.contains('{') {
+            return None;
+        }
+        let body_raw = after_first[close_bar + 1..].trim();
+        let mut closure_map = local_map.clone();
+        let mut params = Vec::new();
+        for p in split_top_level(params_raw, ',', true) {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let (raw_name, ty_opt) = if let Some((n, t)) = p.split_once(':') {
+                (n.trim(), Some(map_rust_type(t.trim(), local_map)))
+            } else {
+                (p, None)
+            };
+            let raw_name = raw_name.strip_prefix("mut ").unwrap_or(raw_name).trim();
+            let cname = to_clarity_value_name(raw_name);
+            if raw_name != "_" {
+                closure_map.insert(raw_name.to_string(), cname.clone());
+            }
+            if let Some(ty) = ty_opt {
+                params.push(format!("{}: {}", cname, ty));
+            } else {
+                params.push(cname);
+            }
+        }
+        let inner_body = if body_raw.starts_with('{') && body_raw.ends_with('}') {
+            body_raw[1..body_raw.len() - 1].trim()
+        } else {
+            body_raw
+        };
+        let translated_body = self.translate_expr(inner_body, &closure_map);
+        if params.is_empty() {
+            Some(format!("do {{ {} }}", translated_body))
+        } else {
+            Some(format!("with ({}) {{ {} }}", params.join(", "), translated_body))
+        }
+    }
+
+    fn rewrite_inline_macros_and_closures(
+        &self,
+        s: &str,
+        local_map: &HashMap<String, String>,
+    ) -> String {
+        let mut out = s.to_string();
+        for macro_kw in ["matches!", "format!", "vec!"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(macro_kw) {
+                let pos = search_from + rel;
+                // Avoid matching inside string literals (simple even-quote parity check)
+                if is_inside_quotes(&out[..pos]) {
+                    search_from = pos + macro_kw.len();
+                    continue;
+                }
+                let prev_ident = pos > 0
+                    && (out.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        || out.as_bytes()[pos - 1] == b'_');
+                if prev_ident {
+                    search_from = pos + macro_kw.len();
+                    continue;
+                }
+                let after_bang = pos + macro_kw.len();
+                let ws_len = out[after_bang..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+                let open_pos = after_bang + ws_len;
+                let Some(&open_ch) = out.as_bytes().get(open_pos) else {
+                    break;
+                };
+                let close_ch = match open_ch {
+                    b'(' => b')',
+                    b'[' => b']',
+                    b'{' => b'}',
+                    _ => {
+                        search_from = after_bang;
+                        continue;
+                    }
+                };
+                if let Some(close_pos) = find_matching_delim(&out, open_pos, open_ch, close_ch) {
+                    let slice = out[pos..=close_pos].to_string();
+                    if let Some(rep) = self.try_translate_macro_invocation(&slice, local_map) {
+                        out.replace_range(pos..=close_pos, &rep);
+                        search_from = pos + rep.len();
+                        continue;
+                    }
+                }
+                search_from = after_bang;
+            }
+        }
+        out
     }
 
     fn emit_macro_rules(&mut self, rest: &str, line: usize) -> Option<usize> {
@@ -1452,14 +2325,26 @@ fn is_simple_receiver(s: &str) -> bool {
 
 fn rewrite_rust_inline_idioms(s: &str) -> String {
     let mut out = s
+        .replace("Vec.new_val()", "[]")
+        .replace("HashMap.new_val()", "{}")
+        .replace("BTreeMap.new_val()", "{}")
+        .replace("HashSet.new_val()", "{}")
+        .replace("BTreeSet.new_val()", "{}")
+        .replace("String.new_val()", "\"\"")
         .replace(".to_string()", "")
         .replace(".to_owned()", "")
         .replace(".clone()", "")
+        .replace(".as_str()", "")
+        .replace(".as_deref()", "")
+        .replace(".copied()", "")
+        .replace(".cloned()", "")
         .replace(".is_none()", " is none")
         .replace(".is_some()", " is some")
         .replace(".is_ok()", " is ok")
         .replace(".is_err()", " is error")
-        .replace(".is_empty()", " is empty");
+        .replace(".is_empty()", " is empty")
+        .replace(".unwrap_or_default()", " or default")
+        .replace(".unwrap()", " or fail");
 
     // Inline `<ident>.len()` -> `length of (<ident>)`
     while let Some(pos) = out.find(".len()") {
@@ -1496,12 +2381,78 @@ fn translate_rust_pattern(raw: &str, arm_map: &mut HashMap<String, String>) -> S
 }
 
 fn translate_single_rust_pattern(p: &str, arm_map: &mut HashMap<String, String>) -> String {
+    let p = p.trim();
     if p == "_" {
         return "anything else".to_string();
+    }
+    if p == "()" {
+        return "()".to_string();
     }
     if p == "None" {
         return "none".to_string();
     }
+
+    // Binding pattern `name @ subpat` -> `name as subpat`
+    if let Some(at) = find_top_level(p, "@") {
+        let bind_raw = p[..at].trim().strip_prefix("ref ").unwrap_or(p[..at].trim());
+        let bind_raw = bind_raw.strip_prefix("mut ").unwrap_or(bind_raw).trim();
+        let cbind = to_clarity_value_name(bind_raw);
+        arm_map.insert(bind_raw.to_string(), cbind.clone());
+        let sub = translate_rust_pattern(p[at + 1..].trim(), arm_map);
+        return format!("{} as {}", cbind, sub);
+    }
+
+    // Strip leading `ref mut `, `ref `, `mut `, `&mut `, `&`
+    let p = p
+        .strip_prefix("ref mut ")
+        .or_else(|| p.strip_prefix("ref "))
+        .or_else(|| p.strip_prefix("mut "))
+        .or_else(|| p.strip_prefix("&mut "))
+        .or_else(|| p.strip_prefix('&'))
+        .unwrap_or(p)
+        .trim();
+
+    // Tuple pattern `(a, b)`
+    if p.starts_with('(') && p.ends_with(')') {
+        let elems: Vec<String> = split_top_level(&p[1..p.len() - 1], ',', false)
+            .into_iter()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| translate_rust_pattern(e, arm_map))
+            .collect();
+        return format!("({})", elems.join(", "));
+    }
+
+    // Slice pattern `[a, b, ..]`
+    if p.starts_with('[') && p.ends_with(']') {
+        let elems: Vec<String> = split_top_level(&p[1..p.len() - 1], ',', false)
+            .into_iter()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                if e == ".." {
+                    "...".to_string()
+                } else {
+                    translate_rust_pattern(e, arm_map)
+                }
+            })
+            .collect();
+        return format!("[{}]", elems.join(", "));
+    }
+
+    // Range pattern `1..=5` / `1..5` (only on bare ranges, never struct `{ .. }` or slice `[..]` patterns)
+    if !p.contains('{') && !p.contains('(') && !p.contains('[') {
+        if let Some((start, end)) = p.split_once("..=") {
+            return format!("{} through {}", start.trim(), end.trim());
+        }
+        if let Some((start, end)) = p.split_once("..")
+            && !start.trim().is_empty()
+            && !end.trim().is_empty()
+        {
+            return format!("{} to {}", start.trim(), end.trim());
+        }
+    }
+
     // `Ok(v)` / `Err(e)` / `Some(v)`
     for (rust_ctor, clarity_ctor, bare_ctor) in [
         ("Ok(", "ok(", "ok"),
@@ -1530,7 +2481,7 @@ fn translate_single_rust_pattern(p: &str, arm_map: &mut HashMap<String, String>)
         let vname = to_clarity_variant_name(&stripped[..lp]);
         let args: Vec<String> = split_top_level(&stripped[lp + 1..stripped.len() - 1], ',', false)
             .into_iter()
-            .map(|a| translate_single_rust_pattern(a.trim(), arm_map))
+            .map(|a| translate_rust_pattern(a.trim(), arm_map))
             .collect();
         return format!("{}({})", vname, args.join(", "));
     }
@@ -1544,17 +2495,27 @@ fn translate_single_rust_pattern(p: &str, arm_map: &mut HashMap<String, String>)
             .map(str::trim)
             .filter(|a| !a.is_empty() && *a != "..")
             .map(|a| {
-                let raw_bind = a.split(':').last().unwrap_or(a).trim();
-                let cname = to_clarity_value_name(raw_bind);
-                arm_map.insert(raw_bind.to_string(), cname.clone());
-                cname
+                if let Some((field, pat)) = a.split_once(':') {
+                    let fname = to_clarity_value_name(field.trim());
+                    let sub = translate_rust_pattern(pat.trim(), arm_map);
+                    format!("{}: {}", fname, sub)
+                } else {
+                    let raw_bind = a.strip_prefix("ref ").unwrap_or(a);
+                    let raw_bind = raw_bind.strip_prefix("mut ").unwrap_or(raw_bind).trim();
+                    let cname = to_clarity_value_name(raw_bind);
+                    arm_map.insert(raw_bind.to_string(), cname.clone());
+                    cname
+                }
             })
             .collect();
         return format!("{}({})", vname, args.join(", "));
     }
 
-    // Literals
+    // Literals (strings, numbers, booleans, char/byte literals)
     if stripped.starts_with('"')
+        || stripped.starts_with('\'')
+        || stripped.starts_with("b'")
+        || stripped.starts_with("b\"")
         || stripped
             .chars()
             .next()
@@ -1702,24 +2663,84 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         }
     }
 
-    // `[T]` slice -> `List of T`
+    // Tuple type `(A, B)` -> `(MappedA, MappedB)`
+    if t.starts_with('(') && t.ends_with(')') && t != "()" {
+        let elems: Vec<String> = split_top_level(&t[1..t.len() - 1], ',', true)
+            .into_iter()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| map_rust_type(e, ident_map))
+            .collect();
+        if !elems.is_empty() {
+            return format!("({})", elems.join(", "));
+        }
+    }
+
+    // `[T]` slice or `[T; N]` array -> `List of T`
     if t.starts_with('[') && t.ends_with(']') {
-        return format!("List of {}", map_rust_type(&t[1..t.len() - 1], ident_map));
+        let inner = &t[1..t.len() - 1];
+        let elem = split_top_level(inner, ';', true)
+            .first()
+            .copied()
+            .unwrap_or(inner);
+        return format!("List of {}", map_rust_type(elem, ident_map));
+    }
+
+    // `impl Fn(A) -> B` / `dyn Fn(A) -> B` / `fn(A) -> B`
+    let fn_t = t
+        .strip_prefix("impl ")
+        .or_else(|| t.strip_prefix("dyn "))
+        .unwrap_or(t)
+        .trim();
+    for prefix in ["FnMut(", "FnOnce(", "Fn(", "fn("] {
+        if let Some(after) = fn_t.strip_prefix(prefix)
+            && let Some(rp) = find_matching_delim(fn_t, prefix.len() - 1, b'(', b')')
+        {
+            let params_slice = &fn_t[prefix.len()..rp];
+            let params: Vec<String> = split_top_level(params_slice, ',', true)
+                .into_iter()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| map_rust_type(p, ident_map))
+                .collect();
+            let ret_part = fn_t[rp + 1..].trim();
+            if let Some(ret) = ret_part.strip_prefix("->") {
+                return format!(
+                    "action({}) returning {}",
+                    params.join(", "),
+                    map_rust_type(ret.trim(), ident_map)
+                );
+            }
+            let _ = after;
+            return format!("action({})", params.join(", "));
+        }
     }
 
     if let Some(inner) = unwrap_angle(t, "Vec") {
         return format!("List of {}", map_rust_type(inner, ident_map));
     }
+    if let Some(inner) = unwrap_angle(t, "HashSet").or_else(|| unwrap_angle(t, "BTreeSet")) {
+        return format!("Set of {}", map_rust_type(inner, ident_map));
+    }
     if let Some(inner) = unwrap_angle(t, "Option") {
         return format!("optional {}", map_rust_type(inner, ident_map));
     }
-    if let Some(inner) = unwrap_angle(t, "Result") {
+    if let Some(inner) = unwrap_angle(t, "Result")
+        .or_else(|| unwrap_angle(t, "anyhow::Result"))
+        .or_else(|| unwrap_angle(t, "io::Result"))
+    {
         let parts = split_top_level(inner, ',', true);
         if parts.len() == 2 {
             return format!(
                 "{} or fails with {}",
                 map_rust_type(parts[0], ident_map),
                 map_rust_type(parts[1], ident_map)
+            );
+        }
+        if parts.len() == 1 {
+            return format!(
+                "{} or fails with Error",
+                map_rust_type(parts[0], ident_map)
             );
         }
     }
@@ -1733,8 +2754,16 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
             );
         }
     }
-    if let Some(inner) = unwrap_angle(t, "Box") {
-        return map_rust_type(inner, ident_map);
+    if let Some(inner) = unwrap_angle(t, "Cow") {
+        let parts = split_top_level(inner, ',', true);
+        if let Some(last) = parts.last() {
+            return map_rust_type(last, ident_map);
+        }
+    }
+    for wrapper in ["Box", "Arc", "Rc", "Mutex", "RwLock", "Pin", "Cell", "RefCell"] {
+        if let Some(inner) = unwrap_angle(t, wrapper) {
+            return map_rust_type(inner, ident_map);
+        }
     }
 
     match t {
@@ -1819,6 +2848,103 @@ fn find_rust_item_end(s: &str) -> usize {
         i += 1;
     }
     s.len()
+}
+
+fn strip_rust_fn_quals(mut s: &str) -> (&str, bool) {
+    let mut is_async = false;
+    loop {
+        s = s.trim_start();
+        if starts_with_kw(s, "const") {
+            s = s["const".len()..].trim_start();
+            continue;
+        }
+        if starts_with_kw(s, "async") {
+            is_async = true;
+            s = s["async".len()..].trim_start();
+            continue;
+        }
+        if starts_with_kw(s, "unsafe") {
+            s = s["unsafe".len()..].trim_start();
+            continue;
+        }
+        if starts_with_kw(s, "extern") {
+            s = s["extern".len()..].trim_start();
+            if s.starts_with('"')
+                && let Some(end_q) = s[1..].find('"')
+            {
+                s = s[end_q + 2..].trim_start();
+            }
+            continue;
+        }
+        break;
+    }
+    (s, is_async)
+}
+
+fn is_rust_fn_start(s: &str) -> bool {
+    let (after, _) = strip_rust_fn_quals(s);
+    starts_with_kw(after, "fn")
+}
+
+fn find_top_level_else_block(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if paren == 0 && bracket == 0 && brace == 0 && s[i..].starts_with("else") {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after = s[i + 4..].trim_start();
+            if prev_ok && after.starts_with('{') {
+                return Some(i);
+            }
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_inside_quotes(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_dq && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_dq = !in_dq;
+        }
+        i += 1;
+    }
+    in_dq
 }
 
 fn truncate_snippet(s: &str) -> String {

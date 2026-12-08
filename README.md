@@ -122,6 +122,7 @@ cargo run -- diff main...HEAD              # PR/branch diff in Clarity syntax
 cargo run -- diff --staged --format html --out review.html
 cargo run -- diff old.rs new.rs            # compare two files (or use with `git difftool -y -x 'clarity diff'`)
 cargo run -- review src/pricing.ts --side-by-side
+cargo run -- lsp                           # start Clarity Language Server (stdio JSON-RPC)
 
 # Type-check Clarity + host compilers (tsc --strict, go build/vet, cargo check)
 cargo run -- check examples/order-calculator --target all
@@ -134,6 +135,34 @@ cargo run -- run examples/order-calculator --target ts
 cargo run -- run examples/order-calculator --target go
 cargo run -- run examples/order-calculator --target rust
 ```
+
+## GitHub Action (PR & Codebase Clarity Diff)
+
+Drop `uses: dovocode/clarity@main` into `.github/workflows/clarity-diff.yml` in any TypeScript, Go, or Rust repository to post sticky Clarity PR diff comments, populate the Actions Job Summary, and upload the interactive HTML diff viewer as an artifact:
+
+```yaml
+name: Clarity Diff Review
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  clarity-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dovocode/clarity@main
+```
+
+See [docs/GITHUB_ACTION.md](docs/GITHUB_ACTION.md) for full options (`mode: review`, language filtering, custom ranges, and outputs).
+
+## Editor Support (TextMate Grammar & LSP)
+
+- **TextMate grammar**: `editors/vscode/syntaxes/clarity.tmLanguage.json` (`scopeName: "source.clarity"`) with full VS Code extension scaffold in `editors/vscode/`.
+- **Built-in Language Server**: `clarity lsp` (zero external dependencies, `#![forbid(unsafe_code)]`) providing live multi-file diagnostics, hover, cross-module go-to-definition, document outline, autocomplete, transfer-error quick fixes, and semantic tokens.
+- See [docs/EDITOR_SETUP.md](docs/EDITOR_SETUP.md) for VS Code, Cursor, Neovim, Helix, and Shiki setup.
 
 ## Examples Included
 

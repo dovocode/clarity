@@ -7,6 +7,7 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod host_go;
 pub mod lexer;
+pub mod lsp;
 pub mod migrate;
 pub mod parser;
 pub mod project;

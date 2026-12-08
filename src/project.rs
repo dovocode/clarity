@@ -67,6 +67,13 @@ pub struct LoadedProject {
 }
 
 pub fn load_project(input_path: &Path) -> Result<LoadedProject, (SourceMap, Vec<Diagnostic>)> {
+    load_project_with_overlays(input_path, &HashMap::new())
+}
+
+pub fn load_project_with_overlays(
+    input_path: &Path,
+    overlays: &HashMap<PathBuf, String>,
+) -> Result<LoadedProject, (SourceMap, Vec<Diagnostic>)> {
     let mut sources = SourceMap::new();
     let (root_dir, config) = match resolve_config(input_path) {
         Ok(res) => res,
@@ -81,13 +88,17 @@ pub fn load_project(input_path: &Path) -> Result<LoadedProject, (SourceMap, Vec<
     let entry_canonical = match fs::canonicalize(&entry_path) {
         Ok(p) => p,
         Err(err) => {
-            return Err((
-                sources,
-                vec![Diagnostic::global(
-                    "E201",
-                    format!("Could not open entry file '{}': {}", entry_path.display(), err),
-                )],
-            ));
+            if overlays.contains_key(&entry_path) {
+                entry_path.clone()
+            } else {
+                return Err((
+                    sources,
+                    vec![Diagnostic::global(
+                        "E201",
+                        format!("Could not open entry file '{}': {}", entry_path.display(), err),
+                    )],
+                ));
+            }
         }
     };
 
@@ -101,6 +112,7 @@ pub fn load_project(input_path: &Path) -> Result<LoadedProject, (SourceMap, Vec<
     load_recursive(
         &entry_canonical,
         None,
+        overlays,
         &mut sources,
         &mut parsed_by_path,
         &mut visiting,
@@ -185,6 +197,7 @@ pub fn load_single_source(
 fn load_recursive(
     path: &PathBuf,
     import_span: Option<Span>,
+    overlays: &HashMap<PathBuf, String>,
     sources: &mut SourceMap,
     parsed: &mut HashMap<PathBuf, (FileId, Module)>,
     visiting: &mut HashSet<PathBuf>,
@@ -213,24 +226,28 @@ fn load_recursive(
         return;
     }
 
-    let content = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(err) => {
-            let diag = if let Some(span) = import_span {
-                Diagnostic::error(
-                    "E202",
-                    format!("Could not read imported module '{}': {}", path.display(), err),
-                    span,
-                )
-            } else {
-                Diagnostic::global(
-                    "E202",
-                    format!("Could not read module '{}': {}", path.display(), err),
-                )
-            };
-            diagnostics.push(diag);
-            visiting.remove(path);
-            return;
+    let content = if let Some(overlaid) = overlays.get(path) {
+        overlaid.clone()
+    } else {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                let diag = if let Some(span) = import_span {
+                    Diagnostic::error(
+                        "E202",
+                        format!("Could not read imported module '{}': {}", path.display(), err),
+                        span,
+                    )
+                } else {
+                    Diagnostic::global(
+                        "E202",
+                        format!("Could not read module '{}': {}", path.display(), err),
+                    )
+                };
+                diagnostics.push(diag);
+                visiting.remove(path);
+                return;
+            }
         }
     };
 
@@ -294,6 +311,7 @@ fn load_recursive(
         load_recursive(
             &canonical,
             Some(span),
+            overlays,
             sources,
             parsed,
             visiting,

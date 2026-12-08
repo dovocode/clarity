@@ -1,0 +1,63 @@
+{
+  "name": "clarity-language",
+  "displayName": "Clarity Language Support",
+  "description": "Syntax highlighting (TextMate grammar) and Language Server (LSP) for Clarity (.clarity).",
+  "version": "0.1.0",
+  "publisher": "dovocode",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dovocode/clarity"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:clarity"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "clarity",
+        "aliases": [
+          "Clarity",
+          "clarity"
+        ],
+        "extensions": [
+          ".clarity"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "clarity",
+        "scopeName": "source.clarity",
+        "path": "./syntaxes/clarity.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Clarity",
+      "properties": {
+        "clarity.server.path": {
+          "type": "string",
+          "default": "clarity",
+          "description": "Path to the 'clarity' CLI binary used to launch 'clarity lsp'."
+        },
+        "clarity.server.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Clarity Language Server (diagnostics, hover, go-to-definition, completion, outline, quick fixes)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
