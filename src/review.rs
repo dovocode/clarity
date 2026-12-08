@@ -592,7 +592,16 @@ fn find_enclosing_decl_header(lines: &[&str], before_idx: usize) -> Option<Strin
         if indent > 4 {
             continue;
         }
-        let is_decl = trimmed.starts_with("public to ")
+        let is_decl = trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("pub stream fn ")
+            || trimmed.starts_with("async fn ")
+            || trimmed.starts_with("stream fn ")
+            || trimmed.starts_with("pub record ")
+            || trimmed.starts_with("pub choice ")
+            || trimmed.starts_with("pub class ")
+            || trimmed.starts_with("pub type ")
+            || trimmed.starts_with("public to ")
             || trimmed.starts_with("public async to ")
             || trimmed.starts_with("public stream to ")
             || trimmed.starts_with("to ")
@@ -614,8 +623,6 @@ fn find_enclosing_decl_header(lines: &[&str], before_idx: usize) -> Option<Strin
             || trimmed.starts_with("export interface ")
             || trimmed.starts_with("function ")
             || trimmed.starts_with("async function ")
-            || trimmed.starts_with("pub fn ")
-            || trimmed.starts_with("pub async fn ")
             || trimmed.starts_with("fn ")
             || trimmed.starts_with("impl ")
             || trimmed.starts_with("func ");
@@ -1960,12 +1967,12 @@ fn wrap_html_doc(title: &str, body: &str, default_view: &str) -> String {
 
   // Lightweight intraline diff + syntax highlighting (zero external dependencies)
   const KW = {{
-    clarity: new Set(['public','record','choice','class','type','constant','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','any','like','text','item','in','if','else','check','when','where','anything','while','each','from','through','return','succeed','fail','throw','emit','wait','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field','suite','test','before','after']),
+    clarity: new Set(['pub','public','fn','record','choice','class','type','const','constant','async','stream','to','returning','emitting','fails','with','or','and','not','is','at','least','most','above','below','empty','contains','length','of','value','for','any','like','text','item','in','if','else','match','check','when','where','anything','while','each','from','through','return','succeed','fail','throw','emit','await','wait','var','mutable','set','add','subtract','increase','decrease','append','remove','send','receive','default','none','some','ok','error','true','false','break','continue','use','as','marked','handling','needs','expand','assert','print','do','keys','values','entries','repeat','times','first','all','field','suite','test','before','after']),
     rust: new Set(['pub','fn','struct','enum','impl','trait','match','let','mut','const','static','mod','use','if','else','for','in','while','loop','return','break','continue','async','await','where','type','as','ref','move','unsafe','extern','macro_rules','true','false','self','Self']),
     typescript: new Set(['export','import','from','default','interface','type','enum','class','abstract','extends','implements','function','async','await','yield','const','let','var','if','else','for','of','in','while','do','switch','case','break','continue','return','try','catch','finally','throw','new','typeof','instanceof','as','satisfies','readonly','public','private','protected','static','true','false','null','undefined']),
     go: new Set(['package','import','type','struct','interface','func','var','const','if','else','for','range','switch','case','default','select','return','break','continue','defer','go','chan','map','make','append','delete','len','true','false','nil','iota'])
   }};
-  const TY = new Set(['Whole','Decimal','Text','Boolean','Nothing','List','Map','Set','Stream','Channel','Any','optional','Result','Option','Vec','String','Promise','Error','i8','i16','i32','i64','isize','u8','u16','u32','u64','usize','f32','f64','bool','str','string','number','boolean','void','any','unknown','int','int64','float64','error']);
+  const TY = new Set(['Int','Float','Bool','Void','Whole','Decimal','Text','Boolean','Nothing','List','Map','Set','Stream','Channel','Any','optional','Result','Option','Vec','String','Promise','Error','i8','i16','i32','i64','isize','u8','u16','u32','u64','usize','f32','f64','bool','str','string','number','boolean','void','any','unknown','int','int64','float64','error']);
 
   const esc = (s) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   const highlightSeg = (text, lang) => {{

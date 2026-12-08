@@ -9,59 +9,57 @@ from "./pricing" use {
 }
 
 from typescript "slugify" {
-    to makeSlug(input: Text) returning Text as default
+    fn makeSlug(input: Text) -> Text as default
 }
 
 from go "github.com/gosimple/slug" {
-    to makeSlug(input: Text) returning Text as "Make"
+    fn makeSlug(input: Text) -> Text as "Make"
 }
 
 from rust "slug" {
-    to makeSlug(input: Text) returning Text as "slug::slugify"
+    fn makeSlug(input: Text) -> Text as "slug::slugify"
 }
 
 record OrderSummary {
     slug: Text
-    totalCents: Whole
+    totalCents: Int
     tier: Text
 }
 
-to quoteOrder(title: Text) with (items: List of LineItem) using (discount: Discount) returning OrderSummary or fails with Text {
+fn quoteOrder(title: Text) with (items: LineItem[]) using (discount: Discount) -> OrderSummary ! Text {
     slug = makeSlug(title)
     subtotal = calculateSubtotal(items) or fail via describeError
     discounted = applyDiscount(discount) to (subtotal) or fail via describeError
     total = applyTax(discounted)
-    tier = if total is at least 3000 { "priority" } else { "standard" }
+    tier = if total >= 3000 { "priority" } else { "standard" }
 
-    succeed with OrderSummary { slug, totalCents: total, tier }
+    succeed OrderSummary { slug, totalCents: total, tier }
 }
 
-to main {
+fn main() {
     baseItem = LineItem { title: "Coffee Beans", cents: 1800, quantity: 1 }
     items = [
         baseItem with { quantity: 2 },
         LineItem { title: "Paper Filters", cents: 600, quantity: 1 },
     ]
 
-    firstTitle = check first of (items) {
-        when some(LineItem { title }) { title }
-        when none { "Unknown" }
+    firstTitle = match first of (items) {
+        some(LineItem { title }) => title
+        none => "Unknown"
     }
     print("First item: {firstTitle}")
 
-    check quoteOrder("morning brew order") with (items) using (Discount.percentage(10)) {
-        when ok(OrderSummary { slug, totalCents, tier }) {
+    match quoteOrder("morning brew order") with (items) using (Discount.percentage(10)) {
+        ok(OrderSummary { slug, totalCents, tier }) => {
             print("Valid: {slug} -> {totalCents} cents ({tier})")
         }
-        when error(message) {
-            print("Unexpected error: {message}")
-        }
+        error(message) => print("Unexpected error: {message}")
     }
 
     badQuote = quoteOrder("bad discount order") with (items) using (Discount.percentage(150))
-    recovered = check badQuote {
-        when ok(OrderSummary { slug, totalCents }) { "{slug}: {totalCents}" }
-        when error(reason) { "Recovered from [{reason}]" }
+    recovered = match badQuote {
+        ok(OrderSummary { slug, totalCents }) => "{slug}: {totalCents}"
+        error(reason) => "Recovered from [{reason}]"
     }
     print(recovered)
 
@@ -70,23 +68,21 @@ to main {
         parse whole from ("250"),
         divide (90) by (3),
     ])
-    check batch {
-        when ok(numbers) {
-            mutable sum = 0
-            for each n in numbers {
-                add n to sum
+    match batch {
+        ok(numbers) => {
+            var sum = 0
+            for n in numbers {
+                sum += n
             }
             print("Batch sum: {sum}")
         }
-        when error(reason) {
-            print("Batch failed: {reason}")
-        }
+        error(reason) => print("Batch failed: {reason}")
     }
 
-    mutable counts: Map of Text to Whole = {}
-    set counts at "coffee" to 2
-    set counts at "filters" to 1
-    for each key, count in counts {
+    var counts: Map<Text, Int> = {}
+    counts["coffee"] = 2
+    counts["filters"] = 1
+    for key, count in counts {
         print("Count {key}={count}")
     }
 }

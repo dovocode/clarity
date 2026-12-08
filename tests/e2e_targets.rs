@@ -118,29 +118,29 @@ record Point {
     y: Whole
 }
 
-to double parsed (raw: Text) returning Whole or fails with Text {
+fn doubleParsed(raw: Text) -> Int ! Text {
     n = parse whole from (raw) or fail
-    succeed with n * 2
+    succeed n * 2
 }
 
-to main {
+fn main() {
     // Integer division truncation parity (positive & negative)
     print("div_pos={7 / 2} div_neg={-7 / 2}")
 
     // Safe division & plain-English error chain
-    div err = divide (10) by (0)
+    divErr = divide (10) by (0)
         then transform with (n) { text of (n) }
         then change error with (msg) { "err:" + msg }
         then recover with (msg) { ok(msg) }
         or default "none"
-    print("safe_div_0={div err}")
+    print("safe_div_0={divErr}")
     print("is_err={divide (10) by (0) is error} is_ok={divide (10) by (2) is ok}")
 
     // Value semantics for mutable lists (no aliasing across copies)
     original = [10, 20]
-    mutable copied = original
+    var copied = original
     append 30 to copied
-    print("orig_len={length of (original)} copy_len={length of (copied)}")
+    print("orig_len={original.length} copy_len={copied.length}")
 
     // Safe out-of-bounds lookup returns optional T (never panics)
     missing = item at (99) in (original)
@@ -150,19 +150,19 @@ to main {
     print("unicode_len={length of ("café")}")
 
     // Inclusive range loops, while, break, continue
-    mutable acc = 0
-    for each i from 0 through 5 {
-        if i is 2 {
+    var acc = 0
+    for i in 0..=5 {
+        if i == 2 {
             continue
         }
-        add i to acc
+        acc += i
     }
     print("range_acc={acc}")
 
-    mutable k = 0
-    while k is below 10 {
-        increase k by 1
-        if k is 4 {
+    var k = 0
+    while k < 10 {
+        k += 1
+        if k == 4 {
             break
         }
     }
@@ -172,29 +172,29 @@ to main {
     x = 1
     p1 = Point { x, y: 2 }
     p2 = p1 with { y: 5 }
-    print("eq_same={p1 is Point { x: 1, y: 2 }} eq_diff={p1 is not p2} p2y={p2.y}")
+    print("eq_same={p1 == Point { x: 1, y: 2 }} eq_diff={p1 != p2} p2y={p2.y}")
 
     // Map write, lookup, remove, contains, sorted keys of
-    mutable scores: Map of Text to Whole = { "b": 2, "a": 1 }
-    set scores at "c" to 3
+    var scores: Map<Text, Int> = { "b": 2, "a": 1 }
+    scores["c"] = 3
     remove "b" from scores
     print("has_a={scores contains "a"} has_b={scores contains "b"}")
-    val c = value for ("c") in (scores) or default 0
-    print("val_c={val c}")
-    for each key in keys of (scores) {
+    valC = value for ("c") in (scores) or default 0
+    print("val_c={valC}")
+    for key in keys of (scores) {
         print("key={key}")
     }
 
-    // `or fail`, `or error`, and `name = check`
-    propagated = double parsed ("21") or default 0
-    failed = double parsed ("nope") is error
+    // `or fail`, `or error`, and `name = match`
+    propagated = doubleParsed("21") or default 0
+    failed = doubleParsed("nope") is error
     print("prop={propagated} failed={failed}")
 
-    opt msg = check item at (5) in (original) or error ("out of bounds") {
-        when ok(v) { "unexpected {v}" }
-        when error(e) { "opt_err={e}" }
+    optMsg = match item at (5) in (original) or error ("out of bounds") {
+        ok(v) => "unexpected {v}"
+        error(e) => "opt_err={e}"
     }
-    print(opt msg)
+    print(optMsg)
 }
 "#;
 
@@ -233,73 +233,51 @@ fn e2e_deep_pattern_matching_all_three_targets() {
     let src = r#"
 record Item {
     title: Text
-    price: Whole
+    price: Int
 }
 
-choice Load Error {
-    not found(id: Whole)
+choice LoadError {
+    notFound(id: Int)
     denied(role: Text)
     offline
 }
 
-to describe result (res: Item or fails with Load Error) returning Text {
-    check res {
-        when ok(Item { price: 0, title }) {
-            return "free:{title}"
-        }
-        when ok(Item { title, price }) where price is at least 1000 {
-            return "vip:{title}:{price}"
-        }
-        when ok(Item { title, price }) {
-            return "std:{title}:{price}"
-        }
-        when error(not found(0) or offline) {
-            return "missing:system"
-        }
-        when error(not found(id)) {
-            return "missing:{id}"
-        }
-        when error(denied("guest")) {
-            return "denied:guest"
-        }
-        when error(denied(role)) {
-            return "denied:{role}"
-        }
+fn describeResult(res: Item ! LoadError) -> Text {
+    match res {
+        ok(Item { price: 0, title }) => return "free:{title}"
+        ok(Item { title, price }) if price >= 1000 => return "vip:{title}:{price}"
+        ok(Item { title, price }) => return "std:{title}:{price}"
+        error(notFound(0) or offline) => return "missing:system"
+        error(notFound(id)) => return "missing:{id}"
+        error(denied("guest")) => return "denied:guest"
+        error(denied(role)) => return "denied:{role}"
     }
 }
 
-to summarize list (items: List of Item) returning Text {
-    check items {
-        when [] {
-            return "empty"
-        }
-        when [Item { title, price: 0 }] {
-            return "one-free:{title}"
-        }
-        when [Item { title }] {
-            return "one:{title}"
-        }
-        when [first, then rest] {
-            return "head:{first.title}+tail:{length of (rest)}"
-        }
+fn summarizeList(items: Item[]) -> Text {
+    match items {
+        [] => return "empty"
+        [Item { title, price: 0 }] => return "one-free:{title}"
+        [Item { title }] => return "one:{title}"
+        [first, then rest] => return "head:{first.title}+tail:{rest.length}"
     }
 }
 
-to main {
-    print(describe result (ok(Item { title: "Sample", price: 0 })))
-    print(describe result (ok(Item { title: "Grinder", price: 2500 })))
-    print(describe result (ok(Item { title: "Filters", price: 600 })))
-    print(describe result (error(Load Error.not found(0))))
-    print(describe result (error(Load Error.offline)))
-    print(describe result (error(Load Error.not found(42))))
-    print(describe result (error(Load Error.denied("guest"))))
-    print(describe result (error(Load Error.denied("intern"))))
+fn main() {
+    print(describeResult(ok(Item { title: "Sample", price: 0 })))
+    print(describeResult(ok(Item { title: "Grinder", price: 2500 })))
+    print(describeResult(ok(Item { title: "Filters", price: 600 })))
+    print(describeResult(error(LoadError.notFound(0))))
+    print(describeResult(error(LoadError.offline)))
+    print(describeResult(error(LoadError.notFound(42))))
+    print(describeResult(error(LoadError.denied("guest"))))
+    print(describeResult(error(LoadError.denied("intern"))))
 
-    empty list: List of Item = []
-    print(summarize list (empty list))
-    print(summarize list ([Item { title: "Sticker", price: 0 }]))
-    print(summarize list ([Item { title: "Mug", price: 1200 }]))
-    print(summarize list ([
+    emptyList: Item[] = []
+    print(summarizeList(emptyList))
+    print(summarizeList([Item { title: "Sticker", price: 0 }]))
+    print(summarizeList([Item { title: "Mug", price: 1200 }]))
+    print(summarizeList([
         Item { title: "Beans", price: 1800 },
         Item { title: "Filters", price: 600 },
         Item { title: "Kettle", price: 8900 },
@@ -379,9 +357,9 @@ from typescript "express" use { type Response }
 from typescript "@nestjs/common" use { Controller, Get, Res }
 
 marked with Controller("")
-public class Broken Controller {
+pub class BrokenController {
     handling Get(12345)
-    public to broken (res: Response from Res()) {
+    pub fn broken(res: Response from Res()) {
         tell res to status("not-a-number") then send("oops")
     }
 }
@@ -418,11 +396,11 @@ public class Broken Controller {
     fs::write(
         ts_def_dir.join("src/main.clarity"),
         r#"from typescript "slugify" {
-    to bad slug (n: Whole) returning Whole as default
+    fn badSlug(n: Int) -> Int as default
 }
 
-to main {
-    print(text of (bad slug (123)))
+fn main() {
+    print(text of (badSlug(123)))
 }
 "#,
     )
@@ -478,11 +456,11 @@ to main {
     .unwrap();
     fs::write(
         rs_dir.join("src/main.clarity"),
-        r#"from rust "tiny_http" as tiny http
+        r#"from rust "tiny_http" as tinyHttp
 
-to start returning Whole or fails with Text {
-    ignore ask tiny http.Server to http(12345) or fail
-    succeed with 1
+fn start() -> Int ! Text {
+    ignore ask tinyHttp.Server to http(12345) or fail
+    succeed 1
 }
 "#,
     )
@@ -496,7 +474,7 @@ to start returning Whole or fails with Text {
         rs_rendered
     );
     assert!(
-        rs_rendered.contains("ignore ask tiny http.Server to http(12345) or fail"),
+        rs_rendered.contains("ignore ask tinyHttp.Server to http(12345) or fail"),
         "Expected Rust call line mapped back to .clarity, got:\n{}",
         rs_rendered
     );
@@ -505,61 +483,61 @@ to start returning Whole or fails with Text {
 #[test]
 fn e2e_async_streams_and_strict_cold_laziness_all_three_targets() {
     let src = r#"
-async to format label (tag: Text) numbered (num: Whole) returning Text {
+async fn formatLabel(tag: Text, num: Int) -> Text {
     return "{tag}#{num}"
 }
 
-stream to order steps for (order id: Whole) emitting Text {
-    header = wait for format label ("order") numbered (order id)
+stream fn orderSteps(orderId: Int) -> Text {
+    header = await formatLabel("order", orderId)
     emit "{header}:received"
     emit "{header}:shipped"
 }
 
-stream to stream batch of (ids: List of Whole) emitting Text {
-    for each id in ids {
-        emit all (order steps for (id))
+stream fn streamBatch(ids: Int[]) -> Text {
+    for id in ids {
+        emit all (orderSteps(id))
     }
 }
 
-stream to parse stream from (inputs: List of Text) emitting Whole or fails with Text {
-    for each raw in inputs {
+stream fn parseStream(inputs: Text[]) -> Int ! Text {
+    for raw in inputs {
         parsed = parse whole from (raw) or fail
         emit ok(parsed * 2)
     }
 }
 
-stream to count forever from (start: Whole) emitting Whole {
-    mutable current = start
+stream fn countForever(start: Int) -> Int {
+    var current = start
     while true {
         emit current
-        increase current by 1
+        current += 1
     }
 }
 
-stream to cold observable emitting Whole {
+stream fn coldObservable() -> Int {
     print("cold:before-first-emit")
     emit 1
     print("cold:after-first-emit")
     emit 2
 }
 
-async to main {
-    wait for each step in stream batch of ([42, 7]) {
+async fn main() {
+    await for step in streamBatch([42, 7]) {
         print(step)
     }
 
-    wait for each item in parse stream from (["10", "bad", "30"]) {
-        check item {
-            when ok(n) { print("parsed={n}") }
-            when error(reason) { print("failed={reason}") }
+    await for item in parseStream(["10", "bad", "30"]) {
+        match item {
+            ok(n) => print("parsed={n}")
+            error(reason) => print("failed={reason}")
         }
     }
 
-    mutable taken = 0
-    wait for each n in count forever from (5) {
+    var taken = 0
+    await for n in countForever(5) {
         print("lazy={n}")
-        increase taken by 1
-        if taken is 3 {
+        taken += 1
+        if taken == 3 {
             break
         }
     }
@@ -567,9 +545,9 @@ async to main {
     // Strict pull-for-pull cold laziness across TS, Go, and Rust:
     // Constructing the stream prints NOTHING until first pull,
     // and breaking after 1 item NEVER runs statements after the first emit.
-    s = cold observable()
+    s = coldObservable()
     print("cold:created")
-    wait for each x in s {
+    await for x in s {
         print("cold:got={x}")
         break
     }

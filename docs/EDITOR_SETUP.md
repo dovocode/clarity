@@ -8,7 +8,7 @@ Clarity ships with:
   - Same-file and cross-module Go to Definition (`LineItem`, `calculateSubtotal`, `BillingError`)
   - Hierarchical Document Outline (`record` fields, `choice` variants, `class` methods, actions)
   - Context-aware autocomplete (including `<Choice>.` variant and `<Record>.` field completion)
-  - One-click Quick Fixes for C-style operator transfer errors (`==` -> `is`, `!=` -> `is not`, `?` -> `or fail`, `??` -> `or default`, etc.)
+  - One-click Quick Fixes for C-style/JS operator transfer errors (`===` -> `==`, `!==` -> `!=`, `&&` -> `and`, `||` -> `or`, `!` -> `not `, `?` -> `or fail`, `??` -> `or default`)
   - Semantic tokens directly from Clarity's lexer
 
 ## Install the `clarity` Binary

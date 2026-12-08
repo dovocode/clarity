@@ -3,7 +3,7 @@ from "./orders" use { lookupOrderText }
 from typescript "hono" use { Hono }
 from typescript "@hono/node-server" use { serve }
 
-public to createApp {
+pub fn createApp() {
     app = new Hono()
 
     tell app to get("/health") with (ctx) {
@@ -12,23 +12,17 @@ public to createApp {
 
     tell app to get("/orders/:id") with (ctx) {
         orderId: Text = ask ctx.req to param("id")
-        check lookupOrderText(orderId) {
-            when ok(body) {
-                return ask ctx to text(body, 200)
-            }
-            when error(invalidId(raw)) {
-                return ask ctx to text("Invalid orderId: {raw}", 400)
-            }
-            when error(notFound(id)) {
-                return ask ctx to text("Order {id} notFound", 404)
-            }
+        match lookupOrderText(orderId) {
+            ok(body) => return ask ctx to text(body, 200)
+            error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
+            error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
         }
     }
 
     return app
 }
 
-public to startServer(port: Whole) {
+pub fn startServer(port: Int) {
     app = createApp()
     serve({ fetch: app.fetch, port })
     print("Hono server listening on http://127.0.0.1:{port}")

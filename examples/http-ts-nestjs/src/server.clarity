@@ -6,29 +6,27 @@ from typescript "@nestjs/common" use { Controller, Get, Param, Res, Injectable, 
 from typescript "@nestjs/core" use { NestFactory }
 
 marked with Injectable()
-public class OrdersService {
-    public to getOrderSummary(id: Text) returning Text or fails with OrderError {
+pub class OrdersService {
+    pub fn getOrderSummary(id: Text) -> Text ! OrderError {
         return lookupOrderText(id)
     }
 }
 
 marked with Controller("")
-public class OrdersController {
+pub class OrdersController {
     needs ordersService: OrdersService using Inject(OrdersService)
 
     handling Get("health")
-    public to health returning Text {
+    pub fn health() -> Text {
         return "ok"
     }
 
     handling Get("orders/:id")
-    public to getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
+    pub fn getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
         summary = ask ordersService to getOrderSummary(orderId)
-        check summary {
-            when ok(body) {
-                tell response to status(200) then send(body)
-            }
-            when error(err) {
+        match summary {
+            ok(body) => tell response to status(200) then send(body)
+            error(err) => {
                 code = statusForError(err)
                 message = messageForError(err)
                 tell response to status(code) then send(message)
@@ -38,14 +36,14 @@ public class OrdersController {
 }
 
 marked with Module({ controllers: [OrdersController], providers: [OrdersService] })
-public class AppModule {}
+pub class AppModule {}
 
-public async to createApp {
-    return wait for ask NestFactory to create(AppModule, { logger: false })
+pub async fn createApp() {
+    return await ask NestFactory to create(AppModule, { logger: false })
 }
 
-public async to startServer(port: Whole) {
-    app = wait for createApp()
-    wait for tell app to listen(port)
+pub async fn startServer(port: Int) {
+    app = await createApp()
+    await tell app to listen(port)
     print("NestJS server listening on http://127.0.0.1:{port}")
 }

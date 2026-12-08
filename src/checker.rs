@@ -1829,6 +1829,35 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ty,
                 value,
             } => {
+                // Reassignment `x = expr` when `x` is an already-declared `var` (mutable) binding
+                if !*mutable
+                    && ty.is_none()
+                    && let Some(existing) = self.lookup_local(name)
+                    && existing.mutable
+                {
+                    self.check_mutation_allowed(name, &existing, stmt.span);
+                    let mut val = self.check_expr(value, Some(&existing.ty));
+                    if !types_compatible(&existing.ty, &val.ty) {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "Cannot assign value of type '{}' to '{}' of type '{}'",
+                                val.ty, name, existing.ty
+                            ),
+                            value.span,
+                        ));
+                    } else {
+                        patch_expr_type(&mut val, &existing.ty);
+                    }
+                    self.moved_externals.remove(name);
+                    return Some(CheckedStmt {
+                        kind: CheckedStmtKind::Set {
+                            name: name.clone(),
+                            value: val,
+                        },
+                        span: stmt.span,
+                    });
+                }
                 let annotated = ty
                     .as_ref()
                     .map(|t| self.checker.resolve_type_in_module(self.mod_idx, t));
@@ -4038,11 +4067,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             span,
                         }
                     }
-                    Type::List(_) | Type::Map(_, _) | Type::Text if field == "len" => CheckedExpr {
-                        kind: CheckedExprKind::LengthOf(Box::new(checked_target)),
-                        ty: Type::Whole,
-                        span,
-                    },
+                    Type::List(_) | Type::Map(_, _) | Type::Text
+                        if matches!(field.as_str(), "len" | "length") =>
+                    {
+                        CheckedExpr {
+                            kind: CheckedExprKind::LengthOf(Box::new(checked_target)),
+                            ty: Type::Whole,
+                            span,
+                        }
+                    }
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E308",
@@ -6626,29 +6659,15 @@ fn resolve_type_expr_with_params(
             }
             match name.as_str() {
                 "Text" => Type::Text,
-                "Whole" => Type::Whole,
-                "Decimal" => Type::Decimal,
-                "Boolean" => Type::Flag,
-                "Nothing" => Type::Nothing,
+                "Int" | "Whole" => Type::Whole,
+                "Float" | "Decimal" => Type::Decimal,
+                "Bool" | "Boolean" => Type::Flag,
+                "Void" | "Nothing" => Type::Nothing,
                 "ClassRef" => Type::ClassRef,
-                "Int" => {
+                "Flag" => {
                     diagnostics.push(
-                        Diagnostic::error("E301", "Unknown type 'Int'", ty.span)
-                            .with_hint("Use 'Whole' for whole numbers"),
-                    );
-                    Type::Whole
-                }
-                "Float" => {
-                    diagnostics.push(
-                        Diagnostic::error("E301", "Unknown type 'Float'", ty.span)
-                            .with_hint("Use 'Decimal' for decimal numbers"),
-                    );
-                    Type::Decimal
-                }
-                "Bool" | "Flag" => {
-                    diagnostics.push(
-                        Diagnostic::error("E301", format!("Unknown type '{}'", name), ty.span)
-                            .with_hint("Use 'Boolean' for true/false values"),
+                        Diagnostic::error("E301", "Unknown type 'Flag'", ty.span)
+                            .with_hint("Use 'Bool' for true/false values"),
                     );
                     Type::Flag
                 }

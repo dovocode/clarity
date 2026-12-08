@@ -44,7 +44,7 @@ pub enum TokenKind {
     StringMid(String),
     StringEnd(String),
 
-    // Minimal punctuation & universal arithmetic
+    // Punctuation, comparisons, arrows, ranges & arithmetic
     LBrace,
     RBrace,
     LParen,
@@ -54,12 +54,28 @@ pub enum TokenKind {
     Colon,
     Comma,
     Dot,
+    DotDot,
+    DotDotEq,
     Semicolon,
     Assign,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Arrow,
+    FatArrow,
+    Question,
+    Bang,
     Plus,
+    PlusEq,
     Minus,
+    MinusEq,
     Star,
+    StarEq,
     Slash,
+    SlashEq,
     Percent,
 
     Eof,
@@ -181,14 +197,11 @@ impl<'a> Lexer<'a> {
                     if self.peek_byte(1) == Some(b'.') {
                         if self.peek_byte(2) == Some(b'=') {
                             self.pos += 3;
+                            tokens.push(self.tok(TokenKind::DotDotEq, start, self.pos, newline_before));
                         } else {
                             self.pos += 2;
+                            tokens.push(self.tok(TokenKind::DotDot, start, self.pos, newline_before));
                         }
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected range operator",
-                            "Use 'for each i from 0 to 10' (exclusive) or 'for each i from 0 through 5' (inclusive)",
-                        );
                     } else {
                         self.pos += 1;
                         tokens.push(self.tok(TokenKind::Dot, start, self.pos, newline_before));
@@ -216,36 +229,24 @@ impl<'a> Lexer<'a> {
                         );
                     } else {
                         self.pos += 1;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '?' operator",
-                            "Use 'or fail' to propagate errors (e.g. 'order = find order (id) or fail')",
-                        );
+                        tokens.push(self.tok(TokenKind::Question, start, self.pos, newline_before));
                     }
                 }
                 b'=' => {
                     if self.peek_byte(1) == Some(b'>') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '=>' arrow",
-                            "Use '{ ... }' blocks for 'when' arms and 'with (...) { ... }' for callbacks",
-                        );
+                        tokens.push(self.tok(TokenKind::FatArrow, start, self.pos, newline_before));
                     } else if self.peek_byte(1) == Some(b'=') {
                         if self.peek_byte(2) == Some(b'=') {
                             self.pos += 3;
                             self.push_transfer_error(
                                 start,
                                 "Unexpected '===' operator",
-                                "Use 'is' for equality in Clarity (e.g. 'id is 42')",
+                                "Use '==' for equality in Clarity (e.g. 'id == 42')",
                             );
                         } else {
                             self.pos += 2;
-                            self.push_transfer_error(
-                                start,
-                                "Unexpected '==' operator",
-                                "Use 'is' for equality in Clarity (e.g. 'id is 42')",
-                            );
+                            tokens.push(self.tok(TokenKind::EqEq, start, self.pos, newline_before));
                         }
                     } else {
                         self.pos += 1;
@@ -259,67 +260,39 @@ impl<'a> Lexer<'a> {
                             self.push_transfer_error(
                                 start,
                                 "Unexpected '!==' operator",
-                                "Use 'is not' for inequality in Clarity (e.g. 'id is not 0')",
+                                "Use '!=' for inequality in Clarity (e.g. 'id != 0')",
                             );
                         } else {
                             self.pos += 2;
-                            self.push_transfer_error(
-                                start,
-                                "Unexpected '!=' operator",
-                                "Use 'is not' for inequality in Clarity (e.g. 'id is not 0')",
-                            );
+                            tokens.push(self.tok(TokenKind::BangEq, start, self.pos, newline_before));
                         }
                     } else {
                         self.pos += 1;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '!' operator",
-                            "Use 'not' for boolean negation (e.g. 'not ready')",
-                        );
+                        tokens.push(self.tok(TokenKind::Bang, start, self.pos, newline_before));
                     }
                 }
                 b'<' => {
                     if self.peek_byte(1) == Some(b'=') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '<=' operator",
-                            "Use 'is at most' in Clarity (e.g. 'x is at most 100')",
-                        );
+                        tokens.push(self.tok(TokenKind::LtEq, start, self.pos, newline_before));
                     } else {
                         self.pos += 1;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '<' operator",
-                            "Use 'is below' for comparisons and 'List of T' / 'optional T' / 'T or fails with E' for types",
-                        );
+                        tokens.push(self.tok(TokenKind::Lt, start, self.pos, newline_before));
                     }
                 }
                 b'>' => {
                     if self.peek_byte(1) == Some(b'=') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '>=' operator",
-                            "Use 'is at least' in Clarity (e.g. 'total is at least 3000')",
-                        );
+                        tokens.push(self.tok(TokenKind::GtEq, start, self.pos, newline_before));
                     } else {
                         self.pos += 1;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '>' operator",
-                            "Use 'is above' for comparisons and 'List of T' / 'optional T' / 'T or fails with E' for types",
-                        );
+                        tokens.push(self.tok(TokenKind::Gt, start, self.pos, newline_before));
                     }
                 }
                 b'+' => {
                     if self.peek_byte(1) == Some(b'=') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '+=' operator",
-                            "Use 'add <amount> to <name>' or 'increase <name> by <amount>'",
-                        );
+                        tokens.push(self.tok(TokenKind::PlusEq, start, self.pos, newline_before));
                     } else {
                         self.pos += 1;
                         tokens.push(self.tok(TokenKind::Plus, start, self.pos, newline_before));
@@ -328,30 +301,32 @@ impl<'a> Lexer<'a> {
                 b'-' => {
                     if self.peek_byte(1) == Some(b'>') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '->' arrow",
-                            "Use 'returning ...' for return types (e.g. 'to applyTax (amount: Whole) returning Whole')",
-                        );
+                        tokens.push(self.tok(TokenKind::Arrow, start, self.pos, newline_before));
                     } else if self.peek_byte(1) == Some(b'=') {
                         self.pos += 2;
-                        self.push_transfer_error(
-                            start,
-                            "Unexpected '-=' operator",
-                            "Use 'subtract <amount> from <name>' or 'decrease <name> by <amount>'",
-                        );
+                        tokens.push(self.tok(TokenKind::MinusEq, start, self.pos, newline_before));
                     } else {
                         self.pos += 1;
                         tokens.push(self.tok(TokenKind::Minus, start, self.pos, newline_before));
                     }
                 }
                 b'*' => {
-                    self.pos += 1;
-                    tokens.push(self.tok(TokenKind::Star, start, self.pos, newline_before));
+                    if self.peek_byte(1) == Some(b'=') {
+                        self.pos += 2;
+                        tokens.push(self.tok(TokenKind::StarEq, start, self.pos, newline_before));
+                    } else {
+                        self.pos += 1;
+                        tokens.push(self.tok(TokenKind::Star, start, self.pos, newline_before));
+                    }
                 }
                 b'/' => {
-                    self.pos += 1;
-                    tokens.push(self.tok(TokenKind::Slash, start, self.pos, newline_before));
+                    if self.peek_byte(1) == Some(b'=') {
+                        self.pos += 2;
+                        tokens.push(self.tok(TokenKind::SlashEq, start, self.pos, newline_before));
+                    } else {
+                        self.pos += 1;
+                        tokens.push(self.tok(TokenKind::Slash, start, self.pos, newline_before));
+                    }
                 }
                 b'%' => {
                     self.pos += 1;

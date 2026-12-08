@@ -219,11 +219,11 @@ func main() {
     assert_eq!(result.skipped_files.len(), 1);
 
     let main_clarity = &result.files[0].content;
-    assert!(main_clarity.contains("public record LineItem"));
-    assert!(main_clarity.contains("returning Whole or fails with Text"));
-    assert!(main_clarity.contains("subtotal = calculateSubtotal(items) or fail"));
-    assert!(main_clarity.contains("fail with \"order has no items\""));
-    assert!(main_clarity.contains("succeed with total"));
+    assert!(main_clarity.contains("pub record LineItem"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("-> Int ! Text"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("subtotal = calculateSubtotal(items) or fail"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("fail \"order has no items\""), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("succeed total"), "got:\n{}", main_clarity);
 
     result.write_to_dir(&out_dir, true).unwrap();
 
@@ -445,15 +445,15 @@ pub fn summarize(opt: Option<i64>, pairs: Vec<(usize, String)>) -> String {
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("public constant maxItems: Whole = 100"), "got:\n{}", code);
-    assert!(code.contains("returning optional Mode"), "got:\n{}", code);
+    assert!(code.contains("pub const maxItems: Int = 100"), "got:\n{}", code);
+    assert!(code.contains("-> Mode?"), "got:\n{}", code);
     assert!(code.contains("some(Mode.fast)"), "got:\n{}", code);
-    assert!(code.contains("pairs: List of (Whole, Text)"), "got:\n{}", code);
+    assert!(code.contains("pairs: (Int, Text)[]"), "got:\n{}", code);
     assert!(code.contains("\"hello // not a comment {{braces}}\""), "got:\n{}", code);
     assert!(code.contains("count = opt or default 0"), "got:\n{}", code);
-    assert!(code.contains("check opt {"), "got:\n{}", code);
-    assert!(code.contains("when some(v) {"), "got:\n{}", code);
-    assert!(code.contains("when none {"), "got:\n{}", code);
+    assert!(code.contains("match opt {"), "got:\n{}", code);
+    assert!(code.contains("some(v) => return "), "got:\n{}", code);
+    assert!(code.contains("none => return "), "got:\n{}", code);
 }
 
 #[test]
@@ -485,14 +485,14 @@ function helperCheck(flag: boolean): boolean {
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("mutable cache = {}"), "got:\n{}", code);
-    assert!(code.contains("set cache at \"a\" to 1"), "got:\n{}", code);
+    assert!(code.contains("var cache = {}"), "got:\n{}", code);
+    assert!(code.contains("cache[\"a\"] = 1"), "got:\n{}", code);
     assert!(code.contains("hit = value for (\"a\") in (cache)"), "got:\n{}", code);
     assert!(code.contains("hasA = cache contains \"a\""), "got:\n{}", code);
     assert!(code.contains("remove \"a\" from cache"), "got:\n{}", code);
     assert!(code.contains("user?.profile?.name or default \"anon\""), "got:\n{}", code);
     assert!(!code.contains("or fail .profile"), "optional chaining should not become 'or fail':\n{}", code);
-    assert!(code.contains("items is not empty and length of (other) is below 5"), "got:\n{}", code);
+    assert!(code.contains("items is not empty and other.length < 5"), "got:\n{}", code);
     assert!(code.contains("return helperCheck(hasA)"), "got:\n{}", code);
     assert!(code.contains("// on error (err):"), "got:\n{}", code);
 }
@@ -527,8 +527,8 @@ func ProcessOrder(id int64, name string) (string, error) {
     assert!(code.contains("items = []"), "got:\n{}", code);
     assert!(code.contains("counts = {}"), "got:\n{}", code);
     assert!(code.contains("err = ValidateID(id)"), "got:\n{}", code);
-    assert!(code.contains("if err is not none {"), "got:\n{}", code);
-    assert!(code.contains("fail with \"invalid order {id}: {name}\""), "got:\n{}", code);
+    assert!(code.contains("if err != none {"), "got:\n{}", code);
+    assert!(code.contains("fail \"invalid order {id}: {name}\""), "got:\n{}", code);
     assert!(code.contains("label = \"order#{id}:{name}\""), "got:\n{}", code);
 }
 
@@ -585,23 +585,23 @@ pub fn process_batch(
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("bonus = if sum is above 5 {\n        10\n    } else {\n        0\n    }"), "if-else expr must not be treated as let-else:\n{}", code);
-    assert!(code.contains("public record UserId {\n    value: Text\n}"), "got:\n{}", code);
-    assert!(code.contains("public record Marker {}"), "got:\n{}", code);
-    assert!(code.contains("// public interface Repository"), "got:\n{}", code);
+    assert!(code.contains("bonus = if sum > 5 {\n        10\n    } else {\n        0\n    }"), "if-else expr must not be treated as let-else:\n{}", code);
+    assert!(code.contains("pub record UserId {\n    value: Text\n}"), "got:\n{}", code);
+    assert!(code.contains("pub record Marker {}"), "got:\n{}", code);
+    assert!(code.contains("// pub interface Repository"), "got:\n{}", code);
     assert!(code.contains("// implement Repository for Marker"), "got:\n{}", code);
-    assert!(code.contains("mutable cache = {}"), "got:\n{}", code);
-    assert!(code.contains("set cache at id to \"ok\""), "got:\n{}", code);
-    assert!(code.contains("val = check input {"), "got:\n{}", code);
-    assert!(code.contains("when some(val) { val }"), "got:\n{}", code);
-    assert!(code.contains("fail with \"missing input for {pair.1}\""), "got:\n{}", code);
+    assert!(code.contains("var cache = {}"), "got:\n{}", code);
+    assert!(code.contains("cache[id] = \"ok\""), "got:\n{}", code);
+    assert!(code.contains("val = match input {"), "got:\n{}", code);
+    assert!(code.contains("some(val) => val"), "got:\n{}", code);
+    assert!(code.contains("fail \"missing input for {pair.1}\""), "got:\n{}", code);
     assert!(code.contains("(count, label) = pair"), "got:\n{}", code);
-    assert!(code.contains("mutable acc = []"), "got:\n{}", code);
-    assert!(code.contains("double = with (n: Whole) { n * 2 }"), "got:\n{}", code);
-    assert!(code.contains("for each k, v in items"), "got:\n{}", code);
-    assert!(code.contains("check k { when \"vip\" or \"admin\" { true } when anything else { false } }"), "got:\n{}", code);
-    assert!(code.contains("while true {\n        check iter.next() {"), "got:\n{}", code);
-    assert!(code.contains("when (0 through 10, anything else)"), "got:\n{}", code);
+    assert!(code.contains("var acc = []"), "got:\n{}", code);
+    assert!(code.contains("double = (n: Int) => n * 2"), "got:\n{}", code);
+    assert!(code.contains("for k, v in items"), "got:\n{}", code);
+    assert!(code.contains("match k { \"vip\" or \"admin\" => true, else => false }"), "got:\n{}", code);
+    assert!(code.contains("while true {\n        match iter.next() {"), "got:\n{}", code);
+    assert!(code.contains("(0..=10, _) => succeed sum"), "got:\n{}", code);
     assert!(!code.contains("variant("), "tuple pattern should not become variant():\n{}", code);
 }
 
@@ -646,18 +646,18 @@ export async function processUsers(
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("public constant maxRetries: Whole = 3"), "got:\n{}", code);
-    assert!(code.contains("public to double (x: Text)"), "got:\n{}", code);
-    assert!(code.contains("scores: List of (Text, Whole)"), "got:\n{}", code);
-    assert!(code.contains("tags: Set of Text"), "got:\n{}", code);
+    assert!(code.contains("pub const maxRetries: Int = 3"), "got:\n{}", code);
+    assert!(code.contains("pub fn double(x: Text)"), "got:\n{}", code);
+    assert!(code.contains("scores: (Text, Int)[]"), "got:\n{}", code);
+    assert!(code.contains("tags: Set<Text>"), "got:\n{}", code);
     assert!(code.contains("{ role or default \"member\" } ="), "got:\n{}", code);
     assert!(code.contains("[first, second] = [1, 2]"), "got:\n{}", code);
     assert!(code.contains("if scores is empty {\n        return []\n    }"), "got:\n{}", code);
-    assert!(code.contains("scores.map(with (entry) { entry[1] * 2 })"), "got:\n{}", code);
+    assert!(code.contains("scores.map((entry) => entry[1] * 2)"), "got:\n{}", code);
     assert!(!code.contains("= is above"), "arrow function => must not become '= is above':\n{}", code);
     assert!(code.contains("wait for all (["), "got:\n{}", code);
     assert!(code.contains("keys of (all)"), "got:\n{}", code);
-    assert!(code.contains("when \"admin\" or \"owner\" {"), "got:\n{}", code);
+    assert!(code.contains("\"admin\" or \"owner\" => return doubled"), "got:\n{}", code);
     assert!(code.contains("// finally:"), "got:\n{}", code);
 }
 
@@ -718,26 +718,26 @@ func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal 
     );
 
     let code = &go.clarity_code;
-    assert!(code.contains("public constant statePending: State = 0"), "got:\n{}", code);
-    assert!(code.contains("public constant stateRunning: State = 1"), "got:\n{}", code);
-    assert!(code.contains("public constant stateDone: State = 2"), "got:\n{}", code);
-    assert!(code.contains("// public interface JobRunner"), "got:\n{}", code);
-    assert!(code.contains("x: Whole\n    y: Whole"), "got:\n{}", code);
+    assert!(code.contains("pub const statePending: State = 0"), "got:\n{}", code);
+    assert!(code.contains("pub const stateRunning: State = 1"), "got:\n{}", code);
+    assert!(code.contains("pub const stateDone: State = 2"), "got:\n{}", code);
+    assert!(code.contains("// pub interface JobRunner"), "got:\n{}", code);
+    assert!(code.contains("x: Int\n    y: Int"), "got:\n{}", code);
     assert!(code.contains("// embeds baseModel"), "got:\n{}", code);
-    assert!(code.contains("ch: Channel of Text"), "got:\n{}", code);
-    assert!(code.contains("done: Channel of Boolean"), "got:\n{}", code);
+    assert!(code.contains("ch: Channel<Text>"), "got:\n{}", code);
+    assert!(code.contains("done: Channel<Bool>"), "got:\n{}", code);
     assert!(code.contains("anyVal: Any"), "got:\n{}", code);
-    assert!(code.contains("returning Whole or fails with Text"), "got:\n{}", code);
+    assert!(code.contains("-> Int ! Text"), "got:\n{}", code);
     assert!(code.contains("(val, okVal) = value for (\"primary\") in (lookup)"), "got:\n{}", code);
     assert!(code.contains("send \"missing\" to ch"), "got:\n{}", code);
     assert!(code.contains("scores = { \"a\": 1, \"b\": 2 }"), "got:\n{}", code);
     assert!(code.contains("print(\"val={val} scores={scores}\")"), "got:\n{}", code);
-    assert!(code.contains("if val is above 10 {"), "got:\n{}", code);
-    assert!(code.contains("check type of (anyVal) {"), "got:\n{}", code);
-    assert!(code.contains("when Text as v {"), "got:\n{}", code);
+    assert!(code.contains("if val > 10 {"), "got:\n{}", code);
+    assert!(code.contains("match type of (anyVal) {"), "got:\n{}", code);
+    assert!(code.contains("Text as v => print(v)"), "got:\n{}", code);
     assert!(code.contains("wait for first {"), "got:\n{}", code);
-    assert!(code.contains("when msg from ch {"), "got:\n{}", code);
-    assert!(code.contains("when receive from done {"), "got:\n{}", code);
+    assert!(code.contains("msg from ch => print(msg)"), "got:\n{}", code);
+    assert!(code.contains("receive from done => succeed 0"), "got:\n{}", code);
 }
 
 #[test]
@@ -781,8 +781,8 @@ describe("TokenService", () => {
     let code = &ts.clarity_code;
     assert!(code.contains("from \"./configs/job.config\" use { jobConfig }"), "got:\n{}", code);
     assert!(code.contains("// export type { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
-    assert!(code.contains("public constant statusSchema = z"), "got:\n{}", code);
-    assert!(code.contains("public to toCustomerInvoices for any T (invoices: List of T)"), "got:\n{}", code);
+    assert!(code.contains("pub const statusSchema = z"), "got:\n{}", code);
+    assert!(code.contains("pub fn toCustomerInvoices<T>(invoices: T[])"), "got:\n{}", code);
     assert!(code.contains("needs config: ConfigType"), "got:\n{}", code);
     assert!(code.contains("suite \"TokenService\" {"), "got:\n{}", code);
     assert!(code.contains("before each {"), "got:\n{}", code);
@@ -828,14 +828,14 @@ export default function StatusBadge({ status, count }: { status: Status; count: 
 
     assert_eq!(res.files.len(), 1, "expected 1 migrated tsx file, skipped: {:?}", res.skipped_files);
     let clarity = &res.files[0].content;
-    assert!(clarity.contains("public choice Status"), "got:\n{}", clarity);
+    assert!(clarity.contains("pub choice Status"), "got:\n{}", clarity);
     assert!(clarity.contains("<span className={"), "got:\n{}", clarity);
-    assert!(clarity.contains("status is \"due\""), "got:\n{}", clarity);
+    assert!(clarity.contains("status == \"due\""), "got:\n{}", clarity);
     assert!(clarity.contains("<>"), "got:\n{}", clarity);
     assert!(clarity.contains("</>"), "got:\n{}", clarity);
     assert!(clarity.contains("</span>"), "got:\n{}", clarity);
     assert!(!clarity.contains("is below span"), "got:\n{}", clarity);
-    assert!(clarity.contains("if count is above 0"), "got:\n{}", clarity);
+    assert!(clarity.contains("if count > 0"), "got:\n{}", clarity);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -863,12 +863,11 @@ export function fetchToken(): Observable<TokenResponse> {
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("public type ApiRoute of V = text like \"/api/{V}/{Whole}\""), "got:\n{}", code);
-    assert!(code.contains("public record Page of T {"), "got:\n{}", code);
-    assert!(code.contains("public to wrap for any T (item: T) returning Page of T {"), "got:\n{}", code);
-    assert!(code.contains("returning Observable of TokenResponse {"), "got:\n{}", code);
-    assert!(code.contains("            with (token) {\n                set this.cachedToken to { token, refreshAt: Date.now() + (token.expiresIn - 60) * 1000 }\n            }"), "got:\n{}", code);
-    assert!(!code.contains("=>"), "got:\n{}", code);
+    assert!(code.contains("pub type ApiRoute<V> = text like \"/api/{V}/{Int}\""), "got:\n{}", code);
+    assert!(code.contains("pub record Page<T> {"), "got:\n{}", code);
+    assert!(code.contains("pub fn wrap<T>(item: T) -> Page<T> {"), "got:\n{}", code);
+    assert!(code.contains("-> Observable<TokenResponse> {"), "got:\n{}", code);
+    assert!(code.contains("            (token) => {\n                this.cachedToken = { token, refreshAt: Date.now() + (token.expiresIn - 60) * 1000 }\n            }"), "got:\n{}", code);
     assert!(!code.contains(";"), "got:\n{}", code);
 }
 
@@ -910,17 +909,15 @@ export async function nextStep(
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("public constant statuses = [\"pending\", \"failed\", \"synced\"]"), "got:\n{}", code);
-    assert!(code.contains("public type Status = item of statuses"), "got:\n{}", code);
-    assert!(code.contains("public type Terminal = Extract of (Status, \"failed\" or \"synced\")"), "got:\n{}", code);
-    assert!(code.contains("cell: with (row) { row.id }"), "got:\n{}", code);
-    assert!(code.contains("names: Map of Text to Text"), "got:\n{}", code);
-    assert!(code.contains("with ({ billingState, ...rest })"), "got:\n{}", code);
-    assert!(code.contains("if billingState is \"draft\""), "got:\n{}", code);
-    assert!(code.contains("loadItems(wait for fetchAll(names))"), "got:\n{}", code);
-    assert!(code.contains("when \"failed\" {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
-    assert!(!code.contains("=>"), "got:\n{}", code);
-    assert!(!code.contains("await "), "got:\n{}", code);
+    assert!(code.contains("pub const statuses = [\"pending\", \"failed\", \"synced\"]"), "got:\n{}", code);
+    assert!(code.contains("pub type Status = item of statuses"), "got:\n{}", code);
+    assert!(code.contains("pub type Terminal = Extract<Status, \"failed\" or \"synced\">"), "got:\n{}", code);
+    assert!(code.contains("cell: (row) => row.id"), "got:\n{}", code);
+    assert!(code.contains("names: Map<Text, Text>"), "got:\n{}", code);
+    assert!(code.contains("({ billingState, ...rest }) =>"), "got:\n{}", code);
+    assert!(code.contains("if billingState == \"draft\""), "got:\n{}", code);
+    assert!(code.contains("loadItems(await fetchAll(names))"), "got:\n{}", code);
+    assert!(code.contains("\"failed\" => {\n            return if loaded { \"retry\" } else { \"wait\" }\n        }"), "got:\n{}", code);
 }
 
 #[test]
@@ -957,17 +954,17 @@ describe("AuthService", () => {
         code
     );
     assert!(
-        code.contains("field cachedToken: optional { token: ITokenResponse, refreshAt: Whole }"),
+        code.contains("field cachedToken: { token: ITokenResponse, refreshAt: Int }?"),
         "class field with inline object type must not be dropped:\n{}",
         code
     );
     assert!(
-        code.contains("mutable businessCentralRepository: Mocked of BusinessCentralRepository"),
+        code.contains("var businessCentralRepository: Mocked<BusinessCentralRepository>"),
         "uninitialized typed let must not turn <T> into comparisons:\n{}",
         code
     );
     assert!(
-        code.contains("return if query.status { invoices.filter(with (inv) { inv is query.status }) } else { invoices }"),
+        code.contains("return if query.status { invoices.filter((inv) => inv == query.status) } else { invoices }"),
         "multiline TS ternary must stay intact and never emit 'or fail':\n{}",
         code
     );
@@ -1024,16 +1021,16 @@ pub fn admit_request(
 "#,
     );
     let rcode = &rs.clarity_code;
-    assert!(rcode.contains("expiresAt: Whole"), "got:\n{}", rcode);
-    assert!(rcode.contains("probesInFlight: Whole"), "got:\n{}", rcode);
+    assert!(rcode.contains("expiresAt: Int"), "got:\n{}", rcode);
+    assert!(rcode.contains("probesInFlight: Int"), "got:\n{}", rcode);
     assert!(rcode.contains("fromProvider: Text"), "got:\n{}", rcode);
     assert!(rcode.contains("if state is open {"), "matches! should become 'is':\n{}", rcode);
-    assert!(rcode.contains("filter(with (x) { *x is above 1 })"), "inline closure should translate:\n{}", rcode);
+    assert!(rcode.contains("filter((x) => *x > 1)"), "inline closure should translate:\n{}", rcode);
     assert!(rcode.contains("(fetch_probe() or fail).parse() or fail") || rcode.contains("(fetchProbe() or fail).parse() or fail"), "chained ? should parenthesize:\n{}", rcode);
     assert!(rcode.contains("config with { expiresAt: nowMs + probe }"), "struct update should become 'with':\n{}", rcode);
-    assert!(rcode.contains("when halfOpen {"), "wildcard struct variant should not emit empty (): \n{}", rcode);
-    assert!(rcode.contains("when anything else {}"), "empty wildcard arm should collapse:\n{}", rcode);
-    assert!(rcode.contains("public to admitRequest (\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
+    assert!(rcode.contains("halfOpen => ok(updated)"), "wildcard struct variant should be compact:\n{}", rcode);
+    assert!(rcode.contains("else => {}"), "empty wildcard arm should collapse:\n{}", rcode);
+    assert!(rcode.contains("pub fn admitRequest(\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
     assert!(rcode.contains("Config {\n        expiresAt: nowMs,\n"), "3-field struct literal should wrap:\n{}", rcode);
 
     let go = migrate_source(
@@ -1057,9 +1054,9 @@ func Renew(lease Lease, nowSec int64, weight int64, reclaimed []string, active [
 "#,
     );
     let gcode = &go.clarity_code;
-    assert!(gcode.contains("if reclaimed is empty and length of (active) is at least 4 {"), "got:\n{}", gcode);
+    assert!(gcode.contains("if reclaimed is empty and active.length >= 4 {"), "got:\n{}", gcode);
     assert!(gcode.contains("base = 500 + (weight / 500) * 150"), "arithmetic spacing:\n{}", gcode);
-    assert!(gcode.contains("double = with (n: Whole) { n * 2 }"), "Go func closure:\n{}", gcode);
+    assert!(gcode.contains("double = (n: Int) => n * 2"), "Go func closure:\n{}", gcode);
     assert!(gcode.contains("lease with { expiresAt: nowSec + 30, renewals: lease.renewals + 1 }"), "Go struct copy-update folding:\n{}", gcode);
 }
 

@@ -1094,18 +1094,97 @@ to pick returning Whole {
     );
 
     // Helpful transfer diagnostics for JS/Rust/TS symbols & keywords
-    assert_err_code("to f (a: Boolean, b: Boolean) returning Boolean { return a && b }", &Target::all(), "E101");
-    assert_err_code("to f (a: Boolean, b: Boolean) returning Boolean { return a || b }", &Target::all(), "E101");
-    assert_err_code("to f (a: Boolean) returning Boolean { return !a }", &Target::all(), "E101");
-    assert_err_code("to f (a: Whole, b: Whole) returning Boolean { return a == b }", &Target::all(), "E101");
-    assert_err_code("to f (a: Whole, b: Whole) returning Boolean { return a < b }", &Target::all(), "E101");
-    assert_err_code("to f (a: Whole) -> Whole { return a }", &Target::all(), "E101");
-    assert_err_code("to f (raw: Text) returning Whole or fails with Text { n = parse whole from (raw)?\n succeed with n }", &Target::all(), "E101");
-    assert_err_code("to f (x: optional Whole) returning Whole { return x ?? 0 }", &Target::all(), "E101");
-    assert_err_code("pub fn f() {}", &Target::all(), "E110");
-    assert_err_code("to f { let x = 1\n ignore x }", &Target::all(), "E110");
-    assert_err_code("to f (x: Int) returning Whole { return x }", &Target::all(), "E301");
-    assert_err_code("to f (x: Bool) returning Boolean { return x }", &Target::all(), "E301");
+    assert_err_code("fn f(a: Bool, b: Bool) -> Bool { return a && b }", &Target::all(), "E101");
+    assert_err_code("fn f(a: Bool, b: Bool) -> Bool { return a || b }", &Target::all(), "E101");
+    assert_err_code("fn f(a: Bool) -> Bool { return !a }", &Target::all(), "E101");
+    assert_err_code("fn f(a: Int, b: Int) -> Bool { return a === b }", &Target::all(), "E101");
+    assert_err_code("fn f(a: Int, b: Int) -> Bool { return a !== b }", &Target::all(), "E101");
+    assert_err_code("fn f(raw: Text) -> Int ! Text { n = parse whole from (raw)?\n succeed n }", &Target::all(), "E101");
+    assert_err_code("fn f(x: Int?) -> Int { return x ?? 0 }", &Target::all(), "E101");
+    assert_err_code("fn f() { let x = 1\n ignore x }", &Target::all(), "E110");
+    assert_err_code("fn f(x: Flag) -> Bool { return x }", &Target::all(), "E301");
+}
+
+#[test]
+fn compiles_balanced_clarity_v2_syntax_across_all_three_targets() {
+    let src = r#"
+pub record Box<T> {
+    value: T
+    label: Text?
+}
+
+pub choice Status {
+    pending
+    active(score: Int)
+    done
+}
+
+pub fn describeStatus(status: Status, limit: Int) -> Text {
+    match status {
+        pending => return "waiting"
+        active(score) if score >= limit => return "vip:{score}"
+        active(score) => return "ok:{score}"
+        else => return "finished"
+    }
+}
+
+pub fn computeTotal(items: Int[], bonus: Int?) -> Int ! Text {
+    if items is empty {
+        fail "empty"
+    }
+    var sum = 0
+    for item in items {
+        sum += item
+    }
+    for i in 0..3 {
+        sum += i
+    }
+    for j in 1..=2 {
+        sum += j
+    }
+    var counts: Map<Text, Int> = {}
+    counts["len"] = items.length
+    extra = bonus or default 0
+    if sum == 0 or sum < 0 or sum != sum {
+        fail "invalid"
+    }
+    succeed sum + extra
+}
+
+pub fn unwrapBox<T>(b: Box<T>) -> T {
+    return b.value
+}
+"#;
+    let (_, checked) = compile_source("balanced_v2", src, &Target::all())
+        .unwrap_or_else(|(sources, diags)| panic!("{}", render_diagnostics(&diags, &sources)));
+
+    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
+    let ts_file = ts
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("src/balanced_v2.ts"))
+        .expect("ts file");
+    assert!(ts_file.content.contains("export function describeStatus("), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export function computeTotal("), "got:\n{}", ts_file.content);
+    assert!(ts_file.content.contains("export function unwrapBox<T>("), "got:\n{}", ts_file.content);
+
+    let go = codegen::generate_for_target(&checked, Target::Go);
+    let go_file = go
+        .files
+        .iter()
+        .find(|f| f.relative_path == Path::new("balanced_v2.go"))
+        .expect("go file");
+    assert!(go_file.content.contains("func DescribeStatus("), "got:\n{}", go_file.content);
+    assert!(go_file.content.contains("func ComputeTotal("), "got:\n{}", go_file.content);
+
+    let rs = codegen::generate_for_target(&checked, Target::Rust);
+    let rs_file = rs
+        .files
+        .iter()
+        .find(|f| f.content.contains("pub fn describe_status"))
+        .expect("rs file");
+    assert!(rs_file.content.contains("pub fn compute_total("), "got:\n{}", rs_file.content);
+    assert!(rs_file.content.contains("pub fn unwrap_box<T>("), "got:\n{}", rs_file.content);
 }
 
 #[test]

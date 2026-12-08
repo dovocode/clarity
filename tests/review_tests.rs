@@ -84,10 +84,10 @@ pub fn is_adult(age: i64) -> bool {
         },
     );
     assert!(text.contains("pricing.ts (typescript -> Clarity)"));
-    assert!(text.contains("public to applyTax (amount: Whole) returning Whole"));
-    assert!(text.contains("public to double (n: Whole) returning Whole"));
-    assert!(text.contains("public to isAdult (age: Whole) returning Boolean"));
-    assert!(text.contains("age is at least 18"));
+    assert!(text.contains("pub fn applyTax(amount: Int) -> Int"));
+    assert!(text.contains("pub fn double(n: Int) -> Int"));
+    assert!(text.contains("pub fn isAdult(age: Int) -> Bool"));
+    assert!(text.contains("age >= 18"));
 
     // Markdown
     let md = render_reviews(
@@ -171,8 +171,8 @@ export function applyDiscount(amount: number, percent: number): number {
     assert_eq!(logic_diff.removed_lines, 1);
 
     let rendered = render_diff_reviews(&[logic_diff], &ReviewOptions::default());
-    assert!(rendered.contains("-     if percent is at most 0 {"));
-    assert!(rendered.contains("+     if percent is at most 0 or percent is above 100 {"));
+    assert!(rendered.contains("-     if percent <= 0 {"));
+    assert!(rendered.contains("+     if percent <= 0 or percent > 100 {"));
 }
 
 #[test]
@@ -328,15 +328,15 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
 
     let md = fs::read_to_string(&diff_out).unwrap();
     assert!(md.contains("// macro checkPositive"));
-    assert!(md.contains("-//         assert ($x is above 0) with (\"must be positive\")"));
-    assert!(md.contains("+//         assert ($x is at least 1) with (\"must be at least one\")"));
+    assert!(md.contains("-//         assert ($x > 0) with (\"must be positive\")"));
+    assert!(md.contains("+//         assert ($x >= 1) with (\"must be at least one\")"));
     assert!(md.contains("expand checkPositive (n)"));
-    assert!(md.contains("-    assert (n is 5)"));
-    assert!(md.contains("+    assert (n is 10)"));
+    assert!(md.contains("-    assert (n == 5)"));
+    assert!(md.contains("+    assert (n == 10)"));
     assert!(md.contains("hasValue = status is some"), "got:\n{}", md);
-    assert!(md.contains("@@ -") && md.contains("public to validate"), "hunk header should include enclosing decl:\n{}", md);
-    assert!(md.contains("-        fail with \"missing status for {n}\""));
-    assert!(md.contains("+        fail with \"handle missing status\""));
+    assert!(md.contains("@@ -") && md.contains("pub fn validate"), "hunk header should include enclosing decl:\n{}", md);
+    assert!(md.contains("-        fail \"missing status for {n}\""));
+    assert!(md.contains("+        fail \"handle missing status\""));
     assert!(md.contains("-    items = repeat (0) times (3)"));
     assert!(md.contains("+    items = repeat (1) times (3)"));
 }

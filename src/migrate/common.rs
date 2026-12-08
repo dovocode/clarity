@@ -825,12 +825,12 @@ pub fn rewrite_common_expr_with_opts(
         if i + 3 <= bytes.len() {
             match &bytes[i..i + 3] {
                 b"===" => {
-                    push_spaced_op(&mut out, "is");
+                    push_spaced_op(&mut out, "==");
                     i += 3;
                     continue;
                 }
                 b"!==" => {
-                    push_spaced_op(&mut out, "is not");
+                    push_spaced_op(&mut out, "!=");
                     i += 3;
                     continue;
                 }
@@ -850,22 +850,22 @@ pub fn rewrite_common_expr_with_opts(
         if i + 2 <= bytes.len() {
             match &bytes[i..i + 2] {
                 b"==" => {
-                    push_spaced_op(&mut out, "is");
+                    push_spaced_op(&mut out, "==");
                     i += 2;
                     continue;
                 }
                 b"!=" => {
-                    push_spaced_op(&mut out, "is not");
+                    push_spaced_op(&mut out, "!=");
                     i += 2;
                     continue;
                 }
                 b">=" => {
-                    push_spaced_op(&mut out, "is at least");
+                    push_spaced_op(&mut out, ">=");
                     i += 2;
                     continue;
                 }
                 b"<=" => {
-                    push_spaced_op(&mut out, "is at most");
+                    push_spaced_op(&mut out, "<=");
                     i += 2;
                     continue;
                 }
@@ -888,7 +888,7 @@ pub fn rewrite_common_expr_with_opts(
                     // Rust zero-arg closure `|| expr` after `(`, `,`, `=`, `{`
                     let prev_non_ws = out.trim_end().chars().next_back();
                     if matches!(prev_non_ws, Some('(' | ',' | '=' | '{')) || prev_non_ws.is_none() {
-                        out.push_str("do ");
+                        out.push_str("() => ");
                     } else {
                         push_spaced_op(&mut out, "or");
                     }
@@ -928,12 +928,12 @@ pub fn rewrite_common_expr_with_opts(
 
         match b {
             b'>' => {
-                push_spaced_op(&mut out, "is above");
+                push_spaced_op(&mut out, ">");
                 i += 1;
                 continue;
             }
             b'<' => {
-                push_spaced_op(&mut out, "is below");
+                push_spaced_op(&mut out, "<");
                 i += 1;
                 continue;
             }
@@ -1012,8 +1012,7 @@ pub fn rewrite_common_expr_with_opts(
             } else {
                 match word {
                     "true" | "false" | "none" | "some" | "ok" | "error" | "print" | "new"
-                    | "is" | "and" | "or" | "not" | "if" | "else" => out.push_str(word),
-                    "await" if !is_member_access => out.push_str("wait for"),
+                    | "is" | "and" | "or" | "not" | "if" | "else" | "await" => out.push_str(word),
                     "null" | "undefined" | "nil" | "None" => out.push_str("none"),
                     "Some" => out.push_str("some"),
                     "Ok" => out.push_str("ok"),
@@ -1095,11 +1094,44 @@ fn wrap_preceding_receiver_with_or_fail(out: &mut String) {
     }
 }
 
-/// Simplifies verbose translated collection checks into idiomatic plain-English Clarity:
-/// - `length of (x) is 0` -> `x is empty`
-/// - `length of (x) is above 0` / `is not 0` / `is at least 1` -> `x is not empty`
+/// Simplifies verbose translated collection checks into idiomatic Balanced Clarity:
+/// - `x.length == 0` / `length of (x) == 0` -> `x is empty`
+/// - `x.length > 0` / `x.length != 0` / `x.length >= 1` -> `x is not empty`
 pub fn simplify_clarity_idioms(s: &str) -> String {
     let mut out = s.to_string();
+    // Simplify `<target>.length == 0` / `> 0` / `!= 0` / `>= 1`
+    let mut search_from = 0usize;
+    while let Some(rel) = out[search_from..].find(".length") {
+        let pos = search_from + rel;
+        let after = &out[pos + ".length".len()..];
+        let matched = [
+            (" == 0", " is empty"),
+            (" > 0", " is not empty"),
+            (" != 0", " is not empty"),
+            (" >= 1", " is not empty"),
+            (" is 0", " is empty"),
+            (" is above 0", " is not empty"),
+            (" is not 0", " is not empty"),
+            (" is at least 1", " is not empty"),
+        ]
+        .into_iter()
+        .find_map(|(suffix, repl)| {
+            if after.starts_with(suffix) {
+                let next_ch = after[suffix.len()..].chars().next();
+                if next_ch.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') {
+                    return Some((suffix.len(), repl));
+                }
+            }
+            None
+        });
+        if let Some((suffix_len, repl)) = matched {
+            out.replace_range(pos..pos + ".length".len() + suffix_len, repl);
+            search_from = pos + repl.len();
+        } else {
+            search_from = pos + ".length".len();
+        }
+    }
+    // Also simplify `length of (x) == 0` / `> 0` / `!= 0` / `>= 1`
     let mut search_from = 0usize;
     while let Some(rel) = out[search_from..].find("length of (") {
         let pos = search_from + rel;
@@ -1111,6 +1143,10 @@ pub fn simplify_clarity_idioms(s: &str) -> String {
         let target = out[lp + 1..rp].trim().to_string();
         let after = &out[rp + 1..];
         let matched = [
+            (" == 0", " is empty"),
+            (" > 0", " is not empty"),
+            (" != 0", " is not empty"),
+            (" >= 1", " is not empty"),
             (" is 0", " is empty"),
             (" is above 0", " is not empty"),
             (" is not 0", " is not empty"),
@@ -1135,6 +1171,82 @@ pub fn simplify_clarity_idioms(s: &str) -> String {
         }
     }
     out
+}
+
+/// Formats a postfix optional type (`T?`), wrapping compound types like `A or B`
+/// or `A ! B` in parentheses when needed.
+pub fn format_optional_type(inner: &str) -> String {
+    let t = inner.trim();
+    if t.ends_with('?') {
+        return t.to_string();
+    }
+    if t.contains(" or ") || t.contains(" and ") || t.contains(" ! ") || t.contains(" -> ") {
+        format!("({})?", t)
+    } else {
+        format!("{}?", t)
+    }
+}
+
+/// Formats a postfix list type (`T[]`), wrapping compound types like `A or B`
+/// or `A ! B` in parentheses when needed.
+pub fn format_list_type(inner: &str) -> String {
+    let t = inner.trim();
+    if t.contains(" or ") || t.contains(" and ") || t.contains(" ! ") || t.contains(" -> ") {
+        format!("({})[]", t)
+    } else {
+        format!("{}[]", t)
+    }
+}
+
+/// Formats a `match` arm cleanly: single-line `pat [if guard] => body` when compact,
+/// or block `pat [if guard] => { ... }` for multi-statement or long arms.
+pub fn format_match_arm(pattern: &str, guard: Option<&str>, body: &str) -> String {
+    let head = match guard {
+        Some(g) if !g.trim().is_empty() => format!("{} if {}", pattern, g.trim()),
+        _ => pattern.to_string(),
+    };
+    let non_empty: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return format!("    {} => {{}}\n", head);
+    }
+    if non_empty.len() == 1 {
+        let one = non_empty[0];
+        if !has_unquoted_brace(one) && head.len() + one.len() <= 96 {
+            return format!("    {} => {}\n", head, one);
+        }
+    }
+    let mut out = format!("    {} => {{\n", head);
+    out.push_str(&indent_lines(body, 8));
+    out.push_str("    }\n");
+    out
+}
+
+fn has_unquoted_brace(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'{' || b == b'}' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Formats a record literal with field shorthand (`worker id: worker id` -> `worker id`)
@@ -1169,7 +1281,7 @@ pub fn format_record_literal(type_name: &str, raw_fields: &[(Option<String>, Str
     }
 }
 
-/// Formats an action signature header, wrapping parameters onto separate lines when
+/// Formats an action/function signature header, wrapping parameters onto separate lines when
 /// the single-line header exceeds 100 characters and has 4+ parameters.
 pub fn format_action_header(
     prefix: &str,
@@ -1182,20 +1294,16 @@ pub fn format_action_header(
         .iter()
         .map(|(k, ty)| format!("{}: {}", k, ty))
         .collect();
-    let single = if params.is_empty() {
-        format!("{}{}{}{} {{", prefix, name, generics, suffix)
-    } else {
-        format!(
-            "{}{}{} ({}){} {{",
-            prefix,
-            name,
-            generics,
-            params_inline.join(", "),
-            suffix
-        )
-    };
+    let single = format!(
+        "{}{}{}({}){} {{",
+        prefix,
+        name,
+        generics,
+        params_inline.join(", "),
+        suffix
+    );
     if params.len() >= 4 && single.len() > 100 {
-        let mut out = format!("{}{}{} (\n", prefix, name, generics);
+        let mut out = format!("{}{}{}(\n", prefix, name, generics);
         for (idx, p) in params_inline.iter().enumerate() {
             out.push_str("    ");
             out.push_str(p);
@@ -1428,15 +1536,19 @@ pub fn format_clarity_code(code: &str) -> String {
             continue;
         }
 
-        // Collapse empty `when anything else {\n}` blocks onto a single readable line
-        if trimmed == "when anything else {" {
+        // Collapse empty `else => {\n}` / `when anything else {\n}` blocks onto a single readable line
+        if trimmed == "else => {" || trimmed == "when anything else {" {
             let mut look = line_idx;
             while look < raw_lines.len() && raw_lines[look].trim().is_empty() {
                 look += 1;
             }
             if look < raw_lines.len() && raw_lines[look].trim() == "}" {
                 out.push_str(&"    ".repeat(cur_indent));
-                out.push_str("when anything else {}\n");
+                if trimmed.starts_with("else") {
+                    out.push_str("else => {}\n");
+                } else {
+                    out.push_str("when anything else {}\n");
+                }
                 line_idx = look + 1;
                 continue;
             }

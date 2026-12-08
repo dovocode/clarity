@@ -1,5 +1,5 @@
 from "./server" use { startServer }
 
-to main {
+fn main() {
     startServer(3000)
 }

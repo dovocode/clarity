@@ -109,15 +109,15 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     fs::write(dir.join("clarity.toml"), manifest)
         .map_err(|e| format!("Failed to write clarity.toml: {}", e))?;
 
-    let starter = r#"to greet (name: Text) returning Text or fails with Text {
+    let starter = r#"fn greet(name: Text) -> Text ! Text {
     if name is empty {
-        fail with "Name cannot be empty"
+        fail "Name cannot be empty"
     }
-    succeed with "Hello, {name}!"
+    succeed "Hello, {name}!"
 }
 
-to main {
-    message = greet ("Clarity")
+fn main() {
+    message = greet("Clarity")
         then transform with (text) { text + " Welcome aboard." }
         or default "Hello, friend!"
     print(message)

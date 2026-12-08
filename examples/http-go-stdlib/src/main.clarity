@@ -1,8 +1,8 @@
 from "./server" use { startServer }
 
-to main {
-    check startServer("127.0.0.1:8080") {
-        when ok { print("Server stopped") }
-        when error(reason) { print("Server error: {reason}") }
+fn main() {
+    match startServer("127.0.0.1:8080") {
+        ok => print("Server stopped")
+        error(reason) => print("Server error: {reason}")
     }
 }

@@ -4,7 +4,7 @@ from go "net/http" as http
 from go "io" as io
 from go "github.com/go-chi/chi/v5" as chi
 
-public to createRouter {
+pub fn createRouter() {
     router = ask chi to NewRouter()
 
     tell router to Get("/health") with (w, _req) {
@@ -14,12 +14,12 @@ public to createRouter {
 
     tell router to Get("/orders/{{id}}") with (w, req) {
         rawId = ask chi to URLParam(req, "id")
-        check lookupOrderText(rawId) {
-            when ok(body) {
+        match lookupOrderText(rawId) {
+            ok(body) => {
                 tell w to WriteHeader(200)
                 ignore ask io to WriteString(w, body)
             }
-            when error(err) {
+            error(err) => {
                 tell w to WriteHeader(statusForError(err))
                 ignore ask io to WriteString(w, messageForError(err))
             }
@@ -29,7 +29,7 @@ public to createRouter {
     return router
 }
 
-public to startServer(addr: Text) returning Nothing or fails with Text {
+pub fn startServer(addr: Text) -> Void ! Text {
     router = createRouter()
     print("Go chi server listening on http://{addr}")
     return ask http to ListenAndServe(addr, router)

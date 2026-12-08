@@ -1,21 +1,21 @@
 from go "strings" {
-    to trimSpace(s: Text) returning Text as "TrimSpace"
-    to uppercase (s: Text) returning Text as "ToUpper"
+    fn trimSpace(s: Text) -> Text as "TrimSpace"
+    fn uppercase(s: Text) -> Text as "ToUpper"
 }
 
 from go "net/url" {
-    to queryEscape(s: Text) returning Text as "QueryEscape"
+    fn queryEscape(s: Text) -> Text as "QueryEscape"
 }
 
-to formatTag(raw: Text) returning Text or fails with Text {
+fn formatTag(raw: Text) -> Text ! Text {
     cleaned = trimSpace(raw)
     if cleaned is empty {
-        fail with "Tag cannot be blank"
+        fail "Tag cannot be blank"
     }
-    succeed with queryEscape(uppercase (cleaned))
+    succeed queryEscape(uppercase(cleaned))
 }
 
-to main {
+fn main() {
     result = formatTag("  clarity lang  ")
         then transform with (tag) { "Tag: {tag}" }
         or default "Invalid tag"

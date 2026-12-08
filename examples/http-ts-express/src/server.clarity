@@ -2,7 +2,7 @@ from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from typescript "express" use default as express
 
-public to createApp {
+pub fn createApp() {
     app = express()
 
     tell app to get("/health") with (_req, response) {
@@ -11,11 +11,9 @@ public to createApp {
 
     tell app to get("/orders/:id") with (req, response) {
         orderId: Text = req.params.id
-        check lookupOrderText(orderId) {
-            when ok(body) {
-                tell response to status(200) then send(body)
-            }
-            when error(err) {
+        match lookupOrderText(orderId) {
+            ok(body) => tell response to status(200) then send(body)
+            error(err) => {
                 code = statusForError(err)
                 message = messageForError(err)
                 tell response to status(code) then send(message)
@@ -26,7 +24,7 @@ public to createApp {
     return app
 }
 
-public to startServer(port: Whole) {
+pub fn startServer(port: Int) {
     app = createApp()
     tell app to listen(port) do {
         print("Express server listening on http://127.0.0.1:{port}")

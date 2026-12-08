@@ -105,7 +105,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "^\\s*(?:(public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*)",
+          "match": "^\\s*(?:(pub|public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
             "2": { "name": "storage.type.clarity" },
@@ -113,7 +113,7 @@
           }
         },
         {
-          "match": "^\\s*(?:(public)\\s+)?(?:(async|stream)\\s+)?(to|method)\\s+([a-z_][A-Za-z0-9_]*)(?=\\s*(?:for\\s+any|\\(|returning|emitting|handling|\\{|$))",
+          "match": "^\\s*(?:(pub|public)\\s+)?(?:(async|stream)\\s+)?(fn|to|method)\\s+([a-z_][A-Za-z0-9_]*)(?=\\s*(?:<|for\\s+any|\\(|->|returning|emitting|handling|\\{|$))",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
             "2": { "name": "storage.modifier.clarity" },
@@ -122,7 +122,7 @@
           }
         },
         {
-          "match": "\\b(marked\\s+with|handling|needs|using|borrowed|mutable|constant|public|async|stream)\\b",
+          "match": "\\b(marked\\s+with|handling|needs|using|borrowed|var|mutable|const|constant|pub|public|async|stream)\\b",
           "captures": {
             "1": { "name": "storage.modifier.clarity" }
           }
@@ -137,7 +137,7 @@
         },
         {
           "name": "keyword.control.clarity",
-          "match": "\\b(?:if|else|check|when|where|while|break|continue|return|succeed|fail|throw|emit|wait|ignore|returning|emitting|through|via)\\b"
+          "match": "\\b(?:if|else|match|check|when|where|while|break|continue|return|succeed|fail|throw|emit|await|wait|ignore|returning|emitting|through|via)\\b"
         }
       ]
     },
@@ -148,12 +148,16 @@
           "match": "\\b(?:is\\s+not\\s+empty|is\\s+empty|is\\s+at\\s+least|is\\s+at\\s+most|is\\s+above|is\\s+below|is\\s+not|is\\s+ok|is\\s+error|is\\s+some|is\\s+none|is|contains|and|or|not)\\b"
         },
         {
-          "name": "keyword.operator.arithmetic.clarity",
-          "match": "[+\\-*/%]"
+          "name": "keyword.operator.comparison.clarity",
+          "match": "==|!=|<=|>=|<|>|->|=>|\\.\\.=|\\.\\.|\\?|!"
         },
         {
           "name": "keyword.operator.assignment.clarity",
-          "match": "="
+          "match": "\\+=|-=|\\*=|/=|="
+        },
+        {
+          "name": "keyword.operator.arithmetic.clarity",
+          "match": "[+\\-*/%]"
         }
       ]
     },
@@ -161,7 +165,7 @@
       "patterns": [
         {
           "name": "keyword.other.clarity",
-          "match": "\\b(?:set|add|subtract|increase|decrease|append|remove|ask|tell|then|with|do|to|in|at|by|of|for)\\b"
+          "match": "\\b(?:set|add|subtract|increase|decrease|append|remove|ask|tell|then|with|do|fn|to|in|at|by|of|for)\\b"
         }
       ]
     },
@@ -169,7 +173,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.clarity",
-          "match": "\\b(?:Whole|Decimal|Text|Boolean|Nothing|List|Map|Stream|Future|ClassRef|optional|action)\\b"
+          "match": "\\b(?:Int|Float|Bool|Void|Whole|Decimal|Text|Boolean|Nothing|List|Map|Set|Stream|Future|ClassRef|optional|action)\\b"
         }
       ]
     },

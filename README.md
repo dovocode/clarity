@@ -1,51 +1,45 @@
 # Clarity
 
-**Clarity** (`.clarity`) is a statically type-safe, plain-English programming language whose zero-dependency Rust compiler (`#![forbid(unsafe_code)]`) compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies.
+**Clarity** (`.clarity`) is a statically type-safe, readable-at-a-glance programming language whose zero-dependency Rust compiler (`#![forbid(unsafe_code)]`) compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies.
 
-Write code that reads like a clear English specification — with single-token `camelCase` values, `PascalCase` types, plain-English control flow, flat error flows, and deep pattern matching — and compile it to idiomatic TypeScript (`camelCase`), Go (`PascalCase`), and Rust (`snake_case`).
+Write scannable code that balances crisp symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `T?`, `T[]`, `T ! E`, `+=`) with plain-English domain clarity (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`) — using single-token `camelCase` values and `PascalCase` types — and compile it to idiomatic TypeScript (`camelCase`), Go (`PascalCase`), and Rust (`snake_case`).
 
 ## What Clarity Looks Like
 
 ### Business Logic, Flat Error Flows & Deep Pattern Matching
 ```clarity
-public record LineItem {
+pub record LineItem {
     title: Text
-    cents: Whole
-    quantity: Whole
+    cents: Int
+    quantity: Int
 }
 
-public choice Discount {
+pub choice Discount {
     none
-    percentage(percent: Whole)
-    fixed(cents: Whole)
+    percentage(percent: Int)
+    fixed(cents: Int)
 }
 
-public choice BillingError {
+pub choice BillingError {
     invalidDiscount(reason: Text)
     emptyOrder
 }
 
-public to applyDiscount (discount: Discount) to (amount: Whole) returning Whole or fails with BillingError {
-    check discount {
-        when none or percentage(0) or fixed(0) {
-            succeed with amount
+pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError {
+    match discount {
+        none or percentage(0) or fixed(0) => succeed amount
+        percentage(percent) if percent < 0 or percent > 100 => {
+            fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
-        when percentage(percent) where percent is below 0 or percent is above 100 {
-            fail with BillingError.invalidDiscount("Percentage must be between 0 and 100")
-        }
-        when percentage(percent) {
+        percentage(percent) => {
             saved = (amount * percent) / 100
-            succeed with amount - saved
+            succeed amount - saved
         }
-        when fixed(cents) where cents is below 0 {
-            fail with BillingError.invalidDiscount("Fixed discount cannot be negative")
+        fixed(cents) if cents < 0 => {
+            fail BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
-        when fixed(cents) where cents is above amount {
-            succeed with 0
-        }
-        when fixed(cents) {
-            succeed with amount - cents
-        }
+        fixed(cents) if cents > amount => succeed 0
+        fixed(cents) => succeed amount - cents
     }
 }
 ```
@@ -55,7 +49,7 @@ public to applyDiscount (discount: Discount) to (amount: Whole) returning Whole 
 from "./orders" use { lookupOrderText }
 from typescript "hono" use { Hono }
 
-public to createApp {
+pub fn createApp() {
     app = new Hono()
 
     tell app to get("/health") with (ctx) {
@@ -64,16 +58,10 @@ public to createApp {
 
     tell app to get("/orders/:id") with (ctx) {
         orderId: Text = ask ctx.req to param("id")
-        check lookupOrderText(orderId) {
-            when ok(body) {
-                return ask ctx to text(body, 200)
-            }
-            when error(invalidId(raw)) {
-                return ask ctx to text("Invalid order id: {raw}", 400)
-            }
-            when error(notFound(id)) {
-                return ask ctx to text("Order {id} not found", 404)
-            }
+        match lookupOrderText(orderId) {
+            ok(body) => return ask ctx to text(body, 200)
+            error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
+            error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
         }
     }
 
@@ -83,14 +71,14 @@ public to createApp {
 
 ### Pull-for-Pull Cold Lazy Async Streams Across TS, Go & Rust
 ```clarity
-stream to orderSteps (orderId: Whole) emitting Text {
-    header = wait for formatLabel("order") numbered (orderId)
+stream fn orderSteps(orderId: Int) -> Text {
+    header = await formatLabel("order", orderId)
     emit "{header}:received"
     emit "{header}:shipped"
 }
 
-async to main {
-    wait for each step in orderSteps(42) {
+async fn main() {
+    await for step in orderSteps(42) {
         print(step)
     }
 }
@@ -98,10 +86,10 @@ async to main {
 
 ## Key Features
 
-- **Plain-English Control Flow & Crisp Identifiers**: `{ ... }` blocks paired with single-token `camelCase` values and `PascalCase` types (`LineItem`, `totalCents`, `lookupOrderText`), mixfix connector slots (`applyDiscount(discount) to (subtotal)`), plain-English types (`Whole`, `Decimal`, `Boolean`, `Text`, `List of T`, `Map of K to V`, `optional T`, `T or fails with E`, `Stream of T`), and zero cryptic sigils.
-- **Automatic Target-Idiomatic Casing**: One canonical name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
-- **Deep Pattern Matching**: Arbitrarily nested matching across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `where` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
-- **Flat, Panic-Free Error Handling**: `succeed with`, `fail with`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
+- **Readable-at-a-Glance Balanced Syntax**: Compact declarations (`pub`, `fn`, `async fn`, `stream fn`, `var`), scannable symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `+=`, `0..n`, `0..=n`), compact types (`Int`, `Float`, `Bool`, `Text`, `Void`, `T?`, `T[]`, `Map<K, V>`, `Set<T>`, `Stream<T>`, `T ! E`, `fn(A) -> B`), and plain-English clarity where words read best (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
+- **Automatic Target-Idiomatic Casing**: One canonical single-token name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
+- **Deep Pattern Matching**: Tabular `match` arms (`pat if guard => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
+- **Flat, Panic-Free Error Handling**: `succeed`, `fail`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
 - **Full End-to-End Static Verification (`clarity check`)**: Runs Clarity's static checks plus cached `tsc --strict`, `go build`/`go vet`, and `cargo check`, mapping host compiler errors (`E501`) back to `.clarity` source lines.
 - **Zero External Runtime Dependencies & `#![forbid(unsafe_code)]`**: Generated TypeScript, Go, and Rust projects bundle tiny self-contained runtimes with no external runtime libraries.
 
@@ -116,7 +104,7 @@ cargo run -- migrate ./my-ts-app --out ./my-clarity-app --report --verify
 cargo run -- migrate ./my-go-app --from go --dry-run
 cargo run -- migrate ./my-rust-crate --from rust --out ./my-clarity-crate
 
-# Review TypeScript, Go, or Rust code and Git diffs in plain-English Clarity syntax
+# Review TypeScript, Go, or Rust code and Git diffs in Clarity syntax
 cargo run -- diff                          # working tree diff in Clarity syntax
 cargo run -- diff main...HEAD              # PR/branch diff in Clarity syntax
 cargo run -- diff --staged --format html --out review.html
@@ -171,7 +159,7 @@ See [docs/GITHUB_ACTION.md](docs/GITHUB_ACTION.md) for full options (`mode: revi
 - `examples/go-stdlib-demo` — Direct Go stdlib interop
 - `examples/http-ts-nestjs` — Pure Clarity NestJS server with `marked with` / `handling` / `needs ... using` DI
 - `examples/http-ts-express` — Express HTTP server with trailing callback blocks
-- `examples/http-ts-hono` — Hono HTTP server with flat deep `when error(invalid id(raw))` / `when error(not found(id))` matching
+- `examples/http-ts-hono` — Hono HTTP server with flat deep `error(invalidId(raw))` / `error(notFound(id))` matching
 - `examples/http-go-chi` & `examples/http-go-stdlib` — Go Chi and `net/http` servers
 - `examples/http-rust-tiny-http` & `examples/http-rust-axum` — Rust `tiny_http` and Axum servers
 - `examples/rust-diff-review`, `examples/ts-diff-review`, & `examples/go-diff-review` — Non-Clarity Rust, TypeScript, and Go before/after files with interactive HTML Clarity diffs (`Clarity` / `Original` / `Side by side` toggle)

@@ -1,44 +1,38 @@
-public record OrderRecord {
-    id: Whole
+pub record OrderRecord {
+    id: Int
     item: Text
-    totalCents: Whole
+    totalCents: Int
 }
 
-public choice OrderError {
+pub choice OrderError {
     invalidId(raw: Text)
-    notFound(id: Whole)
+    notFound(id: Int)
 }
 
-to findOrder(id: Whole) returning OrderRecord or fails with OrderError {
-    check id {
-        when 42 {
-            succeed with OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
-        }
-        when 7 {
-            succeed with OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
-        }
-        when anything else {
-            fail with OrderError.notFound(id)
-        }
+fn findOrder(id: Int) -> OrderRecord ! OrderError {
+    match id {
+        42 => succeed OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
+        7 => succeed OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
+        else => fail OrderError.notFound(id)
     }
 }
 
-public to lookupOrderText(rawId: Text) returning Text or fails with OrderError {
+pub fn lookupOrderText(rawId: Text) -> Text ! OrderError {
     id = parse whole from (rawId) or fail with OrderError.invalidId(rawId)
     order = findOrder(id) or fail
-    succeed with "order#{order.id}: {order.item} ({order.totalCents} cents)"
+    succeed "order#{order.id}: {order.item} ({order.totalCents} cents)"
 }
 
-public to statusForError(err: OrderError) returning Whole {
-    check err {
-        when invalidId { return 400 }
-        when notFound { return 404 }
+pub fn statusForError(err: OrderError) -> Int {
+    match err {
+        invalidId => return 400
+        notFound => return 404
     }
 }
 
-public to messageForError(err: OrderError) returning Text {
-    check err {
-        when invalidId(raw) { return "Invalid orderId: {raw}" }
-        when notFound(id) { return "Order {id} notFound" }
+pub fn messageForError(err: OrderError) -> Text {
+    match err {
+        invalidId(raw) => return "Invalid order id: {raw}"
+        notFound(id) => return "Order {id} not found"
     }
 }

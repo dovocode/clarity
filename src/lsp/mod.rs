@@ -977,22 +977,10 @@ impl LspServer {
             let Some(range) = d.get("range").cloned() else {
                 continue;
             };
-            let replacement = if msg.contains("Unexpected '===' operator")
-                || msg.contains("Unexpected '==' operator")
-            {
-                Some(("Replace with 'is'", "is"))
-            } else if msg.contains("Unexpected '!==' operator")
-                || msg.contains("Unexpected '!=' operator")
-            {
-                Some(("Replace with 'is not'", "is not"))
-            } else if msg.contains("Unexpected '<=' operator") {
-                Some(("Replace with 'is at most'", "is at most"))
-            } else if msg.contains("Unexpected '>=' operator") {
-                Some(("Replace with 'is at least'", "is at least"))
-            } else if msg.contains("Unexpected '<' operator") {
-                Some(("Replace with 'is below'", "is below"))
-            } else if msg.contains("Unexpected '>' operator") {
-                Some(("Replace with 'is above'", "is above"))
+            let replacement = if msg.contains("Unexpected '===' operator") {
+                Some(("Replace with '=='", "=="))
+            } else if msg.contains("Unexpected '!==' operator") {
+                Some(("Replace with '!='", "!="))
             } else if msg.contains("Unexpected '!' operator") {
                 Some(("Replace with 'not '", "not "))
             } else if msg.contains("Unexpected '&&' operator") {
@@ -1082,7 +1070,26 @@ impl LspServer {
                 | TokenKind::True
                 | TokenKind::False
                 | TokenKind::None => Some(0), // keyword
-                TokenKind::Is | TokenKind::And | TokenKind::Or | TokenKind::Contains => Some(6), // operator
+                TokenKind::Is
+                | TokenKind::And
+                | TokenKind::Or
+                | TokenKind::Contains
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::Question
+                | TokenKind::Bang
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq => Some(6), // operator
                 TokenKind::StringLit(_)
                 | TokenKind::StringStart(_)
                 | TokenKind::StringMid(_)
@@ -1091,7 +1098,11 @@ impl LspServer {
                 TokenKind::Ident(s) => {
                     if matches!(
                         s.as_str(),
-                        "Whole"
+                        "Int"
+                            | "Float"
+                            | "Bool"
+                            | "Void"
+                            | "Whole"
                             | "Decimal"
                             | "Text"
                             | "Boolean"
@@ -1107,7 +1118,13 @@ impl LspServer {
                         Some(1) // type
                     } else if matches!(
                         s.as_str(),
-                        "to" | "from"
+                        "pub"
+                            | "fn"
+                            | "var"
+                            | "match"
+                            | "await"
+                            | "to"
+                            | "from"
                             | "use"
                             | "returning"
                             | "emitting"
@@ -1687,45 +1704,40 @@ fn format_type_expr(ty: &TypeExpr) -> String {
             out.push('"');
             out
         }
-        TypeExprKind::List(inner) => format!("List of {}", format_type_expr(inner)),
+        TypeExprKind::List(inner) => format!("{}[]", format_type_expr(inner)),
         TypeExprKind::Map(k, v) => {
-            format!("Map of {} to {}", format_type_expr(k), format_type_expr(v))
+            format!("Map<{}, {}>", format_type_expr(k), format_type_expr(v))
         }
-        TypeExprKind::Optional(inner) => format!("optional {}", format_type_expr(inner)),
+        TypeExprKind::Optional(inner) => format!("{}?", format_type_expr(inner)),
         TypeExprKind::Result(ok, err) => {
-            format!("{} or fails with {}", format_type_expr(ok), format_type_expr(err))
+            format!("{} ! {}", format_type_expr(ok), format_type_expr(err))
         }
-        TypeExprKind::Stream(inner) => format!("Stream of {}", format_type_expr(inner)),
+        TypeExprKind::Stream(inner) => format!("Stream<{}>", format_type_expr(inner)),
         TypeExprKind::Function { params, ret } => {
             let ps: Vec<String> = params.iter().map(format_type_expr).collect();
-            format!("action({}) returning {}", ps.join(", "), format_type_expr(ret))
+            format!("fn({}) -> {}", ps.join(", "), format_type_expr(ret))
         }
     }
 }
 
 fn format_fn_signature(func: &FunctionDecl) -> String {
-    let vis = if func.public { "public " } else { "" };
+    let vis = if func.public { "pub " } else { "" };
     let kind = if func.is_generator {
-        "stream to "
+        "stream fn "
     } else if func.is_async {
-        "async to "
+        "async fn "
     } else {
-        "to "
+        "fn "
     };
     let name = display_ident(&func.name);
-    let params = if func.params.is_empty() {
-        String::new()
-    } else {
-        let ps: Vec<String> = func
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", display_ident(&p.name), format_type_expr(&p.ty)))
-            .collect();
-        format!(" ({})", ps.join(", "))
-    };
+    let ps: Vec<String> = func
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", display_ident(&p.name), format_type_expr(&p.ty)))
+        .collect();
+    let params = format!("({})", ps.join(", "));
     let ret = match &func.return_type {
-        Some(ty) if func.is_generator => format!(" emitting {}", format_type_expr(ty)),
-        Some(ty) => format!(" returning {}", format_type_expr(ty)),
+        Some(ty) => format!(" -> {}", format_type_expr(ty)),
         None => String::new(),
     };
     format!("{}{}{}{}{}", vis, kind, name, params, ret)
@@ -1738,8 +1750,7 @@ fn format_fn_detail(func: &FunctionDecl) -> String {
         .map(|p| format!("{}: {}", display_ident(&p.name), format_type_expr(&p.ty)))
         .collect();
     let ret = match &func.return_type {
-        Some(ty) if func.is_generator => format!(" emitting {}", format_type_expr(ty)),
-        Some(ty) => format!(" returning {}", format_type_expr(ty)),
+        Some(ty) => format!(" -> {}", format_type_expr(ty)),
         None => String::new(),
     };
     format!("({}){}", params.join(", "), ret)

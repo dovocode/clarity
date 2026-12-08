@@ -238,8 +238,8 @@ to main {
             ),
         ]),
     );
-    // 8. didChange introducing invalid `==` operator -> diagnostic + quick fix
-    let broken_src = "to main {\n    x = 1\n    if x == 1 {\n        print(x)\n    }\n}\n";
+    // 8. didChange introducing invalid `===` operator -> diagnostic + quick fix
+    let broken_src = "fn main() {\n    x = 1\n    if x === 1 {\n        print(x)\n    }\n}\n";
     send(
         &mut input,
         JsonValue::obj(vec![
@@ -266,7 +266,7 @@ to main {
             ),
         ]),
     );
-    // 9. codeAction for `Unexpected '==' operator`
+    // 9. codeAction for `Unexpected '===' operator`
     send(
         &mut input,
         JsonValue::obj(vec![
@@ -282,7 +282,7 @@ to main {
                         JsonValue::obj(vec![(
                             "diagnostics",
                             JsonValue::Array(vec![JsonValue::obj(vec![
-                                ("message", JsonValue::str("Unexpected '==' operator")),
+                                ("message", JsonValue::str("Unexpected '===' operator")),
                                 (
                                     "range",
                                     JsonValue::obj(vec![
@@ -297,7 +297,7 @@ to main {
                                             "end",
                                             JsonValue::obj(vec![
                                                 ("line", JsonValue::Int(2)),
-                                                ("character", JsonValue::Int(11)),
+                                                ("character", JsonValue::Int(12)),
                                             ]),
                                         ),
                                     ]),
@@ -417,7 +417,7 @@ to main {
     assert!(!sem_data.is_empty());
     assert_eq!(sem_data.len() % 5, 0);
 
-    // Verify broken edit published a diagnostic about `==`
+    // Verify broken edit published a diagnostic about `===`
     let has_eq_diag = messages.iter().any(|m| {
         m.get("method").and_then(JsonValue::as_str) == Some("textDocument/publishDiagnostics")
             && m.get("params")
@@ -427,20 +427,20 @@ to main {
                     ds.iter().any(|d| {
                         d.get("message")
                             .and_then(JsonValue::as_str)
-                            .is_some_and(|s| s.contains("Unexpected '==' operator"))
+                            .is_some_and(|s| s.contains("Unexpected '===' operator"))
                     })
                 })
     });
-    assert!(has_eq_diag, "expected diagnostic for '==' operator");
+    assert!(has_eq_diag, "expected diagnostic for '===' operator");
 
-    // Verify quick-fix code action replaces `==` with `is`
+    // Verify quick-fix code action replaces `===` with `==`
     let ca_resp = messages
         .iter()
         .find(|m| m.get("id") == Some(&JsonValue::Int(7)))
         .expect("code action response");
     let ca_json = ca_resp.to_json_string();
-    assert!(ca_json.contains("Replace with 'is'"), "got: {}", ca_json);
-    assert!(ca_json.contains("\"newText\":\"is\""), "got: {}", ca_json);
+    assert!(ca_json.contains("Replace with '=='"), "got: {}", ca_json);
+    assert!(ca_json.contains("\"newText\":\"==\""), "got: {}", ca_json);
 }
 
 #[test]

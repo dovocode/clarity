@@ -1,67 +1,57 @@
-public record LineItem {
+pub record LineItem {
     title: Text
-    cents: Whole
-    quantity: Whole
+    cents: Int
+    quantity: Int
 }
 
-public choice Discount {
+pub choice Discount {
     none
-    percentage(percent: Whole)
-    fixed(cents: Whole)
+    percentage(percent: Int)
+    fixed(cents: Int)
 }
 
-public choice BillingError {
+pub choice BillingError {
     invalidDiscount(reason: Text)
     emptyOrder
 }
 
-public to calculateSubtotal(items: List of LineItem) returning Whole or fails with BillingError {
+pub fn calculateSubtotal(items: LineItem[]) -> Int ! BillingError {
     if items is empty {
-        fail with BillingError.emptyOrder
+        fail BillingError.emptyOrder
     }
-    mutable total = 0
-    for each item in items {
-        add item.cents * item.quantity to total
+    var total = 0
+    for item in items {
+        total += item.cents * item.quantity
     }
-    succeed with total
+    succeed total
 }
 
-public to applyDiscount(discount: Discount) to (amount: Whole) returning Whole or fails with BillingError {
-    check discount {
-        when none or percentage(0) or fixed(0) {
-            succeed with amount
+pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError {
+    match discount {
+        none or percentage(0) or fixed(0) => succeed amount
+        percentage(percent) if percent < 0 or percent > 100 => {
+            fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
         }
-        when percentage(percent) where percent is below 0 or percent is above 100 {
-            fail with BillingError.invalidDiscount("Percentage must be between 0 and 100")
-        }
-        when percentage(percent) {
+        percentage(percent) => {
             saved = (amount * percent) / 100
-            succeed with amount - saved
+            succeed amount - saved
         }
-        when fixed(cents) where cents is below 0 {
-            fail with BillingError.invalidDiscount("Fixed discount cannot be negative")
+        fixed(cents) if cents < 0 => {
+            fail BillingError.invalidDiscount("Fixed discount cannot be negative")
         }
-        when fixed(cents) where cents is above amount {
-            succeed with 0
-        }
-        when fixed(cents) {
-            succeed with amount - cents
-        }
+        fixed(cents) if cents > amount => succeed 0
+        fixed(cents) => succeed amount - cents
     }
 }
 
-public to applyTax(amount: Whole) returning Whole {
+pub fn applyTax(amount: Int) -> Int {
     tax = (amount * 10) / 100
     return amount + tax
 }
 
-public to describeError(err: BillingError) returning Text {
-    check err {
-        when invalidDiscount(reason) {
-            return "Invalid discount: {reason}"
-        }
-        when emptyOrder {
-            return "Order has no items"
-        }
+pub fn describeError(err: BillingError) -> Text {
+    match err {
+        invalidDiscount(reason) => return "Invalid discount: {reason}"
+        emptyOrder => return "Order has no items"
     }
 }

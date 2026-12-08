@@ -1,50 +1,50 @@
 from typescript "node:url" {
     type Url as "URL"
-    new parseUrl(raw: Text) returning Url or fails with Text as "URL"
-    property hostname(self: Url) returning Text as "hostname"
+    new parseUrl(raw: Text) -> Url ! Text as "URL"
+    property hostname(self: Url) -> Text as "hostname"
 }
 
 from go "net/url" {
     type Url as "*url.URL"
-    to parseUrl(raw: Text) returning Url or fails with Text as "Parse"
-    method hostname(self: Url) returning Text as "Hostname"
+    fn parseUrl(raw: Text) -> Url ! Text as "Parse"
+    method hostname(self: Url) -> Text as "Hostname"
 }
 
 from rust "url" {
     type Url as "url::Url"
-    to parseUrl(borrowed raw: Text) returning Url or fails with Text as "url::Url::parse"
-    method hostText(borrowed self: Url) returning optional Text as "host_str"
+    fn parseUrl(borrowed raw: Text) -> Url ! Text as "url::Url::parse"
+    method hostText(borrowed self: Url) -> Text? as "host_str"
 }
 
-to extractHost(raw: Text) returning Text or fails with Text {
+fn extractHost(raw: Text) -> Text ! Text {
     url = parseUrl(raw) or fail
     for target {
         on typescript, go {
             host = hostname(url)
             if host is empty {
-                fail with "URL has no host"
+                fail "URL has no host"
             }
-            succeed with host
+            succeed host
         }
         on rust {
             host = hostText(url) or fail with "URL has no host"
-            succeed with host
+            succeed host
         }
     }
 }
 
-to inspect (raw: Text) returning Text {
+fn inspect(raw: Text) -> Text {
     host = extractHost(raw) or return "INVALID: {raw}"
     return "OK: {raw} -> {host}"
 }
 
-to main {
+fn main() {
     urls = [
         "https://docs.clarity-lang.dev/guide",
         "https://api.example.com:8443/v1/orders",
         "not a valid url",
     ]
-    for each raw in urls {
-        print(inspect (raw))
+    for raw in urls {
+        print(inspect(raw))
     }
 }
