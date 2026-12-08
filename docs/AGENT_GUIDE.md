@@ -1,228 +1,267 @@
-# Clarity Agent & Developer Guide
+# Clarity Language Guide (for Developers & AI Agents)
 
-This guide teaches AI coding agents and developers how to write idiomatic, borrow-proof **Clarity** (`.clarity`) code and integrate native **TypeScript**, **Go**, and **Rust** packages — with **automatic type inference (no manual type redeclaration per dependency)** — including 7 working HTTP servers.
+**Clarity** (`.clarity`) is a statically type-safe, plain-English programming language that compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies and `#![forbid(unsafe_code)]`.
+
+Design principles:
+- **Ultra-prose plain English with `{ ... }` blocks.** Every file reads like a clean English specification — zero cryptic sigils (`==`, `!=`, `<=`, `>=`, `&&`, `||`, `!`, `->`, `=>`, `?`, `??`, `+=`, `@`, `<T>`).
+- **Spaced multi-word names with native target casing.** Write `Line Item`, `Order Error`, `total cents`, and `lookup order text`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
+- **Mixfix English phrase signatures (`E307`).** Declare `to apply discount (discount: Discount) to (amount: Whole)` and call it identically as `apply discount (discount) to (subtotal)`. Parenthesized slots `(arg)` make spaced names and English phrases 100% deterministic.
+- **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `where` guards across all three targets.
+- **Everything statically checked end-to-end.** `clarity check` runs Clarity's own type, phrase, exhaustiveness, immutability, and single-use safety checks **plus** cached host type checkers (`tsc --strict`, `go build`/`go vet`, `cargo check`), mapping host errors (`E501`) back to `.clarity` source lines.
 
 ---
 
-## 1. Core Language Cheat Sheet
+## 1. Quick Syntax Reference
 
-### Types
-- Primitives: `Text`, `Whole` (`i64` / `int64` / JS `number` with integer division), `Decimal`, `Flag`, `Nothing`, `ClassRef`
-- Built-in generics: `List of T`, `Map from K to V` (`K`: `Text`, `Whole`, or `Flag`), `Optional T`, `Result of T or E`, `Future of T` (`async`/`await`), `Stream of T` (`async define generator` / `yield` / `for each await`)
-- Function types: `function(A, B) returning C`
-- Records (immutable value structs):
-  ```clarity
-  public define type OrderRecord {
-      id: Whole
-      item: Text
-      total_cents: Whole
-  }
-  ```
-- Tagged choices (exhaustive in `match`):
-  ```clarity
-  public define choice OrderError {
-      invalid_id(raw: Text)
-      not_found(id: Whole)
-  }
-  ```
-- Plain-English decorated classes, dependency injection & readable `call ... on ...` calls:
-  ```clarity
-  mark as Controller("")
-  public define class OrdersController {
-      inject ordersService: OrdersService using Inject(OrdersService)
+### Types (Zero Angle Brackets)
+- Primitives: `Whole` (`i64`), `Decimal` (`f64`), `Boolean`, `Text` (UTF-8 string), `Nothing` (void)
+- Containers: `List of T`, `Map of K to V` (`K` must be `Text`, `Whole`, or `Boolean`), `optional T`, `T or fails with E`, `Stream of T`
+- Action types: `action(A, B) returning C`
+- Text interpolation: `"Order {id} not found"` (use `{{` / `}}` or `\{` / `\}` for literal braces, e.g. `"/orders/{{id}}"`; `$` is an ordinary character)
 
-      handle Get("health")
-      public define method health() returning Text {
-          return "ok"
-      }
-
-      apply UseGuards(AuthGuard)
-      handle Get("orders/:id")
-      public define method getOrder(
-          orderId: Text from Param("id"),
-          response: Response from Res(),
-      ) {
-          let summary = call getOrderSummary(id: orderId) on ordersService
-          match summary {
-              when ok(body) => call status(200) on response then send(body)
-              when error(err) {
-                  let statusCode = statusForError(err)
-                  let errorMessage = messageForError(err)
-                  call status(statusCode) on response then send(errorMessage)
-              }
-          }
-      }
-  }
-  ```
-
-  - **Action-first method calls & fluent chaining**: `call <method>(label: value) on <receiver> [then <nextMethod>(args)]*` (and optional `on this.<field>`) reads in chronological order and composes with `await`, `or fail`, and plain-English railways (`then try`, `then transform`, `or default`). Single-line match arms use `when <pattern> => <stmt>`.
-  - **Static named arguments (`label: value`)**: Work on Clarity functions, class methods, choice constructors, and typed external bindings in any parameter order (`apply_discount(discount: d, amount: subtotal)`). Unknown, duplicate, or missing names fail at compile time with `E307`.
-
-- Async generators & lazy streams (`Stream of T`, zero runtime deps across TS, Go, and Rust):
-  ```clarity
-  public async define generator streamOrderUpdates(orderId: Whole) emitting Text {
-      yield "order#{orderId}: received"
-      yield "order#{orderId}: shipped"
-  }
-
-  public async define generator streamBatch(ids: List of Whole) emitting Text {
-      for each id in ids {
-          yield all streamOrderUpdates(orderId: id)
-      }
-  }
-
-  public async define function main() {
-      for each await event in streamBatch(ids: [42, 7]) {
-          print(event)
-      }
-  }
-  ```
-  - Fallible generators use `emitting T or fails with E` (desugars to `Stream of (Result of T or E)`); `or fail` inside a fallible generator yields `error(e)` and stops cleanly.
-  - Class generator methods use `async define generator method <name>(...) emitting T`.
-  - Streams are statically affine (`E317` prevents double-consumption) and strictly lazy across all three targets (TS `AsyncGenerator`, Go `clarityrt.Stream[T]`, Rust rendezvous `Stream<T>`).
-
-  | Plain-English Clause | Meaning | Generated TypeScript |
-  |---|---|---|
-  | `mark as <Dec>(...)` | Declares what a class/member *is* (`Injectable`, `Controller`, `Module`, `Entity`) | `@Injectable()`, `@Controller(...)` |
-  | `handle <Dec>(...)` | Declares what route/event a method *handles* (`Get`, `Post`, `OnEvent`) | `@Get(...)`, `@Post(...)` |
-  | `apply <Dec>(...)` | Applies cross-cutting behavior (`UseGuards`, `HttpCode`, `Column`) | `@UseGuards(...)`, `@HttpCode(...)` |
-  | `inject x: T using <Dec>(...)` | Constructor dependency injection | `constructor(@Inject(...) private readonly x: T)` |
-  | `param: T from <Dec>(...)` | Extracts a parameter value from a decorator (`Param`, `Body`, `Query`, `Res`) | `@Param(...) param: T` |
-
-- Async functions: `public async define function createApp() { return await NestFactory.create(AppModule, { logger: false }) }`
-
-### Plain-English `neverthrow`-Style Railways (Default Error Handling)
-Clarity has **no exceptions (`throw`/`try-catch`)** and **no panicking lookups or parsers**. Fallible functions return `Result of T or E` (`returning T or fails with E`) and compose in plain English:
-
+### Declarations (`public` exports across modules)
 ```clarity
-public define function lookup_order_text(raw_id: Text) returning Text or fails with OrderError {
-    return parse_whole(raw_id)
-        on error transform (_msg) => OrderError.invalid_id(raw_id)
-        then try find_order
-        then transform (order) => "order#{order.id}: {order.item} ({order.total_cents} cents)"
+public record Line Item {
+    title: Text
+    cents: Whole
+    quantity: Whole
+}
+
+public type Order Id = Whole
+
+public choice Discount {
+    none
+    percentage(percent: Whole)
+    fixed(cents: Whole)
+}
+
+public to apply tax to (amount: Whole) returning Whole {
+    tax = (amount * 10) / 100
+    return amount + tax
 }
 ```
 
-| Plain-English Operator | Dot Alias | Meaning |
-|---|---|---|
-| `expr then try fn` | `.and_then(fn)` | Chain another `Result`-returning step |
-| `expr then transform fn` | `.map(fn)` | Transform `ok` / `some` value |
-| `expr on error transform fn` | `.map_error(fn)` | Transform `error` value |
-| `expr on error recover fn` | `.or_else(fn)` | Recover from `error` with another `Result` |
-| `expr or error err_val` | `.ok_or(err_val)` | Convert `Optional T` to `Result of T or E` |
-| `expr or default fallback` | `.unwrap_or(fallback)` | Safe unwrap with fallback (never throws) |
-| `expr or fail` | — | Early-return `error(e)` from a `Result`-returning function |
-| `all ok of results` | `combine(results)` | Turn `List of Result of T or E` into `Result of (List of T) or E` |
-| `expr is ok` / `expr is error` | — | Boolean `Result` predicates |
-| `expr is some` / `expr is none` | — | Boolean `Optional` predicates |
+### Mixfix Phrase Calls & Naming Rules
+- Putting inputs inside `(...)` invokes an action: `calculate subtotal of (items)`, `apply discount (discount) to (subtotal)`, `create app()`.
+- Bare spaced names without `(...)` always refer to values or action references: `raw id`, `describe error`.
+- Canonical names drop a single trailing connector preposition (`of`, `for`, `from`, `to`, `by`, `at`, `with`, `in`, `on`, `into`) before the first `(`:
+  - `to lookup order text for (raw id: Text)` -> imported as `lookup order text`, compiled to `lookupOrderText` (TS) / `LookupOrderText` (Go) / `lookup_order_text` (Rust).
+- Calling an action with the wrong connector words (e.g. `apply discount (d) using (subtotal)` instead of `to`) fails statically with `E307`.
+- Tier-1 hard keywords (`public`, `record`, `choice`, `class`, `async`, `mutable`, `set`, `if`, `else`, `check`, `when`, `while`, `break`, `continue`, `return`, `succeed`, `fail`, `emit`, `wait`, `ignore`, `is`, `and`, `or`, `contains`, `then`, `do`, `ask`, `tell`, `true`, `false`, `none`) cannot be used inside action or variable names.
 
-### Borrow-Proof Rules (Checked Before Codegen)
-Clarity enforces borrow-safety statically across all three targets and emits `#![forbid(unsafe_code)]` for Rust:
-1. **Immutability by default (`E305`)**: Use `let mutable x = ...` before `set x to ...`, `append`, `put`, or `remove`. Update records immutably via `item with { quantity: 2 }`.
-2. **Pure lambda captures (`E316`)**: Lambdas can read outer variables, never mutate them.
-3. **No mutating iterated collections (`E318`)**: Never mutate a collection while iterating over it.
-4. **Affine external handles (`E317`)**: External handles marked `borrowed` lend without moving; consuming calls prevent use-after-move at Clarity compile time.
-
----
-
-## 2. Dependencies & Importing Native Host Packages (Zero Type Redeclaration!)
-
-Declare package versions, peer dependencies, and devDependencies in **`clarity.toml`** *or* in native ecosystem files (**`package.json`**, **`go.mod`**, **`Cargo.toml`**) next to `clarity.toml`. Keep `.clarity` source files focused purely on imports used in that module.
-
-### Declaring Dependencies in `clarity.toml` (or Native Package Files)
-```toml
-[dependencies.typescript]
-"@nestjs/common" = "^11.0.0"
-express = "^5.1.0"
-reflect-metadata = "^0.2.2"
-
-[dev-dependencies.typescript]
-"@types/express" = "^5.0.1"
-
-[dependencies.go]
-"github.com/go-chi/chi/v5" = "v5.2.1"
-
-[dependencies.rust]
-tiny_http = "0.12"
-```
-If a project folder also contains a native `package.json` (as in `examples/http-ts-express`), `go.mod`, or `Cargo.toml`, Clarity reads its dependencies/devDependencies automatically (`clarity.toml` overrides native files when both specify the same package).
-
-### TypeScript (`npm` & Node Built-ins)
-```clarity
-// Named symbols (types inferred from real .d.ts by tsc --strict)
-use typescript "hono" { Hono }
-use typescript "@hono/node-server" { serve }
-
-// Default import (versions & @types/express live in package.json or clarity.toml)
-use typescript "express" default as express
-
-// Side-effect import & decorators (e.g., NestJS)
-use typescript "reflect-metadata"
-use typescript "express" { type Response }
-use typescript "@nestjs/common" { Controller, Get, Param, Res, Injectable, Inject, Module }
-```
-- Call constructors directly with `new Hono()`, pass plain object literals `{ fetch: app.fetch, port: port }`, and write untyped callback lambdas `(ctx) => ...` / `(req, res) => ...` — `tsc --strict` infers and verifies every type against the package's real `.d.ts`.
-
-### Go (Standard Library & Go Modules)
-```clarity
-use go "net/http" as http
-use go "io" as io
-use go "github.com/go-chi/chi/v5" as chi
-```
-- Clarity automatically introspects Go packages via `go doc` (`src/host_go.rs`) using versions from `clarity.toml` or `go.mod`:
-  - Infers return types (`*http.ServeMux`, `*chi.Mux`, `string`, etc.).
-  - Infers callback parameter types (`(w, req) => ...` -> `http.ResponseWriter, *http.Request` for both `http.ServeMux.HandleFunc` and `chi.Mux.Get`).
-  - Inserts `int(...)` casts automatically when Go APIs expect `int` (like `w.WriteHeader(200)`).
-  - Wraps `(T, error)` and single `error` returns (`io.WriteString`, `http.ListenAndServe`) into `clarityrt.Result`.
-
-### Rust (`std` & Cargo Crates)
-```clarity
-use rust "std" as std
-use rust "tiny_http" as tiny_http
-```
-- Crate/module/type paths (`tiny_http.Server.http`, `std.env.var`) automatically emit Rust `::` paths; instance calls (`server.recv()`, `req.url()`, `req.respond(resp)`) emit `.` method calls.
-- `or fail` adapts Rust `Result<T, E>` via `.map_err(|e| e.to_string())?`.
-- Use inline target casts (`reply.status as "u16"`) when a Rust crate expects a narrower integer width.
-
-### Explicit Multi-Target Bindings (Optional)
-When you want ONE portable Clarity function backed by three different ecosystem packages (e.g., `make_slug` backed by `slugify`, `github.com/gosimple/slug`, and `slug`), use explicit typed blocks (`use <target> "<pkg>" { function make_slug(...) ... }`) with versions in `clarity.toml` so Clarity validates signature parity (`E402`) across all three targets — see `examples/order-calculator` and `examples/url-inspector`.
+### Bindings, Explicit Mutation & Collections
+- `total = 10` or `order id: Text = req.params.id` — immutable binding (`E305` on mutation)
+- `mutable total = 0` — mutable binding, updated only with explicit plain-English verbs:
+  - `set total to 20`
+  - `add item.cents * item.quantity to total` / `subtract 10 from total`
+  - `increase handled by 1` / `decrease count by 1`
+  - `append item to items`
+  - `set counts at "coffee" to 2` / `remove "coffee" from counts`
+- `ignore expr` — explicit discard
+- Record shorthand & immutable copy update:
+  ```clarity
+  base item = Line Item { title, cents: 1800, quantity: 1 }
+  updated = base item with { quantity: 2 }
+  ```
+- Safe collection phrases (never panic):
+  - `items is empty` / `items is not empty` (works on `List`, `Map`, `Text`)
+  - `length of (items)` -> `Whole`
+  - `first of (items)` / `item at (0) in (items)` -> `optional T`
+  - `value for ("coffee") in (counts)` -> `optional V`
+  - `counts contains "coffee"` -> `Boolean`
+  - `keys of (counts)` -> sorted `List of K`
+- Comparisons, logic & arithmetic:
+  - Comparisons: `is`, `is not`, `is above`, `is below`, `is at least`, `is at most`, `is empty`, `is not empty`, `contains`
+  - State checks: `r is ok`, `r is error`, `opt is some`, `opt is none`
+  - Logic: `and`, `or`, `not`
+  - Arithmetic: `+`, `-`, `*`, `/`, `%`
+- Loops & conditionals:
+  - `if cond { ... } else if cond2 { ... } else { ... }`
+  - `tier = if total is at least 3000 { "priority" } else { "standard" }`
+  - `for each item in items { ... }`, `for each key, val in map { ... }`
+  - `for each i from 0 to 10 { ... }` (exclusive), `for each i from 0 through 5 { ... }` (inclusive)
+  - `while cond { ... }`, `break`, `continue`
 
 ---
 
-## 3. HTTP Server Examples (7 Verified Servers)
+## 2. Flat Error Flows (`T or fails with E` & `optional T`)
 
-All 7 HTTP examples serve the exact same Order Quote API (`GET /health` -> `200 "ok"`, `GET /orders/:id` -> `200`, `400`, or `404`) powered by Clarity's plain-English `neverthrow` railway in `orders.clarity`:
+Clarity has no exceptions or panics. Prefer flat top-to-bottom error clauses:
 
-### 100% Pure `.clarity` HTTP Servers (Zero Handwritten Target Code)
-| Example | Target | Framework / Package | Build Command |
-|---|---|---|---|
-| `examples/http-ts-hono` | TypeScript | `hono@^4.7.0` + `@hono/node-server@^1.13.0` | `cargo run -- build examples/http-ts-hono --target ts` |
-| `examples/http-ts-express` | TypeScript | `express@^5.1.0` + `@types/express@^5.0.1` | `cargo run -- build examples/http-ts-express --target ts` |
-| `examples/http-ts-nestjs` | TypeScript | **NestJS 11** (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`, `reflect-metadata`, `rxjs`) | `cargo run -- build examples/http-ts-nestjs --target ts` |
-| `examples/http-go-stdlib` | Go | Go stdlib `net/http` + `io` | `cargo run -- build examples/http-go-stdlib --target go` |
-| `examples/http-go-chi` | Go | `github.com/go-chi/chi/v5@v5.2.1` | `cargo run -- build examples/http-go-chi --target go` |
-| `examples/http-rust-tiny-http` | Rust | `tiny_http@0.12` | `cargo run -- build examples/http-rust-tiny-http --target rust` |
+| Phrase | Meaning |
+|---|---|
+| `succeed with v` / `fail with e` | Return `ok(v)` / `error(e)` from a fallible action |
+| `expr or fail` | Unwrap `Result`, returning its error (or emitting error & stopping in a `stream to`) |
+| `expr or fail with err` | Unwrap `optional` or `Result`, failing with `err` on missing/error |
+| `expr or fail via fn` | Unwrap `Result`, converting its error via `fn` and returning it on error |
+| `expr or return fallback` | Unwrap `optional` or `Result`, returning `fallback` immediately on missing/error |
+| `expr or default fallback` | Fallback value for `optional` or `Result` |
+| `expr or error (err)` | Convert `optional T` to `T or fails with E` without returning |
+| `expr then transform with (x) { ... }` / `via fn` | Transform `ok` / `some` value |
+| `expr then try with (x) { ... }` / `via fn` | Chain next fallible action |
+| `expr then change error with (e) { ... }` / `via fn` | Transform error value |
+| `expr then recover with (e) { ... }` / `via fn` | Turn error back into `Result` |
+| `all ok from (list)` | Combine `List of (T or fails with E)` -> `List of T or fails with E` |
 
-### Clarity Domain Crate Embedded in an Async Rust Host App
-| Example | Target | Framework | Integration Pattern |
-|---|---|---|---|
-| `examples/http-rust-axum` | Rust | **Axum 0.8 + Tokio 1** | `clarity build examples/http-rust-axum/clarity --target rust --out examples/http-rust-axum/generated` builds a `#![forbid(unsafe_code)]` Rust crate imported by Axum async route handlers. |
+Built-in plain-English phrases: `print(v)`, `text of (v)`, `parse whole from (s)`, `parse decimal from (s)`, `divide (a) by (b)`, `length of (col)`, `first of (list)`, `item at (i) in (list)`, `value for (k) in (map)`, `keys of (map)`, `all ok from (list)`, `col contains x`.
+
+```clarity
+public to lookup order text for (raw id: Text) returning Text or fails with Order Error {
+    id = parse whole from (raw id) or fail with Order Error.invalid id(raw id)
+    order = find order (id) or fail
+    succeed with "order#{order.id}: {order.item} ({order.total cents} cents)"
+}
+```
 
 ---
 
-## 4. Verification Workflow for Agents
+## 3. Deep Pattern Matching (`check`, `when`, `or`, `where`)
 
-```bash
-# 1. Full end-to-end static type check: Clarity front-end + borrow-proof + cached host type checks
-#    (tsc --noEmit --strict, go build/vet, cargo check), with errors mapped back to .clarity lines!
-cargo run -- check <project-dir> --target <ts|go|rust|all>
+`check` supports arbitrarily nested patterns across `Result`, `optional`, `choice`, `record`, `List`, and literals (`Whole`, `Decimal`, `Text`, `Boolean`), plus `or`-patterns and `where` guards:
 
-# Optional fast front-end-only check (skips tsc/go/cargo):
-cargo run -- check <project-dir> --target <ts|go|rust|all> --clarity-only
+```clarity
+// Flat nested Result + Choice matching
+check lookup order text for (order id) {
+    when ok(body) { return ask ctx to text(body, 200) }
+    when error(invalid id(raw)) { return ask ctx to text("Invalid order id: {raw}", 400) }
+    when error(not found(id)) { return ask ctx to text("Order {id} not found", 404) }
+}
 
-# 2. Transpile to target project (add --verify to also run host type checks)
-cargo run -- build <project-dir> --target <target> --out /tmp/clarity-out
+// Or-patterns + `where` guards (Maranget exhaustiveness requires unguarded coverage)
+check discount {
+    when none or percentage(0) or fixed(0) { succeed with amount }
+    when percentage(percent) where percent is below 0 or percent is above 100 {
+        fail with Billing Error.invalid discount("Percentage must be between 0 and 100")
+    }
+    when percentage(percent) {
+        saved = (amount * percent) / 100
+        succeed with amount - saved
+    }
+    when fixed(cents) where cents is below 0 {
+        fail with Billing Error.invalid discount("Fixed discount cannot be negative")
+    }
+    when fixed(cents) where cents is above amount { succeed with 0 }
+    when fixed(cents) { succeed with amount - cents }
+}
 
-# 3. Run the full compiler + 3-target parity + host check + live HTTP server test suites
-cargo test -- --nocapture && cargo clippy --all-targets -- -D warnings
+// Deep Record + List destructuring (`[]` + `[first, then rest]` is exhaustive)
+check items {
+    when [] { print("No items") }
+    when [Line Item { title, quantity: 1 }] { print("Single: {title}") }
+    when [first, then rest] { print("Head: {first.title}, +{length of (rest)} more") }
+}
 ```
+
+- Omit payload bindings when unused (`when invalid id { return 400 }`, `when error { ... }`).
+- Use `when anything else { ... }` for a catch-all arm.
+- Value-binding check: `first title = check first of (items) { when some(Line Item { title }) { title } when none { "Unknown" } }`.
+- Missing nested cases report **`E310`** with the concrete missing witness; dead arms report **`E311`**.
+
+---
+
+## 4. Classes, Receiver Calls, Callbacks & Dependency Injection
+
+- Use `marked with Decorator(...)` on classes, `needs field: Type using Decorator(...)` for injected dependencies, `handling Decorator(...)` on methods, and `param: Type from Decorator(...)` on parameters.
+- Call methods with `ask <receiver> to <method> [then <method>...]` or `tell <receiver> to <method> [then <method>...]`.
+- Attach trailing callback blocks with `with (p1, p2) { ... }` or zero-arg `do { ... }`:
+
+```clarity
+tell app to get("/orders/:id") with (req, response) {
+    order id: Text = req.params.id
+    check lookup order text for (order id) {
+        when ok(body) { tell response to status(200) then send(body) }
+        when error(err) {
+            tell response to status(status for error (err)) then send(message for error (err))
+        }
+    }
+}
+
+tell app to listen(port) do {
+    print("Express server listening on http://127.0.0.1:{port}")
+}
+```
+
+---
+
+## 5. Lazy Async Streams (`stream to`, `emit`, `wait for each`)
+
+`stream to` creates a **cold, pull-for-pull lazy** async stream (`Stream of T`) across TypeScript (`async function*`), Go (`clarityrt.Stream[T]`), and Rust (`clarity_runtime::Stream<T>`, zero deps, `#![forbid(unsafe_code)]`). Producer code never executes before the first pull or after an early `break`.
+
+```clarity
+async to format label (tag: Text) numbered (num: Whole) returning Text {
+    return "{tag}#{num}"
+}
+
+stream to order steps for (order id: Whole) emitting Text {
+    header = wait for format label ("order") numbered (order id)
+    emit "{header}:received"
+    emit "{header}:shipped"
+}
+
+async to main {
+    wait for each step in order steps for (42) {
+        print(step)
+    }
+}
+```
+
+Static checks: `E319` (`wait for` / `wait for each` outside `async to` / `stream to`), `E320` (`emit` outside `stream to` or inside a lambda), `E321` (`return <value>` or `or return` inside `stream to`), `E317` (`Stream of T` is single-use and cannot be iterated twice).
+
+---
+
+## 6. Imports, Dependencies & Multi-Target Interop
+
+Put package versions in `clarity.toml` (`[dependencies.ts]`, `[dev-dependencies.ts]`, `[dependencies.go]`, `[dependencies.rust]`) or native `package.json`, `go.mod`, and `Cargo.toml` (`clarity.toml` takes precedence).
+
+```clarity
+from "./pricing" use { Line Item, calculate subtotal }
+from typescript "hono" use { Hono }
+from typescript "express" use default as express
+from go "github.com/go-chi/chi/v5" as chi
+from rust "tiny_http" as tiny http
+```
+
+For cross-target libraries, declare matching typed bindings and branch inline with `for target`:
+```clarity
+from rust "std" {
+    method strip prefix (borrowed prefix: Text) from (borrowed self: Text) returning optional Text as "strip_prefix"
+}
+
+to extract host from (raw: Text) returning Text or fails with Text {
+    url = parse url from (raw) or fail
+    for target {
+        on typescript, go {
+            host = hostname of (url)
+            if host is empty { fail with "URL has no host" }
+            succeed with host
+        }
+        on rust {
+            host = host text of (url) or fail with "URL has no host"
+            succeed with host
+        }
+    }
+}
+```
+
+---
+
+## 7. Safety Diagnostics Cheat Sheet
+
+| Code | Meaning |
+|---|---|
+| `E101` / `E110` | Lexer / parser transfer diagnostics (guides JS/TS/Rust symbols to plain English) |
+| `E302` | Invalid Map key type (only `Text`, `Whole`, `Boolean`) |
+| `E305` | Mutating an immutable binding (declare with `mutable` and update via `set`/`add`/`increase`/`append`/`remove`) |
+| `E307` | Mismatched mixfix call phrase or invalid/duplicate/missing named argument |
+| `E309` | Invalid pattern or inconsistent bindings across `or`-pattern branches |
+| `E310` | Non-exhaustive `check` (prints the exact missing nested witness) |
+| `E311` | Unreachable `when` arm (already covered by earlier unguarded arms) |
+| `E312` | Missing `return` on a code path |
+| `E313` | `or fail` used outside an action returning `T or fails with E` or stream emitting `T or fails with E` |
+| `E316` | Mutating a captured outer `mutable` variable inside a lambda |
+| `E317` | Reusing a moved single-use external handle or `Stream of T` |
+| `E318` | Mutating a `List` or `Map` while iterating over it |
+| `E319` | `wait for` / `wait for each` outside `async to` / `stream to` |
+| `E320` / `E321` | `emit` outside `stream to`, or returning a value inside `stream to` |
+| `E401` / `E402` | Missing target binding / conflicting cross-target binding signature |
+| `E501` | Host type-checker error (`tsc`, `go build`/`go vet`, `cargo check`) mapped back to `.clarity` line |

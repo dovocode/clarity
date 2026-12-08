@@ -1,42 +1,36 @@
-module server
+from "./orders" use { lookup order text, status for error, message for error }
 
-import from "./orders" {
-    lookup_order_text,
-    status_for_error,
-    message_for_error,
-}
+from go "net/http" as http
+from go "io" as io
+from go "github.com/go-chi/chi/v5" as chi
 
-use go "net/http" as http
-use go "io" as io
-use go "github.com/go-chi/chi/v5" as chi
+public to create router {
+    router = ask chi to NewRouter()
 
-public define function create_router() {
-    let router = chi.NewRouter()
+    tell router to Get("/health") with (w, _req) {
+        tell w to WriteHeader(200)
+        ignore ask io to WriteString(w, "ok")
+    }
 
-    router.Get("/health", (w, _req) => {
-        w.WriteHeader(200)
-        let _n = io.WriteString(w, "ok")
-    })
-
-    router.Get("/orders/\{id\}", (w, req) => {
-        let raw_id = chi.URLParam(req, "id")
-        match lookup_order_text(raw_id) {
+    tell router to Get("/orders/{{id}}") with (w, req) {
+        raw id = ask chi to URLParam(req, "id")
+        check lookup order text for (raw id) {
             when ok(body) {
-                w.WriteHeader(200)
-                let _n = io.WriteString(w, body)
+                tell w to WriteHeader(200)
+                ignore ask io to WriteString(w, body)
             }
             when error(err) {
-                w.WriteHeader(status_for_error(err))
-                let _n = io.WriteString(w, message_for_error(err))
+                tell w to WriteHeader(status for error (err))
+                ignore ask io to WriteString(w, message for error (err))
             }
         }
-    })
+    }
 
     return router
 }
 
-public define function start_server(addr: Text) returning Nothing or fails with Text {
-    let router = create_router()
+public to start server on (addr: Text) returning Nothing or fails with Text {
+    router = create router()
     print("Go chi server listening on http://{addr}")
-    return http.ListenAndServe(addr, router)
+    return ask http to ListenAndServe(addr, router)
 }

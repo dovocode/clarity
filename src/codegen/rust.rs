@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use crate::ast::{BinaryOp, ExternalCallableKind, StateCheckKind, Target, UnaryOp};
 use crate::codegen::{
-    GeneratedFile, GeneratedProject, escape_string_literal, format_float, to_pascal_case,
+    GeneratedFile, GeneratedProject, escape_string_literal, expand_or_patterns, format_float,
+    stmts_always_return, to_pascal_case,
 };
 use crate::diagnostics::Span;
 use crate::types::*;
@@ -34,6 +35,8 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             is_entry,
             use_counts: HashMap::new(),
             loop_depth: 0,
+            tmp_counter: 0,
+            let_match_slot: None,
             out: String::new(),
             line_spans: BTreeMap::new(),
         };
@@ -176,26 +179,75 @@ pub fn combine<T, E>(items: Vec<Result<T, E>>) -> Result<Vec<T>, E> {
     items.into_iter().collect()
 }
 
+pub struct StreamSender<T> {
+    tx: std::sync::mpsc::SyncSender<T>,
+    pull: std::sync::mpsc::Receiver<()>,
+}
+
+impl<T> StreamSender<T> {
+    pub fn emit(&self, value: T) -> bool {
+        if self.tx.send(value).is_err() {
+            return false;
+        }
+        self.pull.recv().is_ok()
+    }
+}
+
+enum StreamState<T> {
+    Pending(Box<dyn FnOnce(StreamSender<T>) + Send + 'static>),
+    Running {
+        rx: std::sync::mpsc::Receiver<T>,
+        pull: std::sync::mpsc::SyncSender<()>,
+    },
+    Done,
+}
+
 pub struct Stream<T> {
-    rx: std::sync::mpsc::Receiver<T>,
+    state: StreamState<T>,
 }
 
 impl<T: Send + 'static> Stream<T> {
     pub fn spawn<F>(f: F) -> Self
     where
-        F: FnOnce(std::sync::mpsc::SyncSender<T>) + Send + 'static,
+        F: FnOnce(StreamSender<T>) + Send + 'static,
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
-        std::thread::spawn(move || f(tx));
-        Self { rx }
+        Self {
+            state: StreamState::Pending(Box::new(f)),
+        }
     }
 }
 
-impl<T> Iterator for Stream<T> {
+impl<T: Send + 'static> Iterator for Stream<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.rx.recv().ok()
+        let state = std::mem::replace(&mut self.state, StreamState::Done);
+        let (rx, pull) = match state {
+            StreamState::Pending(f) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let (pull_tx, pull_rx) = std::sync::mpsc::sync_channel(0);
+                let sender = StreamSender { tx, pull: pull_rx };
+                std::thread::spawn(move || f(sender));
+                (rx, pull_tx)
+            }
+            StreamState::Running { rx, pull } => {
+                if pull.send(()).is_err() {
+                    return None;
+                }
+                (rx, pull)
+            }
+            StreamState::Done => return None,
+        };
+        match rx.recv() {
+            Ok(item) => {
+                self.state = StreamState::Running { rx, pull };
+                Some(item)
+            }
+            Err(_) => {
+                self.state = StreamState::Done;
+                None
+            }
+        }
     }
 }
 "#;
@@ -207,11 +259,20 @@ struct RustModuleEmitter<'a> {
     /// Remaining read count per local variable in the current function for last-use move optimization.
     use_counts: HashMap<String, usize>,
     loop_depth: usize,
+    tmp_counter: usize,
+    /// Active `(var_name, slot_ident)` when emitting a `LetMatch` block.
+    let_match_slot: Option<(String, String)>,
     out: String,
     line_spans: BTreeMap<usize, Span>,
 }
 
 impl<'a> RustModuleEmitter<'a> {
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let id = self.tmp_counter;
+        self.tmp_counter += 1;
+        format!("__{}_{}", prefix, id)
+    }
+
     fn mark_span(&mut self, span: Span) {
         let line = self.out.bytes().filter(|&b| b == b'\n').count() + 1;
         self.line_spans.entry(line).or_insert(span);
@@ -280,7 +341,7 @@ impl<'a> RustModuleEmitter<'a> {
                 self.out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
             }
             self.out
-                .push_str(&format!("{}struct {} {{\n", vis, rs_ident(&rec.name)));
+                .push_str(&format!("{}struct {} {{\n", vis, to_pascal_case(&rec.name)));
             for (fname, fty) in &rec.fields {
                 self.out.push_str(&format!(
                     "    pub {}: {},\n",
@@ -303,7 +364,7 @@ impl<'a> RustModuleEmitter<'a> {
                 self.out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
             }
             self.out
-                .push_str(&format!("{}enum {} {{\n", vis, rs_ident(&ch.name)));
+                .push_str(&format!("{}enum {} {{\n", vis, to_pascal_case(&ch.name)));
             for var in &ch.variants {
                 let vname = to_pascal_case(&var.name);
                 if var.fields.is_empty() {
@@ -410,12 +471,19 @@ impl<'a> RustModuleEmitter<'a> {
                     format!("{}({})", binding.target_symbol, arg_names.join(", "))
                 }
                 ExternalCallableKind::Method => {
-                    let recv = &arg_names[0];
-                    let rest = &arg_names[1..];
+                    let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
+                    let recv = &arg_names[idx];
+                    let rest: Vec<&str> = arg_names
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .map(|(_, a)| a.as_str())
+                        .collect();
                     format!("{}.{}({})", recv, binding.target_symbol, rest.join(", "))
                 }
                 ExternalCallableKind::Property => {
-                    let recv = &arg_names[0];
+                    let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
+                    let recv = &arg_names[idx];
                     format!("{}.{}", recv, binding.target_symbol)
                 }
             };
@@ -490,11 +558,12 @@ impl<'a> RustModuleEmitter<'a> {
     }
 
     fn qualified_type_path(&self, module_id: usize, name: &str) -> String {
+        let tname = to_pascal_case(name);
         if module_id == self.module.id {
-            rs_ident(name)
+            tname
         } else {
             let m = &self.program.modules[module_id];
-            format!("crate::{}::{}", rs_ident(&m.name), rs_ident(name))
+            format!("crate::{}::{}", rs_ident(&m.name), tname)
         }
     }
 
@@ -539,10 +608,94 @@ impl<'a> RustModuleEmitter<'a> {
                     ));
                 }
             }
+            CheckedStmtKind::LetMatch {
+                name,
+                mutable,
+                ty,
+                match_stmt,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let slot = self.fresh_tmp("slot");
+                let ty_ann = if matches!(ty, Type::Host { .. }) {
+                    String::new()
+                } else {
+                    format!(": {}", self.rs_type(ty))
+                };
+                let slot_ty = if matches!(ty, Type::Host { .. }) {
+                    "Option<_>".to_string()
+                } else {
+                    format!("Option<{}>", self.rs_type(ty))
+                };
+                self.out.push_str(&format!(
+                    "{}let {}{}{} = {{\n{}    let mut {}: {} = None;\n",
+                    pad,
+                    mut_kw,
+                    rs_ident(name),
+                    ty_ann,
+                    pad,
+                    slot,
+                    slot_ty
+                ));
+                let prev_slot = self.let_match_slot.replace((name.clone(), slot.clone()));
+                self.emit_stmt(match_stmt, indent + 1);
+                self.let_match_slot = prev_slot;
+                self.out.push_str(&format!(
+                    "{}    {}.expect(\"clarity: exhaustive check\")\n{}}};\n",
+                    pad, slot, pad
+                ));
+            }
+            CheckedStmtKind::LetOrReturn {
+                name,
+                mutable,
+                ty,
+                expr,
+                fallback,
+                is_option,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let raw = self.emit_expr(expr);
+                let fb = self.emit_expr(fallback);
+                let ty_ann = if matches!(ty, Type::Host { .. }) {
+                    String::new()
+                } else {
+                    format!(": {}", self.rs_type(ty))
+                };
+                let (ok_pat, err_pat) = if *is_option {
+                    ("Some(__v)", "None")
+                } else {
+                    ("Ok(__v)", "Err(_)")
+                };
+                self.out.push_str(&format!(
+                    "{}let {}{}{} = match {} {{\n{}    {} => __v,\n{}    {} => return {},\n{}}};\n",
+                    pad,
+                    mut_kw,
+                    rs_ident(name),
+                    ty_ann,
+                    raw,
+                    pad,
+                    ok_pat,
+                    pad,
+                    err_pat,
+                    fb,
+                    pad
+                ));
+            }
+            CheckedStmtKind::TargetBlock(map) => {
+                if let Some(stmts) = map.get(&Target::Rust) {
+                    self.emit_stmts(stmts, indent);
+                }
+            }
             CheckedStmtKind::Set { name, value } => {
                 let val = self.emit_expr(value);
-                self.out
-                    .push_str(&format!("{}{} = {};\n", pad, rs_ident(name), val));
+                if let Some((ref target_name, ref slot)) = self.let_match_slot
+                    && target_name == name
+                {
+                    self.out
+                        .push_str(&format!("{}{} = Some({});\n", pad, slot, val));
+                } else {
+                    self.out
+                        .push_str(&format!("{}{} = {};\n", pad, rs_ident(name), val));
+                }
             }
             CheckedStmtKind::Append { value, target, .. } => {
                 let val = self.emit_expr(value);
@@ -654,105 +807,41 @@ impl<'a> RustModuleEmitter<'a> {
                 self.loop_depth -= 1;
                 self.out.push_str(&format!("{}}}\n", pad));
             }
-            CheckedStmtKind::MatchChoice {
-                subject,
-                module_id,
-                choice_name,
-                arms,
-            } => {
+            CheckedStmtKind::Match { subject, arms } => {
                 let subj = self.emit_expr(subject);
-                let enum_path = self.qualified_type_path(*module_id, choice_name);
-                self.out.push_str(&format!("{}match {} {{\n", pad, subj));
+                let tmp = self.fresh_tmp("match");
+                let matched = self.fresh_tmp("matched");
+                self.out
+                    .push_str(&format!("{}let {} = {};\n", pad, tmp, subj));
+                self.out
+                    .push_str(&format!("{}let mut {} = false;\n", pad, matched));
+                let tmp_ref = format!("(&{})", tmp);
                 for arm in arms {
-                    if let Some(vname) = &arm.variant_name {
-                        let pv = to_pascal_case(vname);
-                        if arm.bindings.is_empty() {
-                            self.out
-                                .push_str(&format!("{}    {}::{} => {{\n", pad, enum_path, pv));
-                        } else {
-                            let bs = arm
-                                .bindings
-                                .iter()
-                                .map(|(local, field, _)| {
-                                    let lf = rs_ident(local);
-                                    let ff = rs_ident(field);
-                                    if lf == ff {
-                                        ff
-                                    } else {
-                                        format!("{}: {}", ff, lf)
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            self.out.push_str(&format!(
-                                "{}    {}::{} {{ {} }} => {{\n",
-                                pad, enum_path, pv, bs
-                            ));
-                        }
-                        self.emit_stmts(&arm.body, indent + 2);
-                        self.out.push_str(&format!("{}    }}\n", pad));
-                    } else {
-                        self.out.push_str(&format!("{}    _ => {{\n", pad));
-                        self.emit_stmts(&arm.body, indent + 2);
-                        self.out.push_str(&format!("{}    }}\n", pad));
+                    for pat in expand_or_patterns(&arm.pattern) {
+                        self.out
+                            .push_str(&format!("{}if !{} {{\n", pad, matched));
+                        self.emit_rs_pattern_step(
+                            &pat,
+                            &tmp_ref,
+                            &matched,
+                            arm.guard.as_ref(),
+                            &arm.body,
+                            indent + 1,
+                        );
+                        self.out.push_str(&format!("{}}}\n", pad));
                     }
                 }
-                self.out.push_str(&format!("{}}}\n", pad));
-            }
-            CheckedStmtKind::MatchOptional {
-                subject,
-                some_arm,
-                none_arm,
-                wildcard_arm,
-                ..
-            } => {
-                let subj = self.emit_expr(subject);
-                self.out.push_str(&format!("{}match {} {{\n", pad, subj));
-                if let Some((b, body)) = some_arm {
-                    self.out
-                        .push_str(&format!("{}    Some({}) => {{\n", pad, rs_ident(b)));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
+                let all_return = !arms.is_empty() && arms.iter().all(|a| stmts_always_return(&a.body));
+                self.out.push_str(&format!(
+                    "{}if !{} {{\n{}    unreachable!(\"clarity: exhaustive check\");\n{}}}\n",
+                    pad, matched, pad, pad
+                ));
+                if all_return {
+                    self.out.push_str(&format!(
+                        "{}unreachable!(\"clarity: exhaustive check\");\n",
+                        pad
+                    ));
                 }
-                if let Some(body) = none_arm {
-                    self.out.push_str(&format!("{}    None => {{\n", pad));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
-                }
-                if let Some(body) = wildcard_arm {
-                    self.out.push_str(&format!("{}    _ => {{\n", pad));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
-                }
-                self.out.push_str(&format!("{}}}\n", pad));
-            }
-            CheckedStmtKind::MatchResult {
-                subject,
-                ok_arm,
-                err_arm,
-                wildcard_arm,
-                ..
-            } => {
-                let subj = self.emit_expr(subject);
-                self.out.push_str(&format!("{}match {} {{\n", pad, subj));
-                if let Some((b, body)) = ok_arm {
-                    self.out
-                        .push_str(&format!("{}    Ok({}) => {{\n", pad, rs_ident(b)));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
-                }
-                if let Some((b, body)) = err_arm {
-                    self.out
-                        .push_str(&format!("{}    Err({}) => {{\n", pad, rs_ident(b)));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
-                }
-                if let Some(body) = wildcard_arm {
-                    self.out.push_str(&format!("{}    _ => {{\n", pad));
-                    self.emit_stmts(body, indent + 2);
-                    self.out.push_str(&format!("{}    }}\n", pad));
-                }
-                self.out.push_str(&format!("{}}}\n", pad));
             }
             CheckedStmtKind::Return(opt_expr) => {
                 if let Some(e) = opt_expr {
@@ -765,14 +854,14 @@ impl<'a> RustModuleEmitter<'a> {
             CheckedStmtKind::Yield(e) => {
                 let val = self.emit_expr(e);
                 self.out.push_str(&format!(
-                    "{}if __tx.send({}).is_err() {{\n{}    return;\n{}}}\n",
+                    "{}if !__tx.emit({}) {{\n{}    return;\n{}}}\n",
                     pad, val, pad, pad
                 ));
             }
             CheckedStmtKind::YieldAll(e) => {
                 let val = self.emit_expr(e);
                 self.out.push_str(&format!(
-                    "{}for __v in {} {{\n{}    if __tx.send(__v).is_err() {{\n{}        return;\n{}    }}\n{}}}\n",
+                    "{}for __v in {} {{\n{}    if !__tx.emit(__v) {{\n{}        return;\n{}    }}\n{}}}\n",
                     pad, val, pad, pad, pad, pad
                 ));
             }
@@ -782,9 +871,250 @@ impl<'a> RustModuleEmitter<'a> {
             CheckedStmtKind::Skip => {
                 self.out.push_str(&format!("{}continue;\n", pad));
             }
+            CheckedStmtKind::Discard(e) => {
+                let val = self.emit_expr(e);
+                self.out.push_str(&format!("{}let _ = {};\n", pad, val));
+            }
             CheckedStmtKind::Expr(e) => {
                 let val = self.emit_expr(e);
                 self.out.push_str(&format!("{}{};\n", pad, val));
+            }
+        }
+    }
+
+    fn emit_rs_pattern_step(
+        &mut self,
+        pat: &CheckedPattern,
+        target_ref: &str,
+        matched: &str,
+        guard: Option<&CheckedExpr>,
+        body: &[CheckedStmt],
+        indent: usize,
+    ) {
+        let queue = vec![(pat.clone(), target_ref.to_string())];
+        self.emit_rs_pattern_queue(&queue, matched, guard, body, indent);
+    }
+
+    fn emit_rs_pattern_queue(
+        &mut self,
+        queue: &[(CheckedPattern, String)],
+        matched: &str,
+        guard: Option<&CheckedExpr>,
+        body: &[CheckedStmt],
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let Some(((pat, target_ref), rest)) = queue.split_first() else {
+            if let Some(g) = guard {
+                let g_expr = self.emit_expr(g);
+                self.out.push_str(&format!("{}if {} {{\n", pad, g_expr));
+                self.out
+                    .push_str(&format!("{}    {} = true;\n", pad, matched));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            } else {
+                self.out.push_str(&format!("{}{} = true;\n", pad, matched));
+                self.emit_stmts(body, indent);
+            }
+            return;
+        };
+
+        match pat {
+            CheckedPattern::Wildcard => {
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent);
+            }
+            CheckedPattern::Bind { name, ty } => {
+                if name != "_" {
+                    let rhs = if ty.is_copy_in_rust() {
+                        format!("*({})", target_ref)
+                    } else {
+                        format!("({}).clone()", target_ref)
+                    };
+                    self.out
+                        .push_str(&format!("{}let {} = {};\n", pad, rs_ident(name), rhs));
+                }
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent);
+            }
+            CheckedPattern::IntLit(v) => {
+                self.out
+                    .push_str(&format!("{}if *({}) == {}i64 {{\n", pad, target_ref, v));
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::DecimalLit(v) => {
+                self.out.push_str(&format!(
+                    "{}if *({}) == {}f64 {{\n",
+                    pad,
+                    target_ref,
+                    format_float(*v)
+                ));
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::BoolLit(b) => {
+                self.out.push_str(&format!(
+                    "{}if *({}) == {} {{\n",
+                    pad,
+                    target_ref,
+                    if *b { "true" } else { "false" }
+                ));
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::StringLit(s) => {
+                self.out.push_str(&format!(
+                    "{}if ({}).as_str() == {} {{\n",
+                    pad,
+                    target_ref,
+                    escape_string_literal(s)
+                ));
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::None => {
+                self.out
+                    .push_str(&format!("{}if ({}).is_none() {{\n", pad, target_ref));
+                self.emit_rs_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Some(inner) => {
+                let pv = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}if let Some(ref {}) = *({}) {{\n",
+                    pad, pv, target_ref
+                ));
+                let mut next_q = vec![((**inner).clone(), pv)];
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Ok(inner) => {
+                let pv = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}if let Ok(ref {}) = *({}) {{\n",
+                    pad, pv, target_ref
+                ));
+                let mut next_q = vec![((**inner).clone(), pv)];
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Error(inner) => {
+                let pv = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}if let Err(ref {}) = *({}) {{\n",
+                    pad, pv, target_ref
+                ));
+                let mut next_q = vec![((**inner).clone(), pv)];
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Variant {
+                module_id,
+                choice_name,
+                variant_name,
+                fields,
+            } => {
+                let enum_path = self.qualified_type_path(*module_id, choice_name);
+                let pv_name = to_pascal_case(variant_name);
+                let mut next_q = Vec::with_capacity(fields.len() + rest.len());
+                if fields.is_empty() {
+                    self.out.push_str(&format!(
+                        "{}if let {}::{} = *({}) {{\n",
+                        pad, enum_path, pv_name, target_ref
+                    ));
+                } else {
+                    let mut bindings = Vec::new();
+                    for (fname, _, fpat) in fields {
+                        if matches!(fpat, CheckedPattern::Wildcard) {
+                            continue;
+                        }
+                        let fv = self.fresh_tmp("p");
+                        bindings.push(format!("{}: ref {}", rs_ident(fname), fv));
+                        next_q.push((fpat.clone(), fv));
+                    }
+                    let field_pat = if bindings.is_empty() {
+                        "..".to_string()
+                    } else if bindings.len() < fields.len() {
+                        format!("{}, ..", bindings.join(", "))
+                    } else {
+                        bindings.join(", ")
+                    };
+                    self.out.push_str(&format!(
+                        "{}if let {}::{} {{ {} }} = *({}) {{\n",
+                        pad, enum_path, pv_name, field_pat, target_ref
+                    ));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Record { fields, .. } => {
+                let mut next_q = Vec::with_capacity(fields.len() + rest.len());
+                for (fname, _, fpat) in fields {
+                    if matches!(fpat, CheckedPattern::Wildcard) {
+                        continue;
+                    }
+                    let fv = self.fresh_tmp("p");
+                    self.out.push_str(&format!(
+                        "{}let {} = &({}).{};\n",
+                        pad,
+                        fv,
+                        target_ref,
+                        rs_ident(fname)
+                    ));
+                    next_q.push((fpat.clone(), fv));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent);
+            }
+            CheckedPattern::List {
+                elements,
+                rest: rest_bind,
+                ..
+            } => {
+                let cmp = if rest_bind.is_some() { ">=" } else { "==" };
+                self.out.push_str(&format!(
+                    "{}if ({}).len() {} {} {{\n",
+                    pad,
+                    target_ref,
+                    cmp,
+                    elements.len()
+                ));
+                let mut next_q = Vec::with_capacity(elements.len() + rest.len());
+                for (i, epat) in elements.iter().enumerate() {
+                    if matches!(epat, CheckedPattern::Wildcard) {
+                        continue;
+                    }
+                    let ev = self.fresh_tmp("p");
+                    self.out.push_str(&format!(
+                        "{}    let {} = &({})[{}];\n",
+                        pad, ev, target_ref, i
+                    ));
+                    next_q.push((epat.clone(), ev));
+                }
+                if let Some(rname) = rest_bind
+                    && rname != "_"
+                {
+                    self.out.push_str(&format!(
+                        "{}    let {} = ({})[{}..].to_vec();\n",
+                        pad,
+                        rs_ident(rname),
+                        target_ref,
+                        elements.len()
+                    ));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Or(alts) => {
+                for alt in alts {
+                    let mut next_q = vec![(alt.clone(), target_ref.clone())];
+                    next_q.extend_from_slice(rest);
+                    self.emit_rs_pattern_queue(&next_q, matched, guard, body, indent);
+                }
             }
         }
     }
@@ -1213,7 +1543,7 @@ impl<'a> RustModuleEmitter<'a> {
                 };
                 if *in_generator {
                     format!(
-                        "(match {} {{ Ok(__v) => __v, Err(__e) => {{ let _ = __tx.send(Err(__e)); return; }} }})",
+                        "(match {} {{ Ok(__v) => __v, Err(__e) => {{ let _ = __tx.emit(Err(__e)); return; }} }})",
                         inner_expr
                     )
                 } else {
@@ -1265,7 +1595,20 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
         match &stmt.kind {
             CheckedStmtKind::Let { value, .. }
             | CheckedStmtKind::Set { value, .. }
+            | CheckedStmtKind::Discard(value)
             | CheckedStmtKind::Expr(value) => count_var_uses_in_expr(value, counts),
+            CheckedStmtKind::LetMatch { match_stmt, .. } => {
+                count_var_uses_in_stmts(std::slice::from_ref(match_stmt.as_ref()), counts);
+            }
+            CheckedStmtKind::LetOrReturn { expr, fallback, .. } => {
+                count_var_uses_in_expr(expr, counts);
+                count_var_uses_in_expr(fallback, counts);
+            }
+            CheckedStmtKind::TargetBlock(map) => {
+                if let Some(stmts) = map.get(&Target::Rust) {
+                    count_var_uses_in_stmts(stmts, counts);
+                }
+            }
             CheckedStmtKind::Append { value, target, .. } => {
                 *counts.entry(target.clone()).or_insert(0) += 1;
                 count_var_uses_in_expr(value, counts);
@@ -1311,46 +1654,16 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
                 count_var_uses_in_expr(condition, counts);
                 count_var_uses_in_stmts(body, counts);
             }
-            CheckedStmtKind::MatchChoice { subject, arms, .. } => {
+            CheckedStmtKind::Match { subject, arms } => {
                 count_var_uses_in_expr(subject, counts);
                 for arm in arms {
-                    count_var_uses_in_stmts(&arm.body, counts);
-                }
-            }
-            CheckedStmtKind::MatchOptional {
-                subject,
-                some_arm,
-                none_arm,
-                wildcard_arm,
-                ..
-            } => {
-                count_var_uses_in_expr(subject, counts);
-                if let Some((_, b)) = some_arm {
-                    count_var_uses_in_stmts(b, counts);
-                }
-                if let Some(b) = none_arm {
-                    count_var_uses_in_stmts(b, counts);
-                }
-                if let Some(b) = wildcard_arm {
-                    count_var_uses_in_stmts(b, counts);
-                }
-            }
-            CheckedStmtKind::MatchResult {
-                subject,
-                ok_arm,
-                err_arm,
-                wildcard_arm,
-                ..
-            } => {
-                count_var_uses_in_expr(subject, counts);
-                if let Some((_, b)) = ok_arm {
-                    count_var_uses_in_stmts(b, counts);
-                }
-                if let Some((_, b)) = err_arm {
-                    count_var_uses_in_stmts(b, counts);
-                }
-                if let Some(b) = wildcard_arm {
-                    count_var_uses_in_stmts(b, counts);
+                    let alt_count = expand_or_patterns(&arm.pattern).len().max(1);
+                    for _ in 0..alt_count {
+                        if let Some(g) = &arm.guard {
+                            count_var_uses_in_expr(g, counts);
+                        }
+                        count_var_uses_in_stmts(&arm.body, counts);
+                    }
                 }
             }
             CheckedStmtKind::ForEachAwait { stream, body, .. } => {

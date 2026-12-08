@@ -88,24 +88,24 @@ impl fmt::Display for Type {
             Type::Text => write!(f, "Text"),
             Type::Whole => write!(f, "Whole"),
             Type::Decimal => write!(f, "Decimal"),
-            Type::Flag => write!(f, "Flag"),
+            Type::Flag => write!(f, "Boolean"),
             Type::Nothing => write!(f, "Nothing"),
             Type::ClassRef => write!(f, "ClassRef"),
             Type::Future(t) => write!(f, "Future of {}", t),
             Type::Stream(t) => write!(f, "Stream of {}", t),
             Type::List(t) => write!(f, "List of {}", t),
-            Type::Map(k, v) => write!(f, "Map from {} to {}", k, v),
-            Type::Optional(t) => write!(f, "Optional {}", t),
-            Type::Result(ok, err) => write!(f, "Result of {} or {}", ok, err),
+            Type::Map(k, v) => write!(f, "Map of {} to {}", k, v),
+            Type::Optional(t) => write!(f, "optional {}", t),
+            Type::Result(ok, err) => write!(f, "{} or fails with {}", ok, err),
             Type::Record { name, .. }
             | Type::Choice { name, .. }
             | Type::Class { name, .. }
-            | Type::External { name, .. } => write!(f, "{}", name),
+            | Type::External { name, .. } => write!(f, "{}", name.replace('_', " ")),
             Type::Host { target, go_type } => {
                 if let Some(gt) = go_type {
-                    write!(f, "Host<{}:{}>", target.as_str(), gt)
+                    write!(f, "Host({}:{})", target.as_str(), gt)
                 } else {
-                    write!(f, "Host<{}>", target.as_str())
+                    write!(f, "Host({})", target.as_str())
                 }
             }
             Type::Function { params, ret } => {
@@ -114,7 +114,7 @@ impl fmt::Display for Type {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(f, "function({}) returning {}", ps, ret)
+                write!(f, "action({}) returning {}", ps, ret)
             }
             Type::Unknown => write!(f, "<unknown>"),
         }
@@ -267,6 +267,7 @@ pub struct ExternalTargetBinding {
     pub kind: ExternalCallableKind,
     pub target_symbol: String,
     pub ts_import_style: TsImportStyle,
+    pub self_param_index: usize,
     pub borrowed_params: Vec<bool>,
     pub param_casts: Vec<Option<String>>,
     pub fallible_text: bool,
@@ -371,6 +372,21 @@ pub enum CheckedStmtKind {
         ty: Type,
         value: CheckedExpr,
     },
+    LetMatch {
+        name: String,
+        mutable: bool,
+        ty: Type,
+        match_stmt: Box<CheckedStmt>,
+    },
+    LetOrReturn {
+        name: String,
+        mutable: bool,
+        ty: Type,
+        expr: CheckedExpr,
+        fallback: CheckedExpr,
+        is_option: bool,
+    },
+    TargetBlock(HashMap<Target, Vec<CheckedStmt>>),
     Set {
         name: String,
         value: CheckedExpr,
@@ -428,41 +444,58 @@ pub enum CheckedStmtKind {
         condition: CheckedExpr,
         body: Vec<CheckedStmt>,
     },
-    MatchChoice {
+    Match {
         subject: CheckedExpr,
-        module_id: usize,
-        choice_name: String,
-        arms: Vec<CheckedChoiceArm>,
-    },
-    MatchOptional {
-        subject: CheckedExpr,
-        inner_ty: Type,
-        some_arm: Option<(String, Vec<CheckedStmt>)>,
-        none_arm: Option<Vec<CheckedStmt>>,
-        wildcard_arm: Option<Vec<CheckedStmt>>,
-    },
-    MatchResult {
-        subject: CheckedExpr,
-        ok_ty: Type,
-        err_ty: Type,
-        ok_arm: Option<(String, Vec<CheckedStmt>)>,
-        err_arm: Option<(String, Vec<CheckedStmt>)>,
-        wildcard_arm: Option<Vec<CheckedStmt>>,
+        arms: Vec<CheckedMatchArm>,
     },
     Return(Option<CheckedExpr>),
     Yield(CheckedExpr),
     YieldAll(CheckedExpr),
     Stop,
     Skip,
+    Discard(CheckedExpr),
     Expr(CheckedExpr),
 }
 
 #[derive(Debug, Clone)]
-pub struct CheckedChoiceArm {
-    /// `None` represents a wildcard (`otherwise`) arm.
-    pub variant_name: Option<String>,
-    pub bindings: Vec<(String, String, Type)>, // (local_var_name, variant_field_name, field_ty)
+pub struct CheckedMatchArm {
+    pub pattern: CheckedPattern,
+    pub guard: Option<CheckedExpr>,
     pub body: Vec<CheckedStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedPattern {
+    Wildcard,
+    Bind {
+        name: String,
+        ty: Type,
+    },
+    IntLit(i64),
+    DecimalLit(f64),
+    BoolLit(bool),
+    StringLit(String),
+    Ok(Box<CheckedPattern>),
+    Error(Box<CheckedPattern>),
+    Some(Box<CheckedPattern>),
+    None,
+    Variant {
+        module_id: usize,
+        choice_name: String,
+        variant_name: String,
+        fields: Vec<(String, Type, CheckedPattern)>,
+    },
+    Record {
+        module_id: usize,
+        record_name: String,
+        fields: Vec<(String, Type, CheckedPattern)>,
+    },
+    List {
+        elem_ty: Type,
+        elements: Vec<CheckedPattern>,
+        rest: Option<String>,
+    },
+    Or(Vec<CheckedPattern>),
 }
 
 #[derive(Debug, Clone)]

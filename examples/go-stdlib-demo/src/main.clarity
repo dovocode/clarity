@@ -1,25 +1,23 @@
-module main
-
-use go package "strings" {
-    function trim_space(s: Text) returning Text as "TrimSpace"
-    function to_upper(s: Text) returning Text as "ToUpper"
+from go "strings" {
+    to trim space from (s: Text) returning Text as "TrimSpace"
+    to uppercase (s: Text) returning Text as "ToUpper"
 }
 
-use go package "net/url" {
-    function query_escape(s: Text) returning Text as "QueryEscape"
+from go "net/url" {
+    to query escape (s: Text) returning Text as "QueryEscape"
 }
 
-define function format_tag(raw: Text) returning Text or fails with Text {
-    let cleaned = trim_space(raw)
-    if length of cleaned is 0 {
-        return error("Tag cannot be blank")
+to format tag (raw: Text) returning Text or fails with Text {
+    cleaned = trim space from (raw)
+    if cleaned is empty {
+        fail with "Tag cannot be blank"
     }
-    return ok(query_escape(to_upper(cleaned)))
+    succeed with query escape (uppercase (cleaned))
 }
 
-define function main() {
-    let result = format_tag("  clarity lang  ")
-        then transform (tag) => "Tag: {tag}"
+to main {
+    result = format tag ("  clarity lang  ")
+        then transform with (tag) { "Tag: {tag}" }
         or default "Invalid tag"
     print(result)
 }

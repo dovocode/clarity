@@ -39,7 +39,7 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "Clarity compiler (transpiles plain-English Clarity to TypeScript, Go, and Rust)\n\n\
+        "Clarity compiler (transpiles Clarity to TypeScript, Go, and Rust)\n\n\
 USAGE:\n  \
   clarity init <dir>\n  \
   clarity check <path> [--target ts|go|rust|all] [--clarity-only]\n  \
@@ -95,18 +95,16 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     fs::write(dir.join("clarity.toml"), manifest)
         .map_err(|e| format!("Failed to write clarity.toml: {}", e))?;
 
-    let starter = r#"module main
-
-define function greet(name: Text) returning Text or fails with Text {
-    if length of name is 0 {
-        return error("Name cannot be empty")
+    let starter = r#"to greet (name: Text) returning Text or fails with Text {
+    if name is empty {
+        fail with "Name cannot be empty"
     }
-    return ok("Hello, {name}!")
+    succeed with "Hello, {name}!"
 }
 
-define function main() {
-    let message = greet("Clarity")
-        then transform (text) => text joined with " Welcome aboard."
+to main {
+    message = greet ("Clarity")
+        then transform with (text) { text + " Welcome aboard." }
         or default "Hello, friend!"
     print(message)
 }

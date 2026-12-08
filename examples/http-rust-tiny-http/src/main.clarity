@@ -1,20 +1,14 @@
-module main
+from "./server" use { serve requests }
 
-import from "./server" { serve_requests }
+from rust "std" as std
 
-use rust "std" as std
+to main {
+    addr = ask std.env to var("CLARITY_ADDR") or default "127.0.0.1:8082"
+    max raw = ask std.env to var("CLARITY_MAX_REQUESTS") or default "0"
+    max requests = parse whole from (max raw) or default 0
 
-define function main() {
-    let addr = std.env.var("CLARITY_ADDR") or default "127.0.0.1:8082"
-    let max_raw = std.env.var("CLARITY_MAX_REQUESTS") or default "0"
-    let max_requests = parse_whole(max_raw) or default 0
-
-    match serve_requests(addr, max_requests) {
-        when ok(count) {
-            print("Handled {count} request(s)")
-        }
-        when error(reason) {
-            print("Server error: {reason}")
-        }
+    check serve requests at (addr) up to (max requests) {
+        when ok(count) { print("Handled {count} request(s)") }
+        when error(reason) { print("Server error: {reason}") }
     }
 }

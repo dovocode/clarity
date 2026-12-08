@@ -1,68 +1,66 @@
-module pricing
-
-public define type LineItem {
+public record Line Item {
     title: Text
     cents: Whole
     quantity: Whole
 }
 
-public define choice Discount {
+public choice Discount {
     none
     percentage(percent: Whole)
     fixed(cents: Whole)
 }
 
-public define choice BillingError {
-    invalid_discount(reason: Text)
-    empty_order
+public choice Billing Error {
+    invalid discount(reason: Text)
+    empty order
 }
 
-public define function calculate_subtotal(items: List of LineItem) returning Whole or fails with BillingError {
-    if length of items is 0 {
-        return error(BillingError.empty_order)
+public to calculate subtotal of (items: List of Line Item) returning Whole or fails with Billing Error {
+    if items is empty {
+        fail with Billing Error.empty order
     }
-    let mutable total = 0
+    mutable total = 0
     for each item in items {
-        set total to total + (item.cents * item.quantity)
+        add item.cents * item.quantity to total
     }
-    return ok(total)
+    succeed with total
 }
 
-public define function apply_discount(amount: Whole, discount: Discount) returning Whole or fails with BillingError {
-    match discount {
-        when none {
-            return ok(amount)
+public to apply discount (discount: Discount) to (amount: Whole) returning Whole or fails with Billing Error {
+    check discount {
+        when none or percentage(0) or fixed(0) {
+            succeed with amount
+        }
+        when percentage(percent) where percent is below 0 or percent is above 100 {
+            fail with Billing Error.invalid discount("Percentage must be between 0 and 100")
         }
         when percentage(percent) {
-            if percent is less than 0 or percent is greater than 100 {
-                return error(BillingError.invalid_discount("Percentage must be between 0 and 100"))
-            }
-            let saved = (amount * percent) / 100
-            return ok(amount - saved)
+            saved = (amount * percent) / 100
+            succeed with amount - saved
+        }
+        when fixed(cents) where cents is below 0 {
+            fail with Billing Error.invalid discount("Fixed discount cannot be negative")
+        }
+        when fixed(cents) where cents is above amount {
+            succeed with 0
         }
         when fixed(cents) {
-            if cents is less than 0 {
-                return error(BillingError.invalid_discount("Fixed discount cannot be negative"))
-            }
-            if cents is greater than amount {
-                return ok(0)
-            }
-            return ok(amount - cents)
+            succeed with amount - cents
         }
     }
 }
 
-public define function apply_tax(amount: Whole) returning Whole {
-    let tax = (amount * 10) / 100
+public to apply tax to (amount: Whole) returning Whole {
+    tax = (amount * 10) / 100
     return amount + tax
 }
 
-public define function describe_error(err: BillingError) returning Text {
-    match err {
-        when invalid_discount(reason) {
+public to describe error (err: Billing Error) returning Text {
+    check err {
+        when invalid discount(reason) {
             return "Invalid discount: {reason}"
         }
-        when empty_order {
+        when empty order {
             return "Order has no items"
         }
     }

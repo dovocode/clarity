@@ -1,42 +1,35 @@
-module server
+from "./orders" use { lookup order text }
 
-import from "./orders" {
-    lookupOrderText,
-}
+from typescript "hono" use { Hono }
+from typescript "@hono/node-server" use { serve }
 
-use typescript "hono" { Hono }
-use typescript "@hono/node-server" { serve }
+public to create app {
+    app = new Hono()
 
-public define function createApp() {
-    let app = new Hono()
+    tell app to get("/health") with (ctx) {
+        return ask ctx to text("ok", 200)
+    }
 
-    app.get("/health", (ctx) => ctx.text("ok", 200))
-
-    app.get("/orders/:id", (ctx) => {
-        let orderId: Text = ctx.req.param("id")
-        let summary = lookupOrderText(rawId: orderId)
-        match summary {
+    tell app to get("/orders/:id") with (ctx) {
+        order id: Text = ask ctx.req to param("id")
+        check lookup order text for (order id) {
             when ok(body) {
-                return ctx.text(body, 200)
+                return ask ctx to text(body, 200)
             }
-            when error(err) {
-                match err {
-                    when invalidId(raw) {
-                        return ctx.text("Invalid order id: {raw}", 400)
-                    }
-                    when notFound(id) {
-                        return ctx.text("Order {id} not found", 404)
-                    }
-                }
+            when error(invalid id(raw)) {
+                return ask ctx to text("Invalid order id: {raw}", 400)
+            }
+            when error(not found(id)) {
+                return ask ctx to text("Order {id} not found", 404)
             }
         }
-    })
+    }
 
     return app
 }
 
-public define function startServer(port: Whole) {
-    let app = createApp()
-    serve({ fetch: app.fetch, port: port })
+public to start server on (port: Whole) {
+    app = create app()
+    serve({ fetch: app.fetch, port })
     print("Hono server listening on http://127.0.0.1:{port}")
 }

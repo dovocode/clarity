@@ -1,57 +1,42 @@
-module server
+from "./orders" use { lookup order text, status for error, message for error }
 
-import from "./orders" {
-    lookup_order_text,
-    status_for_error,
-    message_for_error,
+from rust "std" {
+    method strip prefix (borrowed prefix: Text) from (borrowed self: Text) returning optional Text as "strip_prefix"
 }
 
-use rust "std" {
-    method strip_prefix(borrowed self: Text, borrowed prefix: Text) returning Optional Text as "strip_prefix"
-}
+from rust "tiny_http" as tiny http
 
-use rust "tiny_http" as tiny_http
-
-public define type HttpReply {
+public record Http Reply {
     status: Whole
     body: Text
 }
 
-public define function route_url(url: Text) returning HttpReply {
+public to route url (url: Text) returning Http Reply {
     if url is "/health" {
-        return HttpReply { status: 200, body: "ok" }
+        return Http Reply { status: 200, body: "ok" }
     }
-    match strip_prefix(url, "/orders/") {
-        when some(raw_id) {
-            match lookup_order_text(raw_id) {
-                when ok(body) {
-                    return HttpReply { status: 200, body: body }
-                }
-                when error(err) {
-                    return HttpReply {
-                        status: status_for_error(err),
-                        body: message_for_error(err),
-                    }
-                }
-            }
+    raw id = strip prefix ("/orders/") from (url) or return Http Reply { status: 404, body: "Not found" }
+    check lookup order text for (raw id) {
+        when ok(body) {
+            return Http Reply { status: 200, body }
         }
-        when none {
-            return HttpReply { status: 404, body: "Not found" }
+        when error(err) {
+            return Http Reply { status: status for error (err), body: message for error (err) }
         }
     }
 }
 
-public define function serve_requests(addr: Text, max_requests: Whole) returning Whole or fails with Text {
-    let server = tiny_http.Server.http(addr) or fail
-    print("LISTENING http://{server.server_addr()}")
+public to serve requests at (addr: Text) up to (max requests: Whole) returning Whole or fails with Text {
+    server = ask tiny http.Server to http(addr) or fail
+    print("LISTENING http://{ask server to server_addr()}")
 
-    let mutable handled = 0
-    while max_requests is 0 or handled is less than max_requests {
-        let req = server.recv() or fail
-        let reply = route_url(req.url())
-        let resp = tiny_http.Response.from_string(reply.body).with_status_code(reply.status as "u16")
-        let _sent = req.respond(resp) or fail
-        set handled to handled + 1
+    mutable handled = 0
+    while max requests is 0 or handled is below max requests {
+        req = ask server to recv() or fail
+        reply = route url (ask req to url())
+        resp = ask tiny http.Response to from_string(reply.body) then with_status_code(reply.status as "u16")
+        ignore ask req to respond(resp) or fail
+        increase handled by 1
     }
-    return ok(handled)
+    succeed with handled
 }

@@ -26,42 +26,40 @@ fn assert_err_code(src: &str, targets: &[Target], expected_code: &str) {
 }
 
 #[test]
-fn parses_and_checks_english_neverthrow_railway() {
+fn parses_and_checks_plain_english_error_chain_and_coalesce() {
     let src = r#"
-module railway
-
-define choice AppError {
-    bad_number(raw: Text)
-    too_small(value: Whole)
+choice App Error {
+    bad number(raw: Text)
+    too small(value: Whole)
 }
 
-define function ensure_positive(n: Whole) returning Whole or fails with AppError {
+to ensure positive (n: Whole) returning Whole or fails with App Error {
     if n is at most 0 {
-        return error(AppError.too_small(n))
+        fail with App Error.too small(n)
     }
-    return ok(n)
+    succeed with n
 }
 
-define function format_err(e: AppError) returning Text {
-    match e {
-        when bad_number(raw) { return "bad:{raw}" }
-        when too_small(v) { return "small:{v}" }
+to format err (e: App Error) returning Text {
+    check e {
+        when bad number(raw) { return "bad:{raw}" }
+        when too small(v) { return "small:{v}" }
     }
 }
 
-define function run_pipeline(raw: Text) returning Text {
-    return parse_whole(raw)
-        on error transform (msg) => AppError.bad_number(msg)
-        then try ensure_positive
-        then transform (n) => "value={n * 2}"
-        on error transform format_err
-        on error recover (msg) => ok("recovered:{msg}")
+to run pipeline on (raw: Text) returning Text {
+    return parse whole from (raw)
+        then change error with (msg) { App Error.bad number(msg) }
+        then try via ensure positive
+        then transform with (n) { "value={n * 2}" }
+        then change error via format err
+        then recover with (msg) { ok("recovered:{msg}") }
         or default "fallback"
 }
 "#;
 
     let (_, checked) =
-        compile_source("railway", src, &Target::all()).expect("valid railway compiles");
+        compile_source("railway", src, &Target::all()).expect("valid error chain compiles");
 
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let ts_src = ts
@@ -85,6 +83,7 @@ define function run_pipeline(raw: Text) returning Text {
     assert!(runtime_ts.content.contains("export class Ok<T, E>"));
     assert!(runtime_ts.content.contains("export class Err<T, E>"));
     assert!(runtime_ts.content.contains("export function fromThrowable"));
+    assert!(runtime_ts.content.contains("export function clarityResolveDefault"));
 
     let pkg_json = ts
         .files
@@ -122,8 +121,8 @@ define function run_pipeline(raw: Text) returning Text {
 #[test]
 fn rejects_immutable_reassignment() {
     let src = r#"
-define function demo() returning Whole {
-    let total = 10
+to demo returning Whole {
+    total = 10
     set total to 20
     return total
 }
@@ -134,8 +133,8 @@ define function demo() returning Whole {
 #[test]
 fn rejects_immutable_list_append() {
     let src = r#"
-define function demo() {
-    let items = [1, 2]
+to demo {
+    items = [1, 2]
     append 3 to items
 }
 "#;
@@ -143,16 +142,16 @@ define function demo() {
 }
 
 #[test]
-fn rejects_non_exhaustive_choice_match() {
+fn rejects_non_exhaustive_choice_check() {
     let src = r#"
-define choice Status {
+choice Status {
     pending
     paid
     failed(reason: Text)
 }
 
-define function label(s: Status) returning Text {
-    match s {
+to label (s: Status) returning Text {
+    check s {
         when pending { return "pending" }
         when paid { return "paid" }
     }
@@ -162,10 +161,10 @@ define function label(s: Status) returning Text {
 }
 
 #[test]
-fn rejects_non_exhaustive_result_match() {
+fn rejects_non_exhaustive_result_check() {
     let src = r#"
-define function f(r: Result of Whole or Text) returning Whole {
-    match r {
+to f (r: Whole or fails with Text) returning Whole {
+    check r {
         when ok(v) { return v }
     }
 }
@@ -174,10 +173,98 @@ define function f(r: Result of Whole or Text) returning Whole {
 }
 
 #[test]
+fn enforces_deep_pattern_exhaustiveness_and_unreachable_arms() {
+    // Missing nested choice variant inside Result error(...)
+    let missing_nested_variant = r#"
+choice Order Error {
+    invalid id(raw: Text)
+    not found(id: Whole)
+}
+
+to handle (r: Text or fails with Order Error) returning Text {
+    check r {
+        when ok(body) { return body }
+        when error(invalid id(raw)) { return raw }
+    }
+}
+"#;
+    let (_, diags) = compile_source("deep_e310", missing_nested_variant, &Target::all()).unwrap_err();
+    assert!(
+        diags.iter().any(|d| d.code == "E310" && d.message.contains("error(not found")),
+        "Expected nested missing witness 'error(not found(...))', got: {:?}",
+        diags
+    );
+
+    // Guarded arms alone do NOT satisfy exhaustiveness
+    let guarded_only = r#"
+to classify (n: Whole) returning Text {
+    check n {
+        when x where x is above 0 { return "pos" }
+        when x where x is at most 0 { return "non-pos" }
+    }
+}
+"#;
+    assert_err_code(guarded_only, &Target::all(), "E310");
+
+    // Non-exhaustive list pattern (missing 2+ element lists)
+    let missing_list_tail = r#"
+to inspect list (xs: List of Whole) returning Text {
+    check xs {
+        when [] { return "empty" }
+        when [only] { return "one" }
+    }
+}
+"#;
+    assert_err_code(missing_list_tail, &Target::all(), "E310");
+
+    // Exhaustive list pattern (`[]` + `[first, then rest]`) compiles cleanly!
+    let exhaustive_list = r#"
+to inspect list (xs: List of Whole) returning Text {
+    check xs {
+        when [] { return "empty" }
+        when [first, then rest] { return "{first}+{length of (rest)}" }
+    }
+}
+"#;
+    assert!(compile_source("list_ok", exhaustive_list, &Target::all()).is_ok());
+
+    // Unreachable arm shadowed by earlier catch-all -> E311
+    let unreachable_arm = r#"
+choice Color {
+    red
+    blue
+}
+
+to label (c: Color) returning Text {
+    check c {
+        when anything else { return "any" }
+        when red { return "red" }
+    }
+}
+"#;
+    assert_err_code(unreachable_arm, &Target::all(), "E311");
+
+    // Mismatched bindings in `or` pattern -> E309
+    let mismatched_or = r#"
+choice Num {
+    one(a: Whole)
+    two(b: Whole)
+}
+
+to bad (n: Num) returning Whole {
+    check n {
+        when one(a) or two(b) { return a }
+    }
+}
+"#;
+    assert_err_code(mismatched_or, &Target::all(), "E309");
+}
+
+#[test]
 fn rejects_missing_return_path() {
     let src = r#"
-define function classify(n: Whole) returning Text {
-    if n is greater than 0 {
+to classify (n: Whole) returning Text {
+    if n is above 0 {
         return "positive"
     }
 }
@@ -186,10 +273,10 @@ define function classify(n: Whole) returning Text {
 }
 
 #[test]
-fn rejects_or_fail_outside_result_function() {
+fn rejects_or_fail_outside_result_action() {
     let src = r#"
-define function bad(raw: Text) returning Whole {
-    let n = parse_whole(raw) or fail
+to bad (raw: Text) returning Whole {
+    n = parse whole from (raw) or fail
     return n
 }
 "#;
@@ -199,8 +286,9 @@ define function bad(raw: Text) returning Whole {
 #[test]
 fn rejects_invalid_map_key_type() {
     let src = r#"
-define function bad() {
-    let m: Map from Decimal to Text = {}
+to bad {
+    m: Map of Decimal to Text = {}
+    ignore m
 }
 "#;
     assert_err_code(src, &Target::all(), "E302");
@@ -209,12 +297,12 @@ define function bad() {
 #[test]
 fn rejects_conflicting_cross_target_signatures() {
     let src = r#"
-use typescript package "slugify" version "^1.6.6" {
-    default function slug(input: Text) returning Text
+from typescript "slugify" version "^1.6.6" {
+    to make slug from (input: Text) returning Text as default
 }
 
-use rust crate "slug" version "0.1" {
-    function slug(input: Text) returning Whole as "slug::slugify"
+from rust "slug" version "0.1" {
+    to make slug from (input: Text) returning Whole as "slug::slugify"
 }
 "#;
     assert_err_code(src, &Target::all(), "E402");
@@ -223,12 +311,12 @@ use rust crate "slug" version "0.1" {
 #[test]
 fn rejects_unbound_target_package_call() {
     let src = r#"
-use go package "strings" {
-    function to_upper(s: Text) returning Text as "ToUpper"
+from go "strings" {
+    to uppercase (s: Text) returning Text as "ToUpper"
 }
 
-define function loud(s: Text) returning Text {
-    return to_upper(s)
+to loud (s: Text) returning Text {
+    return uppercase (s)
 }
 "#;
     assert!(compile_source("go_only", src, &[Target::Go]).is_ok());
@@ -243,12 +331,12 @@ fn detects_circular_module_imports() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("a.clarity"),
-        "module a\nimport from \"./b\" { fb }\npublic define function fa() returning Whole { return fb() }\n",
+        "from \"./b\" use { fb }\npublic to fa returning Whole { return fb() }\n",
     )
     .unwrap();
     fs::write(
         dir.join("b.clarity"),
-        "module b\nimport from \"./a\" { fa }\npublic define function fb() returning Whole { return fa() }\n",
+        "from \"./a\" use { fa }\npublic to fb returning Whole { return fa() }\n",
     )
     .unwrap();
 
@@ -268,12 +356,12 @@ fn rejects_importing_private_symbol() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("secret.clarity"),
-        "module secret\ndefine function hidden() returning Whole { return 1 }\n",
+        "to hidden returning Whole { return 1 }\n",
     )
     .unwrap();
     fs::write(
         dir.join("main.clarity"),
-        "module main\nimport from \"./secret\" { hidden }\ndefine function main() { print(to_text(hidden())) }\n",
+        "from \"./secret\" use { hidden }\nto main { print(text of (hidden())) }\n",
     )
     .unwrap();
 
@@ -299,10 +387,10 @@ fn go_stdlib_example_rejects_other_targets() {
 #[test]
 fn borrow_proof_rejects_mutating_captured_outer_variable_in_lambda() {
     let src = r#"
-define function bad() returning Whole {
-    let mutable count = 0
-    let res = parse_whole("10") then transform (n) => {
-        set count to count + 1
+to bad returning Whole {
+    mutable count = 0
+    res = parse whole from ("10") then transform with (n) {
+        increase count by 1
         return n
     }
     return res or default 0
@@ -314,8 +402,8 @@ define function bad() returning Whole {
 #[test]
 fn borrow_proof_rejects_mutating_collection_while_iterating() {
     let src = r#"
-define function bad() {
-    let mutable items = [1, 2, 3]
+to bad {
+    mutable items = [1, 2, 3]
     for each x in items {
         append x to items
     }
@@ -325,22 +413,22 @@ define function bad() {
 }
 
 #[test]
-fn borrow_proof_tracks_affine_external_handles_and_allows_repeated_borrows() {
+fn borrow_proof_tracks_single_use_external_handles_and_allows_repeated_borrows() {
     let valid_multi_borrow = r#"
-use rust crate "url" version "2.5" {
-    type RustUrl as "url::Url"
-    function parse_u(borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
-    method host_of(borrowed self: RustUrl) returning Optional Text as "host_str"
-    method path_of(borrowed self: RustUrl) returning Text as "path"
-    method consume_u(self: RustUrl) returning Text as "into"
+from rust "url" version "2.5" {
+    type Rust Url as "url::Url"
+    to parse u from (borrowed raw: Text) returning Rust Url or fails with Text as "url::Url::parse"
+    method host of (borrowed self: Rust Url) returning optional Text as "host_str"
+    method path of (borrowed self: Rust Url) returning Text as "path"
+    method consume u (self: Rust Url) returning Text as "into"
 }
 
-define function inspect(raw: Text) returning Text or fails with Text {
-    let u = parse_u(raw) or fail
-    let h = host_of(u) or default ""
-    let p = path_of(u)
-    let full = consume_u(u)
-    return ok("{h}{p}={full}")
+to inspect (raw: Text) returning Text or fails with Text {
+    u = parse u from (raw) or fail
+    h = host of (u) or default ""
+    p = path of (u)
+    full = consume u (u)
+    succeed with "{h}{p}={full}"
 }
 "#;
     let (_, checked) = compile_source("affine_ok", valid_multi_borrow, &[Target::Rust])
@@ -354,30 +442,30 @@ define function inspect(raw: Text) returning Text or fails with Text {
     assert!(lib_rs.content.contains("#![forbid(unsafe_code)]"));
 
     let invalid_use_after_move = r#"
-use rust crate "url" version "2.5" {
-    type RustUrl as "url::Url"
-    function parse_u(borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
-    method host_of(borrowed self: RustUrl) returning Optional Text as "host_str"
-    method consume_u(self: RustUrl) returning Text as "into"
+from rust "url" version "2.5" {
+    type Rust Url as "url::Url"
+    to parse u from (borrowed raw: Text) returning Rust Url or fails with Text as "url::Url::parse"
+    method host of (borrowed self: Rust Url) returning optional Text as "host_str"
+    method consume u (self: Rust Url) returning Text as "into"
 }
 
-define function bad(raw: Text) returning Text or fails with Text {
-    let u = parse_u(raw) or fail
-    let first = consume_u(u)
-    let second = host_of(u) or default ""
-    return ok("{first}:{second}")
+to bad (raw: Text) returning Text or fails with Text {
+    u = parse u from (raw) or fail
+    first = consume u (u)
+    second = host of (u) or default ""
+    succeed with "{first}:{second}"
 }
 "#;
     assert_err_code(invalid_use_after_move, &[Target::Rust], "E317");
 }
 
 #[test]
-fn rejects_await_outside_async_function() {
+fn rejects_wait_for_outside_async_action() {
     let src = r#"
-use typescript package "@nestjs/core" version "^11.0.0" { NestFactory }
+from typescript "@nestjs/core" version "^11.0.0" use { NestFactory }
 
-define function bad() {
-    let _app = await NestFactory.create({})
+to bad {
+    ignore wait for ask NestFactory to create({})
 }
 "#;
     assert_err_code(src, &[Target::TypeScript], "E319");
@@ -386,10 +474,10 @@ define function bad() {
 #[test]
 fn inferred_host_imports_still_enforce_target_safety() {
     let src = r#"
-use typescript package "hono" version "^4.7.0" { Hono }
+from typescript "hono" version "^4.7.0" use { Hono }
 
-define function make() {
-    let app = new Hono()
+to make {
+    app = new Hono()
     return app
 }
 "#;
@@ -399,14 +487,12 @@ define function make() {
 }
 
 #[test]
-fn parses_and_emits_plain_english_decorators_and_side_effect_imports() {
+fn parses_and_emits_decorators_constructor_di_and_side_effect_imports() {
     let src = r#"
-module server
-
-use typescript "reflect-metadata"
-use typescript "zone.js" for side effects
-use typescript "express" { type Response }
-use typescript "@nestjs/common" {
+from typescript "reflect-metadata"
+from typescript "zone.js"
+from typescript "express" use { type Response }
+from typescript "@nestjs/common" use {
     Controller,
     Get,
     Param,
@@ -418,36 +504,30 @@ use typescript "@nestjs/common" {
     ParseIntPipe,
 }
 
-mark as Injectable()
-public define class OrdersService {
-    public define method ping() returning Text {
+marked with Injectable()
+public class Orders Service {
+    public to ping returning Text {
         return "ok"
     }
 }
 
-mark as Controller("")
-public define class OrdersController {
-    inject orders_service: OrdersService using Inject(OrdersService)
+marked with Controller("")
+public class Orders Controller {
+    needs orders service: Orders Service using Inject(Orders Service)
 
-    apply UseGuards("auth")
-    handle Get("orders/:id")
-    public define method get_order(
-        raw_id: Text from Param("id") using ParseIntPipe(),
-        res: Response from Res(),
-    ) {
-        res.status(200).send(orders_service.ping())
+    handling UseGuards("auth")
+    handling Get("orders/:id")
+    public to get order for (raw id: Text from Param("id") from ParseIntPipe()) replying on (res: Response from Res()) {
+        tell res to status(200) then send(ask orders service to ping())
     }
 }
 
-mark as Module({
-    controllers: [OrdersController],
-    providers: [OrdersService],
-})
-public define class AppModule {}
+marked with Module({ controllers: [Orders Controller], providers: [Orders Service] })
+public class App Module {}
 "#;
 
     let (_, checked) =
-        compile_source("server", src, &[Target::TypeScript]).expect("plain-English decorators compile");
+        compile_source("server", src, &[Target::TypeScript]).expect("decorators compile");
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let server_ts = ts
         .files
@@ -462,14 +542,14 @@ public define class AppModule {}
     assert!(
         server_ts
             .content
-            .contains("@Inject(OrdersService) private readonly orders_service: OrdersService")
+            .contains("@Inject(OrdersService) private readonly ordersService: OrdersService")
     );
     assert!(server_ts.content.contains("@UseGuards(\"auth\")"));
     assert!(server_ts.content.contains("@Get(\"orders/:id\")"));
     assert!(
         server_ts
             .content
-            .contains("@Param(\"id\") @ParseIntPipe() raw_id: string")
+            .contains("@Param(\"id\") @ParseIntPipe() rawId: string")
     );
     assert!(server_ts.content.contains("@Res() res: Response"));
     assert!(
@@ -480,16 +560,16 @@ public define class AppModule {}
 }
 
 #[test]
-fn rejects_decorators_on_top_level_functions() {
+fn rejects_marked_with_on_top_level_actions() {
     let src = r#"
-use typescript "@nestjs/common" { Injectable }
+from typescript "@nestjs/common" use { Injectable }
 
-mark as Injectable()
-define function not_a_class() returning Whole {
+marked with Injectable()
+to not a class returning Whole {
     return 1
 }
 "#;
-    assert_err_code(src, &[Target::TypeScript], "E114");
+    assert_err_code(src, &[Target::TypeScript], "E110");
 }
 
 #[test]
@@ -505,11 +585,11 @@ name = "manifest-demo"
 version = "0.2.0"
 entry = "src/main.clarity"
 
-[dependencies.typescript]
+[dependencies.ts]
 "@nestjs/common" = "^11.0.0"
 express = "^5.1.0"
 
-[dev-dependencies.typescript]
+[dev-dependencies.ts]
 "@types/express" = "^5.0.1"
 
 [dependencies.go]
@@ -524,12 +604,7 @@ serde = { version = "1.0", features = ["derive"] }
 
     fs::write(
         dir.join("src/main.clarity"),
-        r#"module main
-
-define function main() {
-    print("ok")
-}
-"#,
+        "to main {\n    print(\"ok\")\n}\n",
     )
     .unwrap();
 
@@ -619,7 +694,6 @@ serde = { version = "1.0", features = ["derive"] }
     )
     .unwrap();
 
-    // clarity.toml overrides one dependency per target while keeping the rest from native files.
     fs::write(
         dir.join("clarity.toml"),
         r#"[project]
@@ -640,7 +714,7 @@ tiny_http = "0.12"
 
     fs::write(
         dir.join("src/main.clarity"),
-        "module main\ndefine function main() { print(\"ok\") }\n",
+        "to main { print(\"ok\") }\n",
     )
     .unwrap();
 
@@ -682,41 +756,43 @@ tiny_http = "0.12"
 }
 
 #[test]
-fn parses_call_on_syntax_with_named_args_this_await_and_railway() {
+fn parses_class_methods_ask_wait_and_let_check() {
     let src = r#"
-module orders
+from typescript "@nestjs/common" use { Injectable, Inject }
 
-use typescript "@nestjs/common" { Injectable, Inject }
+record Http Reply {
+    status: Whole
+    body: Text
+}
 
-mark as Injectable()
-public define class OrdersService {
-    public define method getOrderSummary(id: Text) returning Text or fails with Text {
-        return ok("order:{id}")
+marked with Injectable()
+public class Orders Service {
+    public to get order summary for (id: Text) returning Text or fails with Text {
+        succeed with "order:{id}"
     }
 
-    public async define method fetchNote(id: Text) returning Text {
+    public async to fetch note for (id: Text) returning Text {
         return "note:{id}"
     }
 }
 
-public define class OrdersController {
-    inject ordersService: OrdersService using Inject(OrdersService)
+public class Orders Controller {
+    needs orders service: Orders Service using Inject(Orders Service)
 
-    public async define method handleOrder(orderId: Text) returning Text {
-        let call = 42
-        let first = call getOrderSummary(id: orderId) on ordersService
-            then transform (s) => "{s}#{call}"
-            or default "fallback"
-        let second = call getOrderSummary(id: orderId) on this.ordersService
-            or default "missing"
-        let note = await call fetchNote(id: orderId) on ordersService
-        return "{first}|{second}|{note}"
+    public async to handle order (order id: Text) returning Text {
+        reply = check ask orders service to get order summary for (order id) {
+            when ok(body) { Http Reply { status: 200, body } }
+            when error(msg) { Http Reply { status: 400, body: msg } }
+        }
+        second = ask orders service to get order summary for (order id) or default "missing"
+        note = wait for ask orders service to fetch note for (order id)
+        return "{reply.status}:{reply.body}|{second}|{note}"
     }
 }
 "#;
 
     let (_, checked) =
-        compile_source("orders", src, &[Target::TypeScript]).expect("call-on compiles");
+        compile_source("orders", src, &[Target::TypeScript]).expect("class methods compile");
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let orders_ts = ts
         .files
@@ -732,23 +808,21 @@ public define class OrdersController {
 }
 
 #[test]
-fn reorders_named_arguments_across_all_three_targets() {
+fn verifies_mixfix_phrase_signatures_and_target_casing_across_all_three_targets() {
     let src = r#"
-module named_args
-
-define choice PairError {
+choice Pair Error {
     mismatch(expected: Text, actual: Whole)
 }
 
-define function formatEntry(label: Text, count: Whole) returning Text {
+to format entry (label: Text) with count (count: Whole) returning Text {
     return "{label}={count}"
 }
 
-define function demo() returning Text {
-    let a = formatEntry(count: 7, label: "items")
-    let div = safe_divide(denominator: 3, numerator: 90) or default 0
-    let err = PairError.mismatch(actual: div, expected: a)
-    match err {
+to demo returning Text {
+    a = format entry ("items") with count (7)
+    div = divide (90) by (3) or default 0
+    err = Pair Error.mismatch(actual: div, expected: a)
+    check err {
         when mismatch(expected, actual) {
             return "{expected}:{actual}"
         }
@@ -757,7 +831,7 @@ define function demo() returning Text {
 "#;
 
     let (_, checked) =
-        compile_source("named_args", src, &Target::all()).expect("named args compile");
+        compile_source("named_args", src, &Target::all()).expect("mixfix phrases compile");
 
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let ts_src = ts
@@ -783,59 +857,61 @@ define function demo() returning Text {
         .iter()
         .find(|f| f.relative_path == Path::new("src/lib.rs"))
         .expect("rust lib.rs");
-    assert!(rs_src.content.contains("formatEntry(\"items\".to_string(), 7_i64)"));
+    assert!(rs_src.content.contains("format_entry(\"items\".to_string(), 7_i64)"));
     assert!(rs_src.content.contains("crate::clarity_runtime::safe_divide(90_i64, 3_i64)"));
 }
 
 #[test]
-fn rejects_invalid_named_arguments_with_e307() {
-    // Unknown argument name
+fn rejects_wrong_mixfix_phrase_and_invalid_named_arguments_with_e307() {
+    // Wrong mixfix preposition (`using` instead of `to`)
     assert_err_code(
         r#"
-define function add(left: Whole, right: Whole) returning Whole { return left + right }
-define function bad() returning Whole { return add(wrong: 1, right: 2) }
+to apply bonus (bonus: Whole) to (amount: Whole) returning Whole {
+    return amount + bonus
+}
+to bad returning Whole {
+    return apply bonus (5) using (10)
+}
 "#,
         &Target::all(),
         "E307",
     );
 
-    // Duplicate argument name
+    // Missing trailing preposition (`of`)
     assert_err_code(
         r#"
-define function add(left: Whole, right: Whole) returning Whole { return left + right }
-define function bad() returning Whole { return add(left: 1, left: 2) }
+to double value of (n: Whole) returning Whole {
+    return n * 2
+}
+to bad returning Whole {
+    return double value (5)
+}
 "#,
         &Target::all(),
         "E307",
     );
 
-    // Missing required argument
+    // Invalid named argument on choice constructor
     assert_err_code(
         r#"
-define function add(left: Whole, right: Whole) returning Whole { return left + right }
-define function bad() returning Whole { return add(left: 1) }
+choice Pair {
+    both(left: Whole, right: Whole)
+}
+to bad returning Pair {
+    return Pair.both(wrong: 1, right: 2)
+}
 "#,
         &Target::all(),
         "E307",
     );
 
-    // Positional argument after named argument
+    // Named argument rejected on inferred host method
     assert_err_code(
         r#"
-define function add(left: Whole, right: Whole) returning Whole { return left + right }
-define function bad() returning Whole { return add(left: 1, 2) }
-"#,
-        &Target::all(),
-        "E307",
-    );
-
-    // Named argument on inferred host call
-    assert_err_code(
-        r#"
-use typescript "express" default as express
-define function bad() {
-    let app = express()
-    app.listen(port: 3000)
+from typescript "express" use default as express
+to bad {
+    app = express()
+    tell app to listen(port: 3000)
 }
 "#,
         &[Target::TypeScript],
@@ -844,57 +920,28 @@ define function bad() {
 }
 
 #[test]
-fn parses_single_line_match_arms_and_fluent_call_chains() {
+fn parses_and_emits_stream_actions_and_class_stream_methods() {
     let src = r#"
-module http_chain
-
-use typescript "express" { type Response }
-
-define function reply(result: Result of Text or Text, response: Response) {
-    match result {
-        when ok(body) => call status(200) on response then send(body)
-        when error(reason) => call status(400) on response then send(reason)
-    }
-}
-"#;
-
-    let (_, checked) =
-        compile_source("http_chain", src, &[Target::TypeScript]).expect("fluent chain compiles");
-    let ts = codegen::generate_for_target(&checked, Target::TypeScript);
-    let ts_src = ts
-        .files
-        .iter()
-        .find(|f| f.relative_path == Path::new("src/http_chain.ts"))
-        .expect("ts file");
-    assert!(ts_src.content.contains("response.status(200).send(body);"));
-    assert!(ts_src.content.contains("response.status(400).send(reason);"));
+public stream to produce two for (prefix: Text) emitting Text {
+    emit "{prefix}:1"
+    emit "{prefix}:2"
 }
 
-#[test]
-fn parses_and_emits_async_generators_and_class_generator_methods() {
-    let src = r#"
-module streams
-
-public async define generator emitTwo(prefix: Text) emitting Text {
-    yield "{prefix}:1"
-    yield "{prefix}:2"
+public stream to forward items from (input stream: Stream of Text) emitting Text {
+    emit all (input stream)
 }
 
-public async define generator emitForwarded(stream: Stream of Text) emitting Text {
-    yield all stream
-}
-
-public async define function collectCount(stream: Stream of Text) returning Whole {
-    let mutable count = 0
-    for each await _item in stream {
-        set count to count + 1
+public async to collect count from (input stream: Stream of Text) returning Whole {
+    mutable count = 0
+    wait for each _item in input stream {
+        increase count by 1
     }
     return count
 }
 "#;
 
     let (_, checked) =
-        compile_source("streams", src, &Target::all()).expect("async generators compile on all targets");
+        compile_source("streams", src, &Target::all()).expect("streams compile on all targets");
 
     let ts = codegen::generate_for_target(&checked, Target::TypeScript);
     let ts_src = ts
@@ -902,10 +949,14 @@ public async define function collectCount(stream: Stream of Text) returning Whol
         .iter()
         .find(|f| f.relative_path == Path::new("src/streams.ts"))
         .expect("ts file");
-    assert!(ts_src.content.contains("export async function* emitTwo(prefix: string): AsyncGenerator<string, void, void>"));
-    assert!(ts_src.content.contains("stream: AsyncIterable<string>"));
-    assert!(ts_src.content.contains("yield* stream;"));
-    assert!(ts_src.content.contains("for await (const _item of stream)"));
+    assert!(
+        ts_src
+            .content
+            .contains("export async function* produceTwo(prefix: string): AsyncGenerator<string, void, void>")
+    );
+    assert!(ts_src.content.contains("inputStream: AsyncIterable<string>"));
+    assert!(ts_src.content.contains("yield* inputStream;"));
+    assert!(ts_src.content.contains("for await (const _item of inputStream)"));
 
     let go = codegen::generate_for_target(&checked, Target::Go);
     let go_src = go
@@ -915,7 +966,7 @@ public async define function collectCount(stream: Stream of Text) returning Whol
         .expect("go file");
     assert!(go_src.content.contains("clarityrt.Stream[string]"));
     assert!(go_src.content.contains("return func(__yield func(string) bool)"));
-    assert!(go_src.content.contains("for _item := range stream"));
+    assert!(go_src.content.contains("for _item := range inputStream"));
 
     let rs = codegen::generate_for_target(&checked, Target::Rust);
     let rs_src = rs
@@ -925,48 +976,41 @@ public async define function collectCount(stream: Stream of Text) returning Whol
         .expect("rust lib.rs");
     assert!(rs_src.content.contains("crate::clarity_runtime::Stream<String>"));
     assert!(rs_src.content.contains("crate::clarity_runtime::Stream::spawn(move |__tx|"));
-    assert!(rs_src.content.contains("for _item in stream"));
+    assert!(rs_src.content.contains("for _item in input_stream"));
 
-    // Class async generator method on TypeScript
     let cls_src = r#"
-module cls_stream
-
-public define class EventFeed {
-    public async define generator method events(topic: Text) emitting Text {
-        yield "{topic}:ready"
+public class Event Feed {
+    public stream to events for (topic: Text) emitting Text {
+        emit "{topic}:ready"
     }
 }
 "#;
     let (_, cls_checked) =
-        compile_source("cls_stream", cls_src, &[Target::TypeScript]).expect("class generator compiles");
+        compile_source("cls_stream", cls_src, &[Target::TypeScript]).expect("class stream compiles");
     let cls_ts = codegen::generate_for_target(&cls_checked, Target::TypeScript);
     let cls_file = cls_ts
         .files
         .iter()
         .find(|f| f.relative_path == Path::new("src/cls_stream.ts"))
         .expect("cls ts file");
-    assert!(cls_file.content.contains("async *events(topic: string): AsyncGenerator<string, void, void>"));
+    assert!(
+        cls_file
+            .content
+            .contains("async *events(topic: string): AsyncGenerator<string, void, void>")
+    );
 }
 
 #[test]
-fn enforces_async_generator_static_safety_rules() {
-    // E320: yield outside generator
-    assert_err_code(
-        r#"
-async define function bad() {
-    yield 1
-}
-"#,
-        &Target::all(),
-        "E320",
-    );
+fn enforces_stream_static_safety_rules() {
+    // E320: emit outside stream to
+    assert_err_code("async to bad { emit 1 }", &Target::all(), "E320");
 
-    // E320: yield inside lambda nested inside generator
+    // E320: emit inside lambda nested inside stream to
     assert_err_code(
         r#"
-async define generator bad() emitting Whole {
-    let _r = parse_whole("1") then transform (n) => {
-        yield n
+stream to bad emitting Whole {
+    ignore parse whole from ("1") then transform with (n) {
+        emit n
         return n
     }
 }
@@ -975,10 +1019,10 @@ async define generator bad() emitting Whole {
         "E320",
     );
 
-    // E321: return value inside generator
+    // E321: return value inside stream to
     assert_err_code(
         r#"
-async define generator bad() emitting Whole {
+stream to bad emitting Whole {
     return 42
 }
 "#,
@@ -986,13 +1030,25 @@ async define generator bad() emitting Whole {
         "E321",
     );
 
-    // E319: for each await outside async
+    // E321: `or return <value>` inside stream to
     assert_err_code(
         r#"
-async define generator nums() emitting Whole { yield 1 }
-define function bad() {
-    for each await n in nums() {
-        print(to_text(n))
+stream to bad (xs: List of Whole) emitting Whole {
+    first = first of (xs) or return 0
+    emit first
+}
+"#,
+        &Target::all(),
+        "E321",
+    );
+
+    // E319: wait for each outside async/stream
+    assert_err_code(
+        r#"
+stream to nums emitting Whole { emit 1 }
+to bad {
+    wait for each n in nums() {
+        print(text of (n))
     }
 }
 "#,
@@ -1000,13 +1056,13 @@ define function bad() {
         "E319",
     );
 
-    // E303: synchronous for each on Stream
+    // E303: synchronous `for each` on Stream
     assert_err_code(
         r#"
-async define generator nums() emitting Whole { yield 1 }
-async define function bad() {
+stream to nums emitting Whole { emit 1 }
+async to bad {
     for each n in nums() {
-        print(to_text(n))
+        print(text of (n))
     }
 }
 "#,
@@ -1014,19 +1070,54 @@ async define function bad() {
         "E303",
     );
 
-    // E317: affine double consumption of a Stream variable
+    // E317: single-use double consumption of a Stream variable
     assert_err_code(
         r#"
-async define generator nums() emitting Whole { yield 1 }
-async define function bad() {
-    let s = nums()
-    for each await a in s { print(to_text(a)) }
-    for each await b in s { print(to_text(b)) }
+stream to nums emitting Whole { emit 1 }
+async to bad {
+    s = nums()
+    wait for each a in s { print(text of (a)) }
+    wait for each b in s { print(text of (b)) }
 }
 "#,
         &Target::all(),
         "E317",
     );
+
+    // E110: redundant `async stream to`
+    assert_err_code(
+        "async stream to bad emitting Whole { emit 1 }",
+        &Target::all(),
+        "E110",
+    );
 }
 
+#[test]
+fn enforces_for_target_exhaustiveness_and_helpful_transfer_diagnostics() {
+    // Missing rust arm in `for target`
+    assert_err_code(
+        r#"
+to pick returning Whole {
+    for target {
+        on typescript, go { return 1 }
+    }
+}
+"#,
+        &Target::all(),
+        "E401",
+    );
 
+    // Helpful transfer diagnostics for JS/Rust/TS symbols & keywords
+    assert_err_code("to f (a: Boolean, b: Boolean) returning Boolean { return a && b }", &Target::all(), "E101");
+    assert_err_code("to f (a: Boolean, b: Boolean) returning Boolean { return a || b }", &Target::all(), "E101");
+    assert_err_code("to f (a: Boolean) returning Boolean { return !a }", &Target::all(), "E101");
+    assert_err_code("to f (a: Whole, b: Whole) returning Boolean { return a == b }", &Target::all(), "E101");
+    assert_err_code("to f (a: Whole, b: Whole) returning Boolean { return a < b }", &Target::all(), "E101");
+    assert_err_code("to f (a: Whole) -> Whole { return a }", &Target::all(), "E101");
+    assert_err_code("to f (raw: Text) returning Whole or fails with Text { n = parse whole from (raw)?\n succeed with n }", &Target::all(), "E101");
+    assert_err_code("to f (x: optional Whole) returning Whole { return x ?? 0 }", &Target::all(), "E101");
+    assert_err_code("pub fn f() {}", &Target::all(), "E110");
+    assert_err_code("to f { let x = 1\n ignore x }", &Target::all(), "E110");
+    assert_err_code("to f (x: Int) returning Whole { return x }", &Target::all(), "E301");
+    assert_err_code("to f (x: Bool) returning Boolean { return x }", &Target::all(), "E301");
+}

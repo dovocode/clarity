@@ -1,89 +1,80 @@
-module main
-
-import from "./pricing" {
-    LineItem,
+from "./pricing" use {
+    Line Item,
     Discount,
-    BillingError,
-    calculate_subtotal,
-    apply_discount,
-    apply_tax,
-    describe_error,
+    Billing Error,
+    calculate subtotal,
+    apply discount,
+    apply tax,
+    describe error,
 }
 
-use typescript "slugify" {
-    default function make_slug(input: Text) returning Text
+from typescript "slugify" {
+    to make slug from (input: Text) returning Text as default
 }
 
-use go "github.com/gosimple/slug" {
-    function make_slug(input: Text) returning Text as "Make"
+from go "github.com/gosimple/slug" {
+    to make slug from (input: Text) returning Text as "Make"
 }
 
-use rust "slug" {
-    function make_slug(input: Text) returning Text as "slug::slugify"
+from rust "slug" {
+    to make slug from (input: Text) returning Text as "slug::slugify"
 }
 
-define type OrderSummary {
+record Order Summary {
     slug: Text
-    total_cents: Whole
+    total cents: Whole
     tier: Text
 }
 
-define function quote_order(
-    title: Text,
-    items: List of LineItem,
-    discount: Discount,
-) returning OrderSummary or fails with Text {
-    let slug = make_slug(title)
+to quote order (title: Text) with (items: List of Line Item) using (discount: Discount) returning Order Summary or fails with Text {
+    slug = make slug from (title)
+    subtotal = calculate subtotal of (items) or fail via describe error
+    discounted = apply discount (discount) to (subtotal) or fail via describe error
+    total = apply tax to (discounted)
+    tier = if total is at least 3000 { "priority" } else { "standard" }
 
-    return calculate_subtotal(items)
-        then try (subtotal) => apply_discount(discount: discount, amount: subtotal)
-        then transform apply_tax
-        then transform (total) => OrderSummary {
-            slug: slug,
-            total_cents: total,
-            tier: if total is at least 3000 { "priority" } otherwise { "standard" },
-        }
-        on error transform describe_error
+    succeed with Order Summary { slug, total cents: total, tier }
 }
 
-define function main() {
-    let base_item = LineItem { title: "Coffee Beans", cents: 1800, quantity: 1 }
-    let items = [
-        base_item with { quantity: 2 },
-        LineItem { title: "Paper Filters", cents: 600, quantity: 1 },
+to main {
+    base item = Line Item { title: "Coffee Beans", cents: 1800, quantity: 1 }
+    items = [
+        base item with { quantity: 2 },
+        Line Item { title: "Paper Filters", cents: 600, quantity: 1 },
     ]
 
-    let first_title = item at 0 in items
-        then transform (line) => line.title
-        or default "Unknown"
-    print("First item: {first_title}")
+    first title = check first of (items) {
+        when some(Line Item { title }) { title }
+        when none { "Unknown" }
+    }
+    print("First item: {first title}")
 
-    let valid_quote = quote_order("morning brew order", items, Discount.percentage(10))
-    match valid_quote {
-        when ok(summary) {
-            print("Valid: {summary.slug} -> {summary.total_cents} cents ({summary.tier})")
+    check quote order ("morning brew order") with (items) using (Discount.percentage(10)) {
+        when ok(Order Summary { slug, total cents, tier }) {
+            print("Valid: {slug} -> {total cents} cents ({tier})")
         }
         when error(message) {
             print("Unexpected error: {message}")
         }
     }
 
-    let recovered = quote_order("bad discount order", items, Discount.percentage(150))
-        then transform (summary) => "{summary.slug}: {summary.total_cents}"
-        on error recover (reason) => ok("Recovered from [{reason}]")
-        or default "Unreachable"
+    bad quote = quote order ("bad discount order") with (items) using (Discount.percentage(150))
+    recovered = check bad quote {
+        when ok(Order Summary { slug, total cents }) { "{slug}: {total cents}" }
+        when error(reason) { "Recovered from [{reason}]" }
+    }
     print(recovered)
 
-    let batch = all ok of [
-        parse_whole("100"),
-        parse_whole("250"),
-        safe_divide(90, 3),
-    ]
-    match batch {
+    batch = all ok from ([
+        parse whole from ("100"),
+        parse whole from ("250"),
+        divide (90) by (3),
+    ])
+    check batch {
         when ok(numbers) {
-            let mutable sum = 0
+            mutable sum = 0
             for each n in numbers {
-                set sum to sum + n
+                add n to sum
             }
             print("Batch sum: {sum}")
         }
@@ -92,9 +83,9 @@ define function main() {
         }
     }
 
-    let mutable counts: Map from Text to Whole = {}
-    put 2 at "coffee" in counts
-    put 1 at "filters" in counts
+    mutable counts: Map of Text to Whole = {}
+    set counts at "coffee" to 2
+    set counts at "filters" to 1
     for each key, count in counts {
         print("Count {key}={count}")
     }

@@ -1,61 +1,50 @@
-module main
-
-use typescript "node:url" {
-    type TsUrl as "URL"
-    constructor ts_parse_url(raw: Text) returning TsUrl or fails with Text as "URL"
-    property ts_hostname(self: TsUrl) returning Text as "hostname"
+from typescript "node:url" {
+    type Url as "URL"
+    new parse url from (raw: Text) returning Url or fails with Text as "URL"
+    property hostname of (self: Url) returning Text as "hostname"
 }
 
-use go "net/url" {
-    type GoUrl as "*url.URL"
-    function go_parse_url(raw: Text) returning GoUrl or fails with Text as "Parse"
-    method go_hostname(self: GoUrl) returning Text as "Hostname"
+from go "net/url" {
+    type Url as "*url.URL"
+    to parse url from (raw: Text) returning Url or fails with Text as "Parse"
+    method hostname of (self: Url) returning Text as "Hostname"
 }
 
-use rust "url" {
-    type RustUrl as "url::Url"
-    function rust_parse_url(borrowed raw: Text) returning RustUrl or fails with Text as "url::Url::parse"
-    method rust_host(borrowed self: RustUrl) returning Optional Text as "host_str"
+from rust "url" {
+    type Url as "url::Url"
+    to parse url from (borrowed raw: Text) returning Url or fails with Text as "url::Url::parse"
+    method host text of (borrowed self: Url) returning optional Text as "host_str"
 }
 
-define function extract_host(raw: Text) returning Text or fails with Text {
-    for typescript {
-        return ts_parse_url(raw) then try (parsed) => {
-            let host = ts_hostname(parsed)
-            if length of host is 0 {
-                return error("URL has no host")
+to extract host from (raw: Text) returning Text or fails with Text {
+    url = parse url from (raw) or fail
+    for target {
+        on typescript, go {
+            host = hostname of (url)
+            if host is empty {
+                fail with "URL has no host"
             }
-            return ok(host)
+            succeed with host
+        }
+        on rust {
+            host = host text of (url) or fail with "URL has no host"
+            succeed with host
         }
     }
-    for go {
-        return go_parse_url(raw) then try (parsed) => {
-            let host = go_hostname(parsed)
-            if length of host is 0 {
-                return error("URL has no host")
-            }
-            return ok(host)
-        }
-    }
-    for rust {
-        return rust_parse_url(raw)
-            then try (parsed) => rust_host(parsed) or error "URL has no host"
-    }
 }
 
-define function inspect(raw: Text) returning Text {
-    return extract_host(raw)
-        then transform (host) => "OK: {raw} -> {host}"
-        or default "INVALID: {raw}"
+to inspect (raw: Text) returning Text {
+    host = extract host from (raw) or return "INVALID: {raw}"
+    return "OK: {raw} -> {host}"
 }
 
-define function main() {
-    let urls = [
+to main {
+    urls = [
         "https://docs.clarity-lang.dev/guide",
         "https://api.example.com:8443/v1/orders",
         "not a valid url",
     ]
     for each raw in urls {
-        print(inspect(raw))
+        print(inspect (raw))
     }
 }

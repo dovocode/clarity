@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use crate::ast::{
     BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
 };
-use crate::codegen::{GeneratedFile, GeneratedProject, escape_string_literal, format_float};
+use crate::codegen::{
+    GeneratedFile, GeneratedProject, escape_string_literal, expand_or_patterns, format_float,
+    stmts_always_return, to_camel_case,
+};
 use crate::diagnostics::Span;
 use crate::types::*;
 
@@ -428,6 +431,14 @@ export function clarityEquals(a: unknown, b: unknown): boolean {
 export function clarityFormatError(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
+
+type ClarityCallable<A extends readonly unknown[], R> = (...args: A) => R;
+
+export function clarityResolveDefault<A extends readonly unknown[], R>(
+  mod: ClarityCallable<A, R> | { default: ClarityCallable<A, R> },
+): ClarityCallable<A, R> {
+  return typeof mod === "function" ? mod : mod.default;
+}
 "#;
 
 struct TsModuleEmitter<'a> {
@@ -460,7 +471,7 @@ impl<'a> TsModuleEmitter<'a> {
             }
         }
         self.out.push_str(
-            "import {\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n} from \"./_clarity_runtime.js\";\n",
+            "import {\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n  clarityResolveDefault,\n} from \"./_clarity_runtime.js\";\n",
         );
 
         // Local Clarity module imports grouped by source module, plus transitive types referenced in type annotations.
@@ -835,15 +846,21 @@ impl<'a> TsModuleEmitter<'a> {
                 self.ts_type(&binding.raw_return_type)
             };
 
+            let param_types = ext
+                .params
+                .iter()
+                .map(|(_, t)| self.ts_type(t))
+                .collect::<Vec<_>>()
+                .join(", ");
             let raw_expr = match binding.kind {
                 ExternalCallableKind::Function => {
                     if binding.ts_import_style == TsImportStyle::Default {
-                        // Support both ESM default functions and CJS interop shapes under NodeNext.
+                        // Type-checked ESM/CJS default interop under NodeNext (no `as unknown as`).
                         format!(
-                            "(({t} as unknown as {{ default?: ({pl}) => {ret} }}).default ?? ({t} as unknown as ({pl}) => {ret}))({args})",
-                            t = call_target,
-                            pl = param_list,
+                            "clarityResolveDefault<[{pt}], {ret}>({t})({args})",
+                            pt = param_types,
                             ret = raw_ret_ts,
+                            t = call_target,
                             args = arg_names.join(", ")
                         )
                     } else {
@@ -854,12 +871,19 @@ impl<'a> TsModuleEmitter<'a> {
                     format!("new {}({})", call_target, arg_names.join(", "))
                 }
                 ExternalCallableKind::Method => {
-                    let recv = &arg_names[0];
-                    let rest = &arg_names[1..];
+                    let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
+                    let recv = &arg_names[idx];
+                    let rest: Vec<&str> = arg_names
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .map(|(_, a)| a.as_str())
+                        .collect();
                     format!("{}.{}({})", recv, call_target, rest.join(", "))
                 }
                 ExternalCallableKind::Property => {
-                    let recv = &arg_names[0];
+                    let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
+                    let recv = &arg_names[idx];
                     format!("{}.{}", recv, call_target)
                 }
             };
@@ -1031,6 +1055,72 @@ impl<'a> TsModuleEmitter<'a> {
                     ));
                 }
             }
+            CheckedStmtKind::LetMatch {
+                name,
+                ty,
+                match_stmt,
+                ..
+            } => {
+                if matches!(ty, Type::Host { .. }) {
+                    self.out.push_str(&format!("{}let {}!;\n", pad, ts_ident(name)));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}let {}!: {};\n",
+                        pad,
+                        ts_ident(name),
+                        self.ts_type(ty)
+                    ));
+                }
+                self.emit_stmt(match_stmt, indent);
+            }
+            CheckedStmtKind::LetOrReturn {
+                name,
+                mutable,
+                ty,
+                expr,
+                fallback,
+                is_option,
+            } => {
+                let raw = self.emit_expr(expr, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                let tmp = self.fresh_tmp("orRet");
+                self.out.push_str(&format!("{}const {} = {};\n", pad, tmp, raw));
+                if *is_option {
+                    self.out.push_str(&format!("{}if (!{}.some) {{\n", pad, tmp));
+                } else {
+                    self.out.push_str(&format!("{}if ({}.isErr()) {{\n", pad, tmp));
+                }
+                let mut fb_prelude = Vec::new();
+                let fb_val = self.emit_expr(fallback, &mut fb_prelude);
+                self.emit_prelude(&fb_prelude, indent + 1);
+                self.out
+                    .push_str(&format!("{}  return {};\n", pad, fb_val));
+                self.out.push_str(&format!("{}}}\n", pad));
+                let kw = if *mutable { "let" } else { "const" };
+                if matches!(ty, Type::Host { .. }) {
+                    self.out.push_str(&format!(
+                        "{}{} {} = {}.value;\n",
+                        pad,
+                        kw,
+                        ts_ident(name),
+                        tmp
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}{} {}: {} = {}.value;\n",
+                        pad,
+                        kw,
+                        ts_ident(name),
+                        self.ts_type(ty),
+                        tmp
+                    ));
+                }
+            }
+            CheckedStmtKind::TargetBlock(map) => {
+                if let Some(stmts) = map.get(&Target::TypeScript) {
+                    self.emit_stmts(stmts, indent);
+                }
+            }
             CheckedStmtKind::Set { name, value } => {
                 let val = self.emit_expr(value, &mut prelude);
                 let val = self.clone_if_collection(val, &value.ty);
@@ -1164,119 +1254,42 @@ impl<'a> TsModuleEmitter<'a> {
                 self.emit_stmts(body, indent + 1);
                 self.out.push_str(&format!("{}}}\n", pad));
             }
-            CheckedStmtKind::MatchChoice { subject, arms, .. } => {
+            CheckedStmtKind::Match { subject, arms } => {
                 let subj = self.emit_expr(subject, &mut prelude);
                 let tmp = self.fresh_tmp("match");
+                let matched = self.fresh_tmp("matched");
                 self.emit_prelude(&prelude, indent);
                 self.out
                     .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
                 self.out
-                    .push_str(&format!("{}switch ({}.kind) {{\n", pad, tmp));
+                    .push_str(&format!("{}let {} = false;\n", pad, matched));
                 for arm in arms {
-                    if let Some(vname) = &arm.variant_name {
-                        self.out.push_str(&format!(
-                            "{}  case {}: {{\n",
-                            pad,
-                            escape_string_literal(vname)
-                        ));
-                        for (local, field, _) in &arm.bindings {
-                            self.out.push_str(&format!(
-                                "{}    const {} = {}.{};\n",
-                                pad,
-                                ts_ident(local),
-                                tmp,
-                                ts_ident(field)
-                            ));
-                        }
-                        self.emit_stmts(&arm.body, indent + 2);
-                        self.out.push_str(&format!("{}    break;\n", pad));
-                        self.out.push_str(&format!("{}  }}\n", pad));
-                    } else {
-                        self.out.push_str(&format!("{}  default: {{\n", pad));
-                        self.emit_stmts(&arm.body, indent + 2);
-                        self.out.push_str(&format!("{}    break;\n", pad));
-                        self.out.push_str(&format!("{}  }}\n", pad));
+                    for pat in expand_or_patterns(&arm.pattern) {
+                        self.out
+                            .push_str(&format!("{}if (!{}) {{\n", pad, matched));
+                        self.emit_ts_pattern_step(
+                            &pat,
+                            &tmp,
+                            &matched,
+                            arm.guard.as_ref(),
+                            &arm.body,
+                            indent + 1,
+                        );
+                        self.out.push_str(&format!("{}}}\n", pad));
                     }
                 }
-                if !arms.iter().any(|a| a.variant_name.is_none()) {
+                let all_return = !arms.is_empty() && arms.iter().all(|a| stmts_always_return(&a.body));
+                if all_return {
                     self.out.push_str(&format!(
-                        "{}  default: {{\n{}    const __exhaustive: never = {};\n{}    throw new Error(`Unhandled choice variant: ${{String(__exhaustive)}}`);\n{}  }}\n",
-                        pad, pad, tmp, pad, pad
+                        "{}throw new Error(\"Unreachable: exhaustive check\");\n",
+                        pad
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}if (!{}) {{ throw new Error(\"Unreachable: exhaustive check\"); }}\n",
+                        pad, matched
                     ));
                 }
-                self.out.push_str(&format!("{}}}\n", pad));
-            }
-            CheckedStmtKind::MatchOptional {
-                subject,
-                some_arm,
-                none_arm,
-                wildcard_arm,
-                ..
-            } => {
-                let subj = self.emit_expr(subject, &mut prelude);
-                let tmp = self.fresh_tmp("opt");
-                self.emit_prelude(&prelude, indent);
-                self.out
-                    .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
-                self.out
-                    .push_str(&format!("{}if ({}.some) {{\n", pad, tmp));
-                if let Some((b, body)) = some_arm {
-                    self.out.push_str(&format!(
-                        "{}  const {} = {}.value;\n",
-                        pad,
-                        ts_ident(b),
-                        tmp
-                    ));
-                    self.emit_stmts(body, indent + 1);
-                } else if let Some(body) = wildcard_arm {
-                    self.emit_stmts(body, indent + 1);
-                }
-                self.out.push_str(&format!("{}}} else {{\n", pad));
-                if let Some(body) = none_arm {
-                    self.emit_stmts(body, indent + 1);
-                } else if let Some(body) = wildcard_arm {
-                    self.emit_stmts(body, indent + 1);
-                }
-                self.out.push_str(&format!("{}}}\n", pad));
-            }
-            CheckedStmtKind::MatchResult {
-                subject,
-                ok_arm,
-                err_arm,
-                wildcard_arm,
-                ..
-            } => {
-                let subj = self.emit_expr(subject, &mut prelude);
-                let tmp = self.fresh_tmp("res");
-                self.emit_prelude(&prelude, indent);
-                self.out
-                    .push_str(&format!("{}const {} = {};\n", pad, tmp, subj));
-                self.out
-                    .push_str(&format!("{}if ({}.isOk()) {{\n", pad, tmp));
-                if let Some((b, body)) = ok_arm {
-                    self.out.push_str(&format!(
-                        "{}  const {} = {}.value;\n",
-                        pad,
-                        ts_ident(b),
-                        tmp
-                    ));
-                    self.emit_stmts(body, indent + 1);
-                } else if let Some(body) = wildcard_arm {
-                    self.emit_stmts(body, indent + 1);
-                }
-                self.out.push_str(&format!("{}}} else {{\n", pad));
-                if let Some((b, body)) = err_arm {
-                    self.out.push_str(&format!(
-                        "{}  const {} = {}.error;\n",
-                        pad,
-                        ts_ident(b),
-                        tmp
-                    ));
-                    self.emit_stmts(body, indent + 1);
-                } else if let Some(body) = wildcard_arm {
-                    self.emit_stmts(body, indent + 1);
-                }
-                self.out.push_str(&format!("{}}}\n", pad));
             }
             CheckedStmtKind::Return(opt_expr) => {
                 if let Some(e) = opt_expr {
@@ -1303,10 +1316,251 @@ impl<'a> TsModuleEmitter<'a> {
             CheckedStmtKind::Skip => {
                 self.out.push_str(&format!("{}continue;\n", pad));
             }
+            CheckedStmtKind::Discard(e) => {
+                let val = self.emit_expr(e, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.out.push_str(&format!("{}void ({});\n", pad, val));
+            }
             CheckedStmtKind::Expr(e) => {
                 let val = self.emit_expr(e, &mut prelude);
                 self.emit_prelude(&prelude, indent);
                 self.out.push_str(&format!("{}{};\n", pad, val));
+            }
+        }
+    }
+
+    fn emit_ts_pattern_step(
+        &mut self,
+        pat: &CheckedPattern,
+        target: &str,
+        matched: &str,
+        guard: Option<&CheckedExpr>,
+        body: &[CheckedStmt],
+        indent: usize,
+    ) {
+        let queue = vec![(pat.clone(), target.to_string())];
+        self.emit_ts_pattern_queue(&queue, matched, guard, body, indent);
+    }
+
+    fn emit_ts_pattern_queue(
+        &mut self,
+        queue: &[(CheckedPattern, String)],
+        matched: &str,
+        guard: Option<&CheckedExpr>,
+        body: &[CheckedStmt],
+        indent: usize,
+    ) {
+        let pad = "  ".repeat(indent);
+        let Some(((pat, target), rest)) = queue.split_first() else {
+            if let Some(g) = guard {
+                let mut g_prelude = Vec::new();
+                let g_expr = self.emit_expr(g, &mut g_prelude);
+                self.emit_prelude(&g_prelude, indent);
+                self.out.push_str(&format!("{}if ({}) {{\n", pad, g_expr));
+                self.out
+                    .push_str(&format!("{}  {} = true;\n", pad, matched));
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            } else {
+                self.out.push_str(&format!("{}{} = true;\n", pad, matched));
+                self.emit_stmts(body, indent);
+            }
+            return;
+        };
+
+        match pat {
+            CheckedPattern::Wildcard => {
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent);
+            }
+            CheckedPattern::Bind { name, .. } => {
+                if name != "_" {
+                    self.out.push_str(&format!(
+                        "{}const {} = {};\n",
+                        pad,
+                        ts_ident(name),
+                        target
+                    ));
+                }
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent);
+            }
+            CheckedPattern::IntLit(v) => {
+                self.out
+                    .push_str(&format!("{}if ({} === {}) {{\n", pad, target, v));
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::DecimalLit(v) => {
+                self.out.push_str(&format!(
+                    "{}if ({} === {}) {{\n",
+                    pad,
+                    target,
+                    format_float(*v)
+                ));
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::BoolLit(b) => {
+                self.out.push_str(&format!(
+                    "{}if ({} === {}) {{\n",
+                    pad,
+                    target,
+                    if *b { "true" } else { "false" }
+                ));
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::StringLit(s) => {
+                self.out.push_str(&format!(
+                    "{}if ({} === {}) {{\n",
+                    pad,
+                    target,
+                    escape_string_literal(s)
+                ));
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::None => {
+                self.out
+                    .push_str(&format!("{}if (!{}.some) {{\n", pad, target));
+                self.emit_ts_pattern_queue(rest, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Some(inner) => {
+                self.out
+                    .push_str(&format!("{}if ({}.some) {{\n", pad, target));
+                let next_var = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}  const {} = {}.value;\n",
+                    pad, next_var, target
+                ));
+                let mut next_q = vec![((**inner).clone(), next_var)];
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Ok(inner) => {
+                self.out
+                    .push_str(&format!("{}if ({}.isOk()) {{\n", pad, target));
+                let next_var = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}  const {} = {}.value;\n",
+                    pad, next_var, target
+                ));
+                let mut next_q = vec![((**inner).clone(), next_var)];
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Error(inner) => {
+                self.out
+                    .push_str(&format!("{}if ({}.isErr()) {{\n", pad, target));
+                let next_var = self.fresh_tmp("p");
+                self.out.push_str(&format!(
+                    "{}  const {} = {}.error;\n",
+                    pad, next_var, target
+                ));
+                let mut next_q = vec![((**inner).clone(), next_var)];
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Variant {
+                variant_name,
+                fields,
+                ..
+            } => {
+                self.out.push_str(&format!(
+                    "{}if ({}.kind === {}) {{\n",
+                    pad,
+                    target,
+                    escape_string_literal(variant_name)
+                ));
+                let mut next_q = Vec::with_capacity(fields.len() + rest.len());
+                for (fname, _, fpat) in fields {
+                    if matches!(fpat, CheckedPattern::Wildcard) {
+                        continue;
+                    }
+                    let fv = self.fresh_tmp("p");
+                    self.out.push_str(&format!(
+                        "{}  const {} = {}.{};\n",
+                        pad,
+                        fv,
+                        target,
+                        ts_ident(fname)
+                    ));
+                    next_q.push((fpat.clone(), fv));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Record { fields, .. } => {
+                let mut next_q = Vec::with_capacity(fields.len() + rest.len());
+                for (fname, _, fpat) in fields {
+                    if matches!(fpat, CheckedPattern::Wildcard) {
+                        continue;
+                    }
+                    let fv = self.fresh_tmp("p");
+                    self.out.push_str(&format!(
+                        "{}const {} = {}.{};\n",
+                        pad,
+                        fv,
+                        target,
+                        ts_ident(fname)
+                    ));
+                    next_q.push((fpat.clone(), fv));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent);
+            }
+            CheckedPattern::List {
+                elem_ty,
+                elements,
+                rest: rest_bind,
+            } => {
+                let cmp = if rest_bind.is_some() { ">=" } else { "===" };
+                self.out.push_str(&format!(
+                    "{}if ({}.length {} {}) {{\n",
+                    pad,
+                    target,
+                    cmp,
+                    elements.len()
+                ));
+                let elem_ts = self.ts_type(elem_ty);
+                let mut next_q = Vec::with_capacity(elements.len() + rest.len());
+                for (i, epat) in elements.iter().enumerate() {
+                    if matches!(epat, CheckedPattern::Wildcard) {
+                        continue;
+                    }
+                    let ev = self.fresh_tmp("p");
+                    self.out.push_str(&format!(
+                        "{}  const {}: {} = {}[{}]!;
+",
+                        pad, ev, elem_ts, target, i
+                    ));
+                    next_q.push((epat.clone(), ev));
+                }
+                if let Some(rname) = rest_bind
+                    && rname != "_"
+                {
+                    self.out.push_str(&format!(
+                        "{}  const {} = {}.slice({});\n",
+                        pad,
+                        ts_ident(rname),
+                        target,
+                        elements.len()
+                    ));
+                }
+                next_q.extend_from_slice(rest);
+                self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
+            CheckedPattern::Or(alts) => {
+                for alt in alts {
+                    let mut next_q = vec![(alt.clone(), target.clone())];
+                    next_q.extend_from_slice(rest);
+                    self.emit_ts_pattern_queue(&next_q, matched, guard, body, indent);
+                }
             }
         }
     }
@@ -1814,8 +2068,25 @@ fn collect_local_types_in_stmts(
                 collect_local_types_in_type(ty, self_id, out);
                 collect_local_types_in_expr(value, self_id, out);
             }
+            CheckedStmtKind::LetMatch { ty, match_stmt, .. } => {
+                collect_local_types_in_type(ty, self_id, out);
+                collect_local_types_in_stmts(std::slice::from_ref(match_stmt.as_ref()), self_id, out);
+            }
+            CheckedStmtKind::LetOrReturn {
+                ty, expr, fallback, ..
+            } => {
+                collect_local_types_in_type(ty, self_id, out);
+                collect_local_types_in_expr(expr, self_id, out);
+                collect_local_types_in_expr(fallback, self_id, out);
+            }
+            CheckedStmtKind::TargetBlock(map) => {
+                if let Some(stmts) = map.get(&Target::TypeScript) {
+                    collect_local_types_in_stmts(stmts, self_id, out);
+                }
+            }
             CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
+            | CheckedStmtKind::Discard(value)
             | CheckedStmtKind::Expr(value) => collect_local_types_in_expr(value, self_id, out),
             CheckedStmtKind::Put { value, key, .. } => {
                 collect_local_types_in_expr(value, self_id, out);
@@ -1852,46 +2123,13 @@ fn collect_local_types_in_stmts(
                 collect_local_types_in_expr(condition, self_id, out);
                 collect_local_types_in_stmts(body, self_id, out);
             }
-            CheckedStmtKind::MatchChoice { subject, arms, .. } => {
+            CheckedStmtKind::Match { subject, arms } => {
                 collect_local_types_in_expr(subject, self_id, out);
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_local_types_in_expr(g, self_id, out);
+                    }
                     collect_local_types_in_stmts(&arm.body, self_id, out);
-                }
-            }
-            CheckedStmtKind::MatchOptional {
-                subject,
-                some_arm,
-                none_arm,
-                wildcard_arm,
-                ..
-            } => {
-                collect_local_types_in_expr(subject, self_id, out);
-                if let Some((_, b)) = some_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
-                }
-                if let Some(b) = none_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
-                }
-                if let Some(b) = wildcard_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
-                }
-            }
-            CheckedStmtKind::MatchResult {
-                subject,
-                ok_arm,
-                err_arm,
-                wildcard_arm,
-                ..
-            } => {
-                collect_local_types_in_expr(subject, self_id, out);
-                if let Some((_, b)) = ok_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
-                }
-                if let Some((_, b)) = err_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
-                }
-                if let Some(b) = wildcard_arm {
-                    collect_local_types_in_stmts(b, self_id, out);
                 }
             }
             CheckedStmtKind::ForEachAwait { stream, body, .. } => {
@@ -2017,13 +2255,14 @@ fn collect_local_types_in_expr(
 }
 
 fn ts_ident(name: &str) -> String {
-    match name {
+    let camel = to_camel_case(name);
+    match camel.as_str() {
         "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
         | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
         | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
         | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
         | "void" | "while" | "with" | "yield" | "let" | "static" | "implements" | "interface"
-        | "package" | "private" | "protected" | "public" | "await" => format!("c_{}", name),
-        _ => name.to_string(),
+        | "package" | "private" | "protected" | "public" | "await" => format!("c_{}", camel),
+        _ => camel,
     }
 }

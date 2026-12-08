@@ -115,6 +115,7 @@ pub enum ExternalItem {
         kind: ExternalCallableKind,
         is_async: bool,
         name: String,
+        phrase_slots: Vec<Vec<String>>,
         params: Vec<ExternalParam>,
         return_type: TypeExpr,
         fallible_text: bool,
@@ -228,6 +229,7 @@ pub struct ClassMethodDecl {
     pub is_async: bool,
     pub is_generator: bool,
     pub name: String,
+    pub phrase_slots: Vec<Vec<String>>,
     pub params: Vec<ParamDecl>,
     pub return_type: TypeExpr,
     pub decorators: Vec<DecoratorCall>,
@@ -241,6 +243,7 @@ pub struct FunctionDecl {
     pub is_async: bool,
     pub is_generator: bool,
     pub name: String,
+    pub phrase_slots: Vec<Vec<String>>,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<TypeExpr>,
     pub body: FunctionBody,
@@ -257,6 +260,13 @@ pub enum FunctionBody {
 pub struct TargetBlock {
     pub target: Target,
     pub block: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetMatchArm {
+    pub targets: Vec<Target>,
+    pub body: Block,
     pub span: Span,
 }
 
@@ -308,6 +318,21 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         value: Expr,
     },
+    LetMatch {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        subject: Expr,
+        arms: Vec<MatchArm>,
+    },
+    LetOrReturn {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        fallback: Expr,
+    },
+    Discard(Expr),
     Set {
         name: String,
         value: Expr,
@@ -349,6 +374,9 @@ pub enum StmtKind {
         subject: Expr,
         arms: Vec<MatchArm>,
     },
+    MatchTarget {
+        arms: Vec<TargetMatchArm>,
+    },
     Return(Option<Expr>),
     Yield(Expr),
     YieldAll(Expr),
@@ -376,6 +404,7 @@ pub enum Iterable {
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Block,
     pub span: Span,
 }
@@ -389,14 +418,31 @@ pub struct Pattern {
 #[derive(Debug, Clone)]
 pub enum PatternKind {
     Wildcard,
-    Variant {
-        name: String,
-        bindings: Vec<String>,
-    },
-    Ok(String),
-    Error(String),
-    Some(String),
+    /// Bare spaced name: resolves in the checker to either a Choice variant
+    /// (unit or payload-ignored) or a variable binding depending on subject type.
+    NameOrVariant(String),
+    IntLit(i64),
+    DecimalLit(f64),
+    BoolLit(bool),
+    StringLit(String),
+    Ok(Option<Box<Pattern>>),
+    Error(Option<Box<Pattern>>),
+    Some(Option<Box<Pattern>>),
     None,
+    Variant {
+        choice_name: Option<String>,
+        name: String,
+        args: Vec<Pattern>,
+    },
+    Record {
+        name: String,
+        fields: Vec<(String, Pattern, Span)>,
+    },
+    List {
+        elements: Vec<Pattern>,
+        rest: Option<String>,
+    },
+    Or(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone)]
@@ -441,14 +487,20 @@ pub enum ExprKind {
         target: Box<Expr>,
         field: String,
     },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
     Call {
         callee: Box<Expr>,
         args: Vec<CallArg>,
+        phrase_slots: Option<Vec<Vec<String>>>,
     },
     MethodCall {
         receiver: Box<Expr>,
         method: String,
         args: Vec<CallArg>,
+        phrase_slots: Option<Vec<Vec<String>>>,
     },
     Lambda {
         params: Vec<LambdaParam>,
@@ -467,10 +519,42 @@ pub enum ExprKind {
         expr: Box<Expr>,
         check: StateCheckKind,
     },
+    IsEmpty {
+        expr: Box<Expr>,
+        negated: bool,
+    },
     OrFail(Box<Expr>),
+    OrFailWith {
+        expr: Box<Expr>,
+        error_expr: Box<Expr>,
+    },
+    OrFailVia {
+        expr: Box<Expr>,
+        mapper: Box<Expr>,
+    },
+    OrError {
+        expr: Box<Expr>,
+        error_expr: Box<Expr>,
+    },
     OrDefault {
         expr: Box<Expr>,
         fallback: Box<Expr>,
+    },
+    Transform {
+        expr: Box<Expr>,
+        mapper: Box<Expr>,
+    },
+    TryChain {
+        expr: Box<Expr>,
+        mapper: Box<Expr>,
+    },
+    Recover {
+        expr: Box<Expr>,
+        handler: Box<Expr>,
+    },
+    ChangeError {
+        expr: Box<Expr>,
+        mapper: Box<Expr>,
     },
     LengthOf(Box<Expr>),
     ItemAt {

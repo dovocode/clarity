@@ -1,43 +1,44 @@
-module orders
-
-public define type OrderRecord {
+public record Order Record {
     id: Whole
     item: Text
-    total_cents: Whole
+    total cents: Whole
 }
 
-public define choice OrderError {
-    invalid_id(raw: Text)
-    not_found(id: Whole)
+public choice Order Error {
+    invalid id(raw: Text)
+    not found(id: Whole)
 }
 
-define function find_order(id: Whole) returning OrderRecord or fails with OrderError {
-    if id is 42 {
-        return ok(OrderRecord { id: 42, item: "Espresso Grinder", total_cents: 24900 })
-    }
-    if id is 7 {
-        return ok(OrderRecord { id: 7, item: "Pour-Over Kettle", total_cents: 8900 })
-    }
-    return error(OrderError.not_found(id))
-}
-
-public define function lookup_order_text(raw_id: Text) returning Text or fails with OrderError {
-    return parse_whole(raw_id)
-        on error transform (_msg) => OrderError.invalid_id(raw_id)
-        then try find_order
-        then transform (order) => "order#{order.id}: {order.item} ({order.total_cents} cents)"
-}
-
-public define function status_for_error(err: OrderError) returning Whole {
-    match err {
-        when invalid_id(_raw) { return 400 }
-        when not_found(_id) { return 404 }
+to find order (id: Whole) returning Order Record or fails with Order Error {
+    check id {
+        when 42 {
+            succeed with Order Record { id: 42, item: "Espresso Grinder", total cents: 24900 }
+        }
+        when 7 {
+            succeed with Order Record { id: 7, item: "Pour-Over Kettle", total cents: 8900 }
+        }
+        when anything else {
+            fail with Order Error.not found(id)
+        }
     }
 }
 
-public define function message_for_error(err: OrderError) returning Text {
-    match err {
-        when invalid_id(raw) { return "Invalid order id: {raw}" }
-        when not_found(id) { return "Order {id} not found" }
+public to lookup order text for (raw id: Text) returning Text or fails with Order Error {
+    id = parse whole from (raw id) or fail with Order Error.invalid id(raw id)
+    order = find order (id) or fail
+    succeed with "order#{order.id}: {order.item} ({order.total cents} cents)"
+}
+
+public to status for error (err: Order Error) returning Whole {
+    check err {
+        when invalid id { return 400 }
+        when not found { return 404 }
+    }
+}
+
+public to message for error (err: Order Error) returning Text {
+    check err {
+        when invalid id(raw) { return "Invalid order id: {raw}" }
+        when not found(id) { return "Order {id} not found" }
     }
 }

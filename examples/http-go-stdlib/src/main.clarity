@@ -1,14 +1,8 @@
-module main
+from "./server" use { start server }
 
-import from "./server" { start_server }
-
-define function main() {
-    match start_server("127.0.0.1:8080") {
-        when ok(_done) {
-            print("Server stopped")
-        }
-        when error(reason) {
-            print("Server error: {reason}")
-        }
+to main {
+    check start server on ("127.0.0.1:8080") {
+        when ok { print("Server stopped") }
+        when error(reason) { print("Server error: {reason}") }
     }
 }

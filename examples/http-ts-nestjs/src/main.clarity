@@ -1,7 +1,5 @@
-module main
+from "./server" use { start server }
 
-import from "./server" { startServer }
-
-async define function main() {
-    await startServer(port: 3002)
+async to main {
+    wait for start server on (3002)
 }

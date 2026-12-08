@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::Target;
 use crate::diagnostics::Span;
-use crate::types::CheckedProgram;
+use crate::types::{CheckedPattern, CheckedProgram, CheckedStmt, CheckedStmtKind};
 
 #[derive(Debug, Clone)]
 pub struct GeneratedFile {
@@ -113,6 +113,42 @@ pub fn to_pascal_case(input: &str) -> String {
     }
 }
 
+/// Converts snake_case word lists (e.g. `lookup_order_text`, `total_cents`) into idiomatic
+/// `camelCase` (`lookupOrderText`, `totalCents`) while preserving leading `_` and single-word
+/// host identifiers verbatim.
+pub fn to_camel_case(input: &str) -> String {
+    let leading_underscores = input.bytes().take_while(|&b| b == b'_').count();
+    let rest = &input[leading_underscores..];
+    if !rest.contains('_') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    for _ in 0..leading_underscores {
+        out.push('_');
+    }
+    let mut first_part = true;
+    for part in rest.split('_') {
+        if part.is_empty() {
+            continue;
+        }
+        if first_part {
+            out.push_str(part);
+            first_part = false;
+        } else {
+            let mut chars = part.chars();
+            if let Some(c) = chars.next() {
+                out.push(c.to_ascii_uppercase());
+                out.extend(chars);
+            }
+        }
+    }
+    if out.is_empty() {
+        input.to_string()
+    } else {
+        out
+    }
+}
+
 pub fn escape_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -137,4 +173,123 @@ pub fn format_float(v: f64) -> String {
     } else {
         format!("{}.0", s)
     }
+}
+
+/// Flattens nested `CheckedPattern::Or` patterns into a list of `Or`-free patterns so all three
+/// codegen backends can emit simple linear nested checks without duplicating `Or` handling.
+pub fn expand_or_patterns(pat: &CheckedPattern) -> Vec<CheckedPattern> {
+    match pat {
+        CheckedPattern::Or(alts) => alts.iter().flat_map(expand_or_patterns).collect(),
+        CheckedPattern::Ok(inner) => expand_or_patterns(inner)
+            .into_iter()
+            .map(|p| CheckedPattern::Ok(Box::new(p)))
+            .collect(),
+        CheckedPattern::Error(inner) => expand_or_patterns(inner)
+            .into_iter()
+            .map(|p| CheckedPattern::Error(Box::new(p)))
+            .collect(),
+        CheckedPattern::Some(inner) => expand_or_patterns(inner)
+            .into_iter()
+            .map(|p| CheckedPattern::Some(Box::new(p)))
+            .collect(),
+        CheckedPattern::Variant {
+            module_id,
+            choice_name,
+            variant_name,
+            fields,
+        } => {
+            let mut acc: Vec<Vec<(String, crate::types::Type, CheckedPattern)>> = vec![vec![]];
+            for (fname, fty, fpat) in fields {
+                let expanded = expand_or_patterns(fpat);
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for ep in &expanded {
+                        let mut row = prefix.clone();
+                        row.push((fname.clone(), fty.clone(), ep.clone()));
+                        next.push(row);
+                    }
+                }
+                acc = next;
+            }
+            acc.into_iter()
+                .map(|fs| CheckedPattern::Variant {
+                    module_id: *module_id,
+                    choice_name: choice_name.clone(),
+                    variant_name: variant_name.clone(),
+                    fields: fs,
+                })
+                .collect()
+        }
+        CheckedPattern::Record {
+            module_id,
+            record_name,
+            fields,
+        } => {
+            let mut acc: Vec<Vec<(String, crate::types::Type, CheckedPattern)>> = vec![vec![]];
+            for (fname, fty, fpat) in fields {
+                let expanded = expand_or_patterns(fpat);
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for ep in &expanded {
+                        let mut row = prefix.clone();
+                        row.push((fname.clone(), fty.clone(), ep.clone()));
+                        next.push(row);
+                    }
+                }
+                acc = next;
+            }
+            acc.into_iter()
+                .map(|fs| CheckedPattern::Record {
+                    module_id: *module_id,
+                    record_name: record_name.clone(),
+                    fields: fs,
+                })
+                .collect()
+        }
+        CheckedPattern::List {
+            elem_ty,
+            elements,
+            rest,
+        } => {
+            let mut acc: Vec<Vec<CheckedPattern>> = vec![vec![]];
+            for el in elements {
+                let expanded = expand_or_patterns(el);
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for ep in &expanded {
+                        let mut row = prefix.clone();
+                        row.push(ep.clone());
+                        next.push(row);
+                    }
+                }
+                acc = next;
+            }
+            acc.into_iter()
+                .map(|els| CheckedPattern::List {
+                    elem_ty: elem_ty.clone(),
+                    elements: els,
+                    rest: rest.clone(),
+                })
+                .collect()
+        }
+        other => vec![other.clone()],
+    }
+}
+
+pub fn stmts_always_return(stmts: &[CheckedStmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        CheckedStmtKind::Return(_) => true,
+        CheckedStmtKind::If {
+            then_stmts,
+            else_stmts: Some(es),
+            ..
+        } => stmts_always_return(then_stmts) && stmts_always_return(es),
+        CheckedStmtKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| stmts_always_return(&a.body))
+        }
+        CheckedStmtKind::LetMatch { match_stmt, .. } => {
+            stmts_always_return(std::slice::from_ref(match_stmt.as_ref()))
+        }
+        _ => false,
+    })
 }

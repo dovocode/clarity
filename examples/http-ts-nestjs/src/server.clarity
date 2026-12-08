@@ -1,70 +1,51 @@
-module server
+from "./orders" use { Order Error, lookup order text, status for error, message for error }
 
-import from "./orders" {
-    OrderError,
-    lookupOrderText,
-    statusForError,
-    messageForError,
-}
+from typescript "reflect-metadata"
+from typescript "express" use { type Response }
+from typescript "@nestjs/common" use { Controller, Get, Param, Res, Injectable, Inject, Module }
+from typescript "@nestjs/core" use { NestFactory }
 
-use typescript "reflect-metadata"
-use typescript "express" { type Response }
-use typescript "@nestjs/common" {
-    Controller,
-    Get,
-    Param,
-    Res,
-    Injectable,
-    Inject,
-    Module,
-}
-use typescript "@nestjs/core" { NestFactory }
-
-mark as Injectable()
-public define class OrdersService {
-    public define method getOrderSummary(id: Text) returning Text or fails with OrderError {
-        return lookupOrderText(rawId: id)
+marked with Injectable()
+public class Orders Service {
+    public to get order summary for (id: Text) returning Text or fails with Order Error {
+        return lookup order text for (id)
     }
 }
 
-mark as Controller("")
-public define class OrdersController {
-    inject ordersService: OrdersService using Inject(OrdersService)
+marked with Controller("")
+public class Orders Controller {
+    needs orders service: Orders Service using Inject(Orders Service)
 
-    handle Get("health")
-    public define method health() returning Text {
+    handling Get("health")
+    public to health returning Text {
         return "ok"
     }
 
-    handle Get("orders/:id")
-    public define method getOrder(
-        orderId: Text from Param("id"),
-        response: Response from Res(),
-    ) {
-        let summary = call getOrderSummary(id: orderId) on ordersService
-        match summary {
-            when ok(body) => call status(200) on response then send(body)
+    handling Get("orders/:id")
+    public to get order for (order id: Text from Param("id")) replying on (response: Response from Res()) {
+        summary = ask orders service to get order summary for (order id)
+        check summary {
+            when ok(body) {
+                tell response to status(200) then send(body)
+            }
             when error(err) {
-                let statusCode = statusForError(err)
-                let errorMessage = messageForError(err)
-                call status(statusCode) on response then send(errorMessage)
+                code = status for error (err)
+                message = message for error (err)
+                tell response to status(code) then send(message)
             }
         }
     }
 }
 
-mark as Module({
-    controllers: [OrdersController],
-    providers: [OrdersService],
-})
-public define class AppModule {}
+marked with Module({ controllers: [Orders Controller], providers: [Orders Service] })
+public class App Module {}
 
-public async define function createApp() {
-    return await NestFactory.create(AppModule, { logger: false })
+public async to create app {
+    return wait for ask NestFactory to create(App Module, { logger: false })
 }
 
-public async define function startServer(port: Whole) {
-    let app = await createApp()
-    await app.listen(port)
+public async to start server on (port: Whole) {
+    app = wait for create app()
+    wait for tell app to listen(port)
     print("NestJS server listening on http://127.0.0.1:{port}")
 }

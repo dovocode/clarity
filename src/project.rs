@@ -395,7 +395,7 @@ fn parse_manifest(manifest_path: &Path) -> Result<(PathBuf, ProjectConfig), Diag
         let raw_val = v.trim();
 
         match section.as_str() {
-            "dependencies.typescript" => {
+            "dependencies.typescript" | "dependencies.ts" => {
                 let ver = parse_toml_string(raw_val).ok_or_else(|| {
                     Diagnostic::global(
                         "E200",
@@ -409,7 +409,7 @@ fn parse_manifest(manifest_path: &Path) -> Result<(PathBuf, ProjectConfig), Diag
                 })?;
                 cfg.ts_dependencies.insert(key, ver);
             }
-            "dev-dependencies.typescript" => {
+            "dev-dependencies.typescript" | "dev-dependencies.ts" => {
                 let ver = parse_toml_string(raw_val).ok_or_else(|| {
                     Diagnostic::global(
                         "E200",

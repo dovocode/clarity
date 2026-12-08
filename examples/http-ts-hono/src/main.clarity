@@ -1,7 +1,5 @@
-module main
+from "./server" use { start server }
 
-import from "./server" { startServer }
-
-define function main() {
-    startServer(port: 3000)
+to main {
+    start server on (3000)
 }

@@ -19,6 +19,7 @@ struct ExportedFunctionSig {
     public: bool,
     is_async: bool,
     is_generator: bool,
+    phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
 }
@@ -27,6 +28,7 @@ struct ExportedFunctionSig {
 struct ClassMethodSig {
     is_async: bool,
     is_generator: bool,
+    phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
 }
@@ -69,6 +71,7 @@ struct ImportedFunctionRef {
     name: String,
     is_async: bool,
     is_generator: bool,
+    phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
     inferred_ret: bool,
@@ -91,6 +94,7 @@ struct ModuleScope {
     external_types: BTreeMap<String, CheckedExternalType>,
     external_decorators: BTreeMap<String, CheckedExternalDecorator>,
     external_callables: BTreeMap<String, CheckedExternalCallable>,
+    external_phrase_slots: HashMap<String, Vec<Vec<String>>>,
     records: HashMap<String, CheckedRecord>,
     choices: HashMap<String, CheckedChoice>,
     classes: HashMap<String, ClassSig>,
@@ -162,6 +166,7 @@ impl<'a> ProjectChecker<'a> {
             external_types: BTreeMap::new(),
             external_decorators: BTreeMap::new(),
             external_callables: BTreeMap::new(),
+            external_phrase_slots: HashMap::new(),
             records: HashMap::new(),
             choices: HashMap::new(),
             classes: HashMap::new(),
@@ -277,6 +282,7 @@ impl<'a> ProjectChecker<'a> {
                     public,
                     is_async,
                     is_generator,
+                    phrase_slots,
                     params,
                     ret,
                 }) = src_exports.functions.get(&item.name)
@@ -285,8 +291,9 @@ impl<'a> ProjectChecker<'a> {
                         self.diagnostics.push(Diagnostic::error(
                             "E205",
                             format!(
-                                "Function '{}' in module '{}' is private; mark it 'public'",
-                                item.name, src_mod_name
+                                "Action '{}' in module '{}' is private; mark it 'public'",
+                                item.name.replace('_', " "),
+                                src_mod_name
                             ),
                             item.span,
                         ));
@@ -298,6 +305,7 @@ impl<'a> ProjectChecker<'a> {
                             name: item.name.clone(),
                             is_async: *is_async,
                             is_generator: *is_generator,
+                            phrase_slots: phrase_slots.clone(),
                             params: params.clone(),
                             ret: ret.clone(),
                             inferred_ret: false,
@@ -596,6 +604,7 @@ impl<'a> ProjectChecker<'a> {
                     kind,
                     is_async,
                     name,
+                    phrase_slots,
                     params,
                     return_type,
                     fallible_text,
@@ -612,12 +621,16 @@ impl<'a> ProjectChecker<'a> {
                         self.diagnostics.push(Diagnostic::error(
                             "E403",
                             format!(
-                                "External {:?} '{}' must take a receiver as its first parameter",
+                                "External {:?} '{}' must take a receiver parameter",
                                 kind, name
                             ),
                             *span,
                         ));
                     }
+                    let self_param_index = params
+                        .iter()
+                        .position(|p| p.name == "self")
+                        .unwrap_or(0);
                     let mut resolved_params = Vec::new();
                     let mut borrowed_params = Vec::new();
                     let mut param_casts = Vec::new();
@@ -648,11 +661,16 @@ impl<'a> ProjectChecker<'a> {
                         kind: *kind,
                         target_symbol: target_symbol.clone(),
                         ts_import_style: *ts_import_style,
+                        self_param_index,
                         borrowed_params,
                         param_casts,
                         fallible_text: *fallible_text,
                         raw_return_type,
                     };
+                    scope
+                        .external_phrase_slots
+                        .entry(name.clone())
+                        .or_insert_with(|| phrase_slots.clone());
 
                     if let Some(existing) = scope.external_callables.get_mut(name) {
                         let existing_param_tys: Vec<&Type> =
@@ -723,6 +741,7 @@ impl<'a> ProjectChecker<'a> {
                     ClassMethodSig {
                         is_async: meth.is_async,
                         is_generator: meth.is_generator,
+                        phrase_slots: meth.phrase_slots.clone(),
                         params: mparams,
                         ret: mret,
                     },
@@ -767,6 +786,7 @@ impl<'a> ProjectChecker<'a> {
                     name: func.name.clone(),
                     is_async: func.is_async,
                     is_generator: func.is_generator,
+                    phrase_slots: func.phrase_slots.clone(),
                     params: params.clone(),
                     ret: ret.clone(),
                     inferred_ret,
@@ -778,6 +798,7 @@ impl<'a> ProjectChecker<'a> {
                     public: func.public,
                     is_async: func.is_async,
                     is_generator: func.is_generator,
+                    phrase_slots: func.phrase_slots.clone(),
                     params,
                     ret,
                 },
@@ -1197,6 +1218,316 @@ impl<'a> ProjectChecker<'a> {
     fn lookup_choice(&self, module_id: usize, name: &str) -> Option<&CheckedChoice> {
         self.scopes.get(module_id)?.choices.get(name)
     }
+
+    // --- Maranget usefulness matrix for deep pattern exhaustiveness & dead-arm detection ---
+
+    fn pattern_is_useful(
+        &self,
+        matrix: &[Vec<CheckedPattern>],
+        vector: &[CheckedPattern],
+        types: &[Type],
+    ) -> bool {
+        if vector.is_empty() {
+            return matrix.is_empty();
+        }
+        let first = &vector[0];
+        let rest_vec = &vector[1..];
+        let ty = &types[0];
+        let rest_tys = &types[1..];
+
+        // Expand Or-patterns in vector
+        if let CheckedPattern::Or(alts) = first {
+            return alts.iter().any(|alt| {
+                let mut v = Vec::with_capacity(vector.len());
+                v.push(alt.clone());
+                v.extend_from_slice(rest_vec);
+                self.pattern_is_useful(matrix, &v, types)
+            });
+        }
+
+        // Expand Or-patterns in column 0 of matrix
+        let expanded = expand_matrix_col0(matrix);
+
+        if let Some((ctor, sub_pats, sub_tys)) = self.decompose_pattern(first, ty) {
+            let spec_m = self.specialize_matrix(&expanded, &ctor, ty, sub_tys.len());
+            let mut new_vec = sub_pats;
+            new_vec.extend_from_slice(rest_vec);
+            let mut new_tys = sub_tys;
+            new_tys.extend_from_slice(rest_tys);
+            return self.pattern_is_useful(&spec_m, &new_vec, &new_tys);
+        }
+
+        // `first` is Wildcard or Bind
+        if let Some(all_ctors) = self.complete_constructors(ty) {
+            let mut present = Vec::new();
+            for row in &expanded {
+                if let Some((c, _, _)) = self.decompose_pattern(&row[0], ty)
+                    && !present.contains(&c)
+                {
+                    present.push(c);
+                }
+            }
+            let is_complete = all_ctors.iter().all(|(c, _)| present.contains(c));
+            if is_complete {
+                for (ctor, sub_tys) in all_ctors {
+                    let spec_m = self.specialize_matrix(&expanded, &ctor, ty, sub_tys.len());
+                    let mut new_vec = vec![CheckedPattern::Wildcard; sub_tys.len()];
+                    new_vec.extend_from_slice(rest_vec);
+                    let mut new_tys = sub_tys;
+                    new_tys.extend_from_slice(rest_tys);
+                    if self.pattern_is_useful(&spec_m, &new_vec, &new_tys) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        let def_m = default_matrix(&expanded);
+        self.pattern_is_useful(&def_m, rest_vec, rest_tys)
+    }
+
+    fn find_missing_pattern(
+        &self,
+        matrix: &[Vec<CheckedPattern>],
+        types: &[Type],
+    ) -> Option<String> {
+        let witness = self.find_missing_witness(matrix, types)?;
+        witness.into_iter().next()
+    }
+
+    fn find_missing_witness(
+        &self,
+        matrix: &[Vec<CheckedPattern>],
+        types: &[Type],
+    ) -> Option<Vec<String>> {
+        if types.is_empty() {
+            return if matrix.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            };
+        }
+        let expanded = expand_matrix_col0(matrix);
+        let ty = &types[0];
+        let rest_tys = &types[1..];
+
+        if let Some(all_ctors) = self.complete_constructors(ty) {
+            let mut present = Vec::new();
+            for row in &expanded {
+                if let Some((c, _, _)) = self.decompose_pattern(&row[0], ty)
+                    && !present.contains(&c)
+                {
+                    present.push(c);
+                }
+            }
+            let is_complete = all_ctors.iter().all(|(c, _)| present.contains(c));
+            if is_complete {
+                for (ctor, sub_tys) in all_ctors {
+                    let spec_m = self.specialize_matrix(&expanded, &ctor, ty, sub_tys.len());
+                    let mut new_tys = sub_tys.clone();
+                    new_tys.extend_from_slice(rest_tys);
+                    if let Some(mut sub_w) = self.find_missing_witness(&spec_m, &new_tys) {
+                        let tail = sub_w.split_off(sub_tys.len());
+                        let formatted = format_ctor_witness(&ctor, &sub_w);
+                        let mut out = vec![formatted];
+                        out.extend(tail);
+                        return Some(out);
+                    }
+                }
+                return None;
+            }
+            // At least one constructor is missing from col 0: check default matrix first
+            let def_m = default_matrix(&expanded);
+            if let Some(tail) = self.find_missing_witness(&def_m, rest_tys) {
+                let head = if present.is_empty() {
+                    "anything else".to_string()
+                } else if let Some((missing_c, missing_tys)) =
+                    all_ctors.iter().find(|(c, _)| !present.contains(c))
+                {
+                    let wilds = vec!["_".to_string(); missing_tys.len()];
+                    format_ctor_witness(missing_c, &wilds)
+                } else {
+                    "anything else".to_string()
+                };
+                let mut out = vec![head];
+                out.extend(tail);
+                return Some(out);
+            }
+            return None;
+        }
+
+        // Open/infinite domain (`Whole`, `Decimal`, `Text`, `Host`): requires default row coverage
+        let def_m = default_matrix(&expanded);
+        let tail = self.find_missing_witness(&def_m, rest_tys)?;
+        let mut out = vec!["anything else".to_string()];
+        out.extend(tail);
+        Some(out)
+    }
+
+    fn complete_constructors(&self, ty: &Type) -> Option<Vec<(PatCtor, Vec<Type>)>> {
+        match ty {
+            Type::Flag => Some(vec![
+                (PatCtor::Bool(true), vec![]),
+                (PatCtor::Bool(false), vec![]),
+            ]),
+            Type::Optional(inner) => Some(vec![
+                (PatCtor::Some, vec![(**inner).clone()]),
+                (PatCtor::None, vec![]),
+            ]),
+            Type::Result(ok, err) => Some(vec![
+                (PatCtor::Ok, vec![(**ok).clone()]),
+                (PatCtor::Error, vec![(**err).clone()]),
+            ]),
+            Type::Choice { module_id, name } => {
+                let ch = self.lookup_choice(*module_id, name)?;
+                Some(
+                    ch.variants
+                        .iter()
+                        .map(|v| {
+                            (
+                                PatCtor::Variant(v.name.clone()),
+                                v.fields.iter().map(|(_, t)| t.clone()).collect(),
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            Type::Record { module_id, name } => {
+                let rec = self.lookup_record(*module_id, name)?;
+                Some(vec![(
+                    PatCtor::Record(name.clone()),
+                    rec.fields.iter().map(|(_, t)| t.clone()).collect(),
+                )])
+            }
+            Type::List(elem) => Some(vec![
+                (PatCtor::ListNil, vec![]),
+                (PatCtor::ListCons, vec![(**elem).clone(), ty.clone()]),
+            ]),
+            _ => None,
+        }
+    }
+
+    fn decompose_pattern(
+        &self,
+        pat: &CheckedPattern,
+        ty: &Type,
+    ) -> Option<(PatCtor, Vec<CheckedPattern>, Vec<Type>)> {
+        match pat {
+            CheckedPattern::Wildcard | CheckedPattern::Bind { .. } => None,
+            CheckedPattern::IntLit(v) => Some((PatCtor::Int(*v), vec![], vec![])),
+            CheckedPattern::DecimalLit(v) => {
+                Some((PatCtor::Decimal(v.to_bits()), vec![], vec![]))
+            }
+            CheckedPattern::BoolLit(b) => Some((PatCtor::Bool(*b), vec![], vec![])),
+            CheckedPattern::StringLit(s) => Some((PatCtor::Str(s.clone()), vec![], vec![])),
+            CheckedPattern::None => Some((PatCtor::None, vec![], vec![])),
+            CheckedPattern::Some(inner) => {
+                let inner_ty = match ty {
+                    Type::Optional(t) => (**t).clone(),
+                    _ => Type::Unknown,
+                };
+                Some((PatCtor::Some, vec![(**inner).clone()], vec![inner_ty]))
+            }
+            CheckedPattern::Ok(inner) => {
+                let ok_ty = match ty {
+                    Type::Result(o, _) => (**o).clone(),
+                    _ => Type::Unknown,
+                };
+                Some((PatCtor::Ok, vec![(**inner).clone()], vec![ok_ty]))
+            }
+            CheckedPattern::Error(inner) => {
+                let err_ty = match ty {
+                    Type::Result(_, e) => (**e).clone(),
+                    _ => Type::Unknown,
+                };
+                Some((PatCtor::Error, vec![(**inner).clone()], vec![err_ty]))
+            }
+            CheckedPattern::Variant {
+                variant_name,
+                fields,
+                ..
+            } => Some((
+                PatCtor::Variant(variant_name.clone()),
+                fields.iter().map(|(_, _, p)| p.clone()).collect(),
+                fields.iter().map(|(_, t, _)| t.clone()).collect(),
+            )),
+            CheckedPattern::Record {
+                module_id,
+                record_name,
+                fields,
+            } => {
+                let rec = self.lookup_record(*module_id, record_name)?;
+                let mut sub_pats = Vec::with_capacity(rec.fields.len());
+                let mut sub_tys = Vec::with_capacity(rec.fields.len());
+                for (fname, fty) in &rec.fields {
+                    let sub = fields
+                        .iter()
+                        .find(|(n, _, _)| n == fname)
+                        .map(|(_, _, p)| p.clone())
+                        .unwrap_or(CheckedPattern::Wildcard);
+                    sub_pats.push(sub);
+                    sub_tys.push(fty.clone());
+                }
+                Some((PatCtor::Record(record_name.clone()), sub_pats, sub_tys))
+            }
+            CheckedPattern::List {
+                elem_ty,
+                elements,
+                rest,
+            } => {
+                if elements.is_empty() {
+                    if rest.is_some() {
+                        None // `[then rest]` matches any list
+                    } else {
+                        Some((PatCtor::ListNil, vec![], vec![]))
+                    }
+                } else {
+                    let head = elements[0].clone();
+                    let tail = if elements.len() == 1 && rest.is_some() {
+                        CheckedPattern::Wildcard
+                    } else {
+                        CheckedPattern::List {
+                            elem_ty: elem_ty.clone(),
+                            elements: elements[1..].to_vec(),
+                            rest: rest.clone(),
+                        }
+                    };
+                    Some((
+                        PatCtor::ListCons,
+                        vec![head, tail],
+                        vec![elem_ty.clone(), Type::List(Box::new(elem_ty.clone()))],
+                    ))
+                }
+            }
+            CheckedPattern::Or(_) => None,
+        }
+    }
+
+    fn specialize_matrix(
+        &self,
+        matrix: &[Vec<CheckedPattern>],
+        ctor: &PatCtor,
+        ty: &Type,
+        arity: usize,
+    ) -> Vec<Vec<CheckedPattern>> {
+        let mut out = Vec::new();
+        for row in matrix {
+            if let Some((c, sub_pats, _)) = self.decompose_pattern(&row[0], ty) {
+                if &c == ctor {
+                    let mut new_row = sub_pats;
+                    new_row.extend_from_slice(&row[1..]);
+                    out.push(new_row);
+                }
+            } else {
+                // Wildcard or Bind matches every constructor
+                let mut new_row = vec![CheckedPattern::Wildcard; arity];
+                new_row.extend_from_slice(&row[1..]);
+                out.push(new_row);
+            }
+        }
+        out
+    }
 }
 
 struct FuncChecker<'a, 'b> {
@@ -1281,7 +1612,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     format!("Cannot mutate immutable variable '{}'", name),
                     span,
                 )
-                .with_hint(format!("Declare it as 'let mutable {} = ...'", name)),
+                .with_hint(format!("Declare it with 'var {} = ...'", name)),
             );
         }
         if binding.depth < self.capture_boundary_depth {
@@ -1289,7 +1620,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 Diagnostic::error(
                     "E316",
                     format!(
-                        "Cannot mutate captured outer variable '{}' inside a lambda (borrow-proof safety)",
+                        "Cannot mutate captured outer variable '{}' inside a lambda",
                         name
                     ),
                     span,
@@ -1302,12 +1633,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 Diagnostic::error(
                     "E318",
                     format!(
-                        "Cannot mutate '{}' while iterating over it (borrow-proof safety)",
+                        "Cannot mutate '{}' while iterating over it",
                         name
                     ),
                     span,
                 )
-                .with_hint("Collect updates into a separate mutable collection and apply them after the loop"),
+                .with_hint("Collect updates into a separate 'var' collection and apply them after the loop"),
             );
         }
     }
@@ -1321,7 +1652,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 Diagnostic::error(
                     "E317",
                     format!(
-                        "External handle '{}' was already moved and cannot be used again",
+                        "Single-use value '{}' was already moved and cannot be used again",
                         name
                     ),
                     span,
@@ -1338,12 +1669,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     Diagnostic::error(
                         "E317",
                         format!(
-                            "Cannot consume outer external handle '{}' inside a loop (would move on first iteration)",
+                            "Cannot consume outer single-use value '{}' inside a loop (would move on first iteration)",
                             name
                         ),
                         span,
                     )
-                    .with_hint("Mark the external parameter as 'borrowed' or create the handle inside the loop"),
+                    .with_hint("Mark the external parameter as 'borrowed' or create the value inside the loop"),
                 );
                 return;
             }
@@ -1352,12 +1683,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     Diagnostic::error(
                         "E317",
                         format!(
-                            "Cannot consume captured external handle '{}' inside a lambda",
+                            "Cannot consume captured single-use value '{}' inside a lambda",
                             name
                         ),
                         span,
                     )
-                    .with_hint("Mark the external parameter as 'borrowed' or pass the handle directly"),
+                    .with_hint("Mark the external parameter as 'borrowed' or pass the value directly"),
                 );
                 return;
             }
@@ -1446,7 +1777,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 format!("Could not infer type of '{}'", name),
                                 stmt.span,
                             )
-                            .with_hint("Add an explicit type annotation, e.g. 'let items: List of Text = []'"),
+                            .with_hint("Add an explicit type annotation, e.g. 'let items: List<Text> = []'"),
                         );
                     }
                     val.ty.clone()
@@ -1458,6 +1789,31 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ty: final_ty,
                     value: val,
                 }
+            }
+            StmtKind::LetMatch {
+                name,
+                mutable,
+                ty,
+                subject,
+                arms,
+            } => self.check_let_match_stmt(name, *mutable, ty.as_ref(), subject, arms, stmt.span)?,
+            StmtKind::LetOrReturn {
+                name,
+                mutable,
+                ty,
+                value,
+                fallback,
+            } => self.check_let_or_return_stmt(
+                name,
+                *mutable,
+                ty.as_ref(),
+                value,
+                fallback,
+                stmt.span,
+            )?,
+            StmtKind::Discard(expr) => {
+                let checked = self.check_expr(expr, None);
+                CheckedStmtKind::Discard(checked)
             }
             StmtKind::Set { name, value } => {
                 let Some(binding) = self.lookup_local(name) else {
@@ -1794,10 +2150,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             self.checker.diagnostics.push(
                                 Diagnostic::error(
                                     "E303",
-                                    "Cannot iterate over a Stream with synchronous 'for each'",
+                                    "Cannot iterate over a Stream with synchronous 'for'",
                                     expr.span,
                                 )
-                                .with_hint("Use 'for each await item in stream { ... }' inside an async function or generator"),
+                                .with_hint("Use 'for await item in stream { ... }' inside an 'async fn' or 'stream fn'"),
                             );
                             return None;
                         }
@@ -1817,10 +2173,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(
                         Diagnostic::error(
                             "E319",
-                            "'for each await' can only be used inside an 'async' function, method, or generator",
+                            "'for await' can only be used inside an 'async fn' or 'stream fn'",
                             stmt.span,
                         )
-                        .with_hint("Mark the enclosing function, method, or generator with 'async'"),
+                        .with_hint("Mark the enclosing function with 'async fn' or 'stream fn'"),
                     );
                 }
                 let checked_stream = self.check_expr(stream, None);
@@ -1834,7 +2190,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
-                            format!("'for each await' expects a Stream, found '{}'", other),
+                            format!("'for await' expects a Stream, found '{}'", other),
                             stream.span,
                         ));
                         Type::Unknown
@@ -1875,6 +2231,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
             }
             StmtKind::Match { subject, arms } => self.check_match_stmt(subject, arms, stmt.span)?,
+            StmtKind::MatchTarget { arms } => self.check_match_target_stmt(arms, stmt.span)?,
             StmtKind::Return(expr_opt) => {
                 if self.yield_type.is_some() {
                     if let Some(expr) = expr_opt {
@@ -1936,10 +2293,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(
                         Diagnostic::error(
                             "E320",
-                            "'yield' can only be used inside an 'async define generator'",
+                            "'yield' can only be used inside a 'stream fn'",
                             stmt.span,
                         )
-                        .with_hint("Declare an async generator with 'async define generator name(...) emitting T'"),
+                        .with_hint("Declare a stream with 'stream fn name(...) -> Stream<T>'"),
                     );
                     let ce = self.check_expr(expr, None);
                     return Some(CheckedStmt {
@@ -1967,10 +2324,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(
                         Diagnostic::error(
                             "E320",
-                            "'yield all' can only be used inside an 'async define generator'",
+                            "'yield all' can only be used inside a 'stream fn'",
                             stmt.span,
                         )
-                        .with_hint("Declare an async generator with 'async define generator name(...) emitting T'"),
+                        .with_hint("Declare a stream with 'stream fn name(...) -> Stream<T>'"),
                     );
                     let ce = self.check_expr(expr, None);
                     return Some(CheckedStmt {
@@ -1986,7 +2343,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             self.checker.diagnostics.push(Diagnostic::error(
                                 "E303",
                                 format!(
-                                    "'yield all' stream item type mismatch: expected 'Stream of {}', found 'Stream of {}'",
+                                    "'yield all' stream item type mismatch: expected 'Stream<{}>', found 'Stream<{}>'",
                                     expected_item, actual_item
                                 ),
                                 expr.span,
@@ -1998,7 +2355,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'yield all' expects 'Stream of {}', found '{}'",
+                                "'yield all' expects 'Stream<{}>', found '{}'",
                                 expected_item, other
                             ),
                             expr.span,
@@ -2011,7 +2368,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if self.loop_depth == 0 {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E307",
-                        "'stop' can only be used inside a loop",
+                        "'break' can only be used inside a loop",
                         stmt.span,
                     ));
                 }
@@ -2021,13 +2378,87 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if self.loop_depth == 0 {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E307",
-                        "'skip' can only be used inside a loop",
+                        "'continue' can only be used inside a loop",
                         stmt.span,
                     ));
                 }
                 CheckedStmtKind::Skip
             }
             StmtKind::Expr(expr) => {
+                if let ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = &expr.kind
+                    && let ExprKind::Ident(var_name) = &receiver.kind
+                    && let Some(binding) = self.lookup_local(var_name)
+                {
+                    if method == "push"
+                        && matches!(binding.ty, Type::List(_))
+                        && args.len() == 1
+                        && args[0].name.is_none()
+                    {
+                        self.check_mutation_allowed(var_name, &binding, stmt.span);
+                        let Type::List(inner) = binding.ty else {
+                            unreachable!();
+                        };
+                        let elem_ty = *inner;
+                        let mut val = self.check_expr(&args[0].value, Some(&elem_ty));
+                        if !types_compatible(&elem_ty, &val.ty) {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!(
+                                    "Cannot push value of type '{}' to 'List<{}>'",
+                                    val.ty, elem_ty
+                                ),
+                                args[0].span,
+                            ));
+                        } else {
+                            patch_expr_type(&mut val, &elem_ty);
+                        }
+                        return Some(CheckedStmt {
+                            kind: CheckedStmtKind::Append {
+                                value: val,
+                                target: var_name.clone(),
+                                elem_ty,
+                            },
+                            span: stmt.span,
+                        });
+                    }
+                    if method == "remove"
+                        && matches!(binding.ty, Type::Map(_, _))
+                        && args.len() == 1
+                        && args[0].name.is_none()
+                    {
+                        self.check_mutation_allowed(var_name, &binding, stmt.span);
+                        let Type::Map(k_ty, _) = binding.ty else {
+                            unreachable!();
+                        };
+                        let key_ty = *k_ty;
+                        let mut checked_key = self.check_expr(&args[0].value, Some(&key_ty));
+                        if !types_compatible(&key_ty, &checked_key.ty) {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!(
+                                    "Map '{}' expects key of type '{}', found '{}'",
+                                    var_name, key_ty, checked_key.ty
+                                ),
+                                args[0].span,
+                            ));
+                        } else {
+                            patch_expr_type(&mut checked_key, &key_ty);
+                        }
+                        return Some(CheckedStmt {
+                            kind: CheckedStmtKind::Remove {
+                                key: checked_key,
+                                target: var_name.clone(),
+                                key_ty,
+                            },
+                            span: stmt.span,
+                        });
+                    }
+                }
                 let checked = self.check_expr(expr, None);
                 CheckedStmtKind::Expr(checked)
             }
@@ -2069,288 +2500,787 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
     }
 
+    fn check_match_target_stmt(
+        &mut self,
+        arms: &[TargetMatchArm],
+        span: Span,
+    ) -> Option<CheckedStmtKind> {
+        let mut map: HashMap<Target, Vec<CheckedStmt>> = HashMap::new();
+        let mut covered: HashSet<Target> = HashSet::new();
+        let saved_targets = self.required_targets.clone();
+        let saved_moved = self.moved_externals.clone();
+        let mut merged_moved = saved_moved.clone();
+
+        for arm in arms {
+            let mut active_in_arm = Vec::new();
+            for &t in &arm.targets {
+                if !covered.insert(t) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E404",
+                        format!("Duplicate target '{}' in 'match target'", t.as_str()),
+                        arm.span,
+                    ));
+                    continue;
+                }
+                if saved_targets.contains(&t) {
+                    active_in_arm.push(t);
+                }
+            }
+            if active_in_arm.is_empty() {
+                continue;
+            }
+            self.required_targets = active_in_arm.clone();
+            self.moved_externals = saved_moved.clone();
+            let checked_body = self.check_block(&arm.body);
+            if !block_always_returns(&checked_body) {
+                merged_moved.extend(self.moved_externals.clone());
+            }
+            for t in active_in_arm {
+                map.insert(t, checked_body.clone());
+            }
+        }
+        self.required_targets = saved_targets.clone();
+        self.moved_externals = merged_moved;
+
+        for req in &saved_targets {
+            if !covered.contains(req) {
+                self.checker.diagnostics.push(Diagnostic::error(
+                    "E401",
+                    format!(
+                        "'match target' is missing an arm for target '{}'",
+                        req.as_str()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        Some(CheckedStmtKind::TargetBlock(map))
+    }
+
+    fn check_let_or_return_stmt(
+        &mut self,
+        name: &str,
+        mutable: bool,
+        ty: Option<&TypeExpr>,
+        value: &Expr,
+        fallback: &Expr,
+        span: Span,
+    ) -> Option<CheckedStmtKind> {
+        if self.yield_type.is_some() {
+            self.checker.diagnostics.push(
+                Diagnostic::error(
+                    "E321",
+                    "'or return <value>' cannot return a value inside a 'stream to' action",
+                    span,
+                )
+                .with_hint("Use 'or fail' or handle the missing case with 'check' and bare 'return'"),
+            );
+        }
+        let annotated = ty.map(|t| self.checker.resolve_type_in_module(self.mod_idx, t));
+        if let Some(ref ann) = annotated {
+            self.checker
+                .verify_type_available_for_targets(ann, &self.required_targets, span);
+        }
+        let checked_val = self.check_expr(value, None);
+        let (inner_ty, is_option) = match checked_val.ty.clone() {
+            Type::Optional(t) => (*t, true),
+            Type::Result(t, _) => (*t, false),
+            Type::Host { target, .. } => (
+                Type::Host {
+                    target,
+                    go_type: None,
+                },
+                false,
+            ),
+            other => {
+                self.checker.diagnostics.push(Diagnostic::error(
+                    "E303",
+                    format!(
+                        "'or return' requires an optional or fallible value, found '{}'",
+                        other
+                    ),
+                    value.span,
+                ));
+                (Type::Unknown, true)
+            }
+        };
+
+        let exp_ret = if self.expected_return != Type::Unknown {
+            Some(self.expected_return.clone())
+        } else {
+            self.inferred_return.clone()
+        };
+        let mut checked_fb = self.check_expr(fallback, exp_ret.as_ref());
+        if self.expected_return == Type::Unknown {
+            self.record_inferred_return(&checked_fb.ty, fallback.span);
+        } else if !types_compatible(&self.expected_return, &checked_fb.ty) {
+            self.checker.diagnostics.push(Diagnostic::error(
+                "E303",
+                format!(
+                    "Return type mismatch in 'or return': expected '{}', found '{}'",
+                    self.expected_return, checked_fb.ty
+                ),
+                fallback.span,
+            ));
+        } else {
+            let er = self.expected_return.clone();
+            patch_expr_type(&mut checked_fb, &er);
+        }
+
+        let final_ty = if let Some(ann) = annotated {
+            if !types_compatible(&ann, &inner_ty) {
+                self.checker.diagnostics.push(Diagnostic::error(
+                    "E303",
+                    format!(
+                        "Cannot bind unwrapped value of type '{}' to '{}' of type '{}'",
+                        inner_ty, name, ann
+                    ),
+                    value.span,
+                ));
+            }
+            ann
+        } else {
+            inner_ty
+        };
+
+        self.define_local(name.to_string(), final_ty.clone(), mutable);
+        Some(CheckedStmtKind::LetOrReturn {
+            name: name.to_string(),
+            mutable,
+            ty: final_ty,
+            expr: checked_val,
+            fallback: checked_fb,
+            is_option,
+        })
+    }
+
+    fn check_let_match_stmt(
+        &mut self,
+        name: &str,
+        mutable: bool,
+        ty: Option<&TypeExpr>,
+        subject: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> Option<CheckedStmtKind> {
+        let annotated = ty.map(|t| self.checker.resolve_type_in_module(self.mod_idx, t));
+        if let Some(ref ann) = annotated {
+            self.checker
+                .verify_type_available_for_targets(ann, &self.required_targets, span);
+        }
+        let mut inferred_ty: Option<Type> = annotated.clone();
+        let mut match_kind = self.check_deep_match(
+            subject,
+            arms,
+            span,
+            Some((name, &mut inferred_ty)),
+        )?;
+
+        let final_ty = annotated.unwrap_or_else(|| inferred_ty.unwrap_or(Type::Unknown));
+        if final_ty.contains_unknown() {
+            self.checker.diagnostics.push(
+                Diagnostic::error(
+                    "E315",
+                    format!("Could not infer type of '{}'", name.replace('_', " ")),
+                    span,
+                )
+                .with_hint(format!(
+                    "Add an explicit type annotation: '{}: My Type = check ...'",
+                    name.replace('_', " ")
+                )),
+            );
+        } else {
+            patch_let_match_arms(&mut match_kind, &final_ty);
+        }
+        self.define_local(name.to_string(), final_ty.clone(), mutable);
+        Some(CheckedStmtKind::LetMatch {
+            name: name.to_string(),
+            mutable,
+            ty: final_ty,
+            match_stmt: Box::new(CheckedStmt {
+                kind: match_kind,
+                span,
+            }),
+        })
+    }
+
     fn check_match_stmt(
         &mut self,
         subject: &Expr,
         arms: &[MatchArm],
         span: Span,
     ) -> Option<CheckedStmtKind> {
+        self.check_deep_match(subject, arms, span, None)
+    }
+
+    fn check_deep_match(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+        mut assign_to: Option<(&str, &mut Option<Type>)>,
+    ) -> Option<CheckedStmtKind> {
         let checked_subject = self.check_expr(subject, None);
-        match checked_subject.ty.clone() {
-            Type::Choice { module_id, name } => {
-                let choice = self.checker.lookup_choice(module_id, &name)?.clone();
-                let mut covered = HashSet::new();
-                let mut has_wildcard = false;
-                let mut checked_arms = Vec::new();
+        let subj_ty = checked_subject.ty.clone();
 
-                let saved_moved = self.moved_externals.clone();
-                let mut merged_moved = saved_moved.clone();
+        let saved_moved = self.moved_externals.clone();
+        let mut merged_moved = saved_moved.clone();
+        let mut checked_arms: Vec<CheckedMatchArm> = Vec::with_capacity(arms.len());
+        let mut covered_rows: Vec<Vec<CheckedPattern>> = Vec::new();
 
-                for arm in arms {
-                    self.moved_externals = saved_moved.clone();
-                    match &arm.pattern.kind {
-                        PatternKind::Wildcard => {
-                            has_wildcard = true;
-                            let body = self.check_block(&arm.body);
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            checked_arms.push(CheckedChoiceArm {
-                                variant_name: None,
-                                bindings: Vec::new(),
-                                body,
+        for arm in arms {
+            self.moved_externals = saved_moved.clone();
+            let mut bindings: BTreeMap<String, (Type, Span)> = BTreeMap::new();
+            let checked_pat = self.check_pattern(&arm.pattern, &subj_ty, &mut bindings);
+
+            // Dead/unreachable arm check against prior unguarded arms
+            if subj_ty != Type::Unknown
+                && !self
+                    .checker
+                    .pattern_is_useful(&covered_rows, std::slice::from_ref(&checked_pat), std::slice::from_ref(&subj_ty))
+            {
+                let mut diag = Diagnostic::error(
+                    "E311",
+                    "Unreachable 'when' arm (already covered by earlier arms)",
+                    arm.pattern.span,
+                );
+                if matches!(subj_ty, Type::Choice { .. }) {
+                    diag = diag.with_hint(
+                        "Check whether an earlier 'when' arm misspelled a variant name or already matched all remaining cases",
+                    );
+                }
+                self.checker.diagnostics.push(diag);
+            }
+
+            self.push_scope();
+            for (b_name, (b_ty, _)) in &bindings {
+                if b_name != "_" {
+                    self.define_local(b_name.clone(), b_ty.clone(), false);
+                }
+            }
+
+            let checked_guard = if let Some(guard_expr) = &arm.guard {
+                let g = self.check_expr(guard_expr, Some(&Type::Flag));
+                if g.ty != Type::Flag && g.ty != Type::Unknown {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Condition in 'where' guard must be 'Boolean', found '{}'",
+                            g.ty
+                        ),
+                        guard_expr.span,
+                    ));
+                }
+                Some(g)
+            } else {
+                None
+            };
+
+            let body = if let Some((target_name, inferred_ty)) = assign_to.as_mut() {
+                self.check_let_match_arm_body(&arm.body, target_name, inferred_ty)
+            } else {
+                self.check_block_inner(&arm.body)
+            };
+            self.pop_scope();
+
+            if !block_always_returns(&body) {
+                merged_moved.extend(self.moved_externals.clone());
+            }
+
+            if checked_guard.is_none() {
+                covered_rows.push(vec![checked_pat.clone()]);
+            }
+
+            checked_arms.push(CheckedMatchArm {
+                pattern: checked_pat,
+                guard: checked_guard,
+                body,
+            });
+        }
+        self.moved_externals = merged_moved;
+
+        // Exhaustiveness check using Maranget usefulness matrix on unguarded arms
+        if subj_ty != Type::Unknown
+            && let Some(witness) = self
+                .checker
+                .find_missing_pattern(&covered_rows, std::slice::from_ref(&subj_ty))
+        {
+            self.checker.diagnostics.push(Diagnostic::error(
+                "E310",
+                format!(
+                    "Non-exhaustive 'check' on '{}': missing case '{}'",
+                    subj_ty, witness
+                ),
+                span,
+            ));
+        }
+
+        Some(CheckedStmtKind::Match {
+            subject: checked_subject,
+            arms: checked_arms,
+        })
+    }
+
+    fn check_let_match_arm_body(
+        &mut self,
+        body: &Block,
+        target_name: &str,
+        inferred_ty: &mut Option<Type>,
+    ) -> Vec<CheckedStmt> {
+        let Some((last, prefix)) = body.stmts.split_last() else {
+            return vec![];
+        };
+        let mut out = Vec::new();
+        for stmt in prefix {
+            if let Some(cs) = self.check_stmt(stmt) {
+                out.push(cs);
+            }
+        }
+        if let StmtKind::Expr(expr) = &last.kind {
+            let mut val = self.check_expr(expr, inferred_ty.as_ref());
+            if let Some(expected) = inferred_ty.as_ref() {
+                if !types_compatible(expected, &val.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'when' arm type mismatch: expected '{}', found '{}'",
+                            expected, val.ty
+                        ),
+                        expr.span,
+                    ));
+                } else if let Some(u) = unify_types(expected, &val.ty) {
+                    patch_expr_type(&mut val, &u);
+                    *inferred_ty = Some(u);
+                }
+            } else {
+                *inferred_ty = Some(val.ty.clone());
+            }
+            out.push(CheckedStmt {
+                kind: CheckedStmtKind::Set {
+                    name: target_name.to_string(),
+                    value: val,
+                },
+                span: expr.span,
+            });
+        } else if let Some(cs) = self.check_stmt(last) {
+            out.push(cs);
+        }
+        out
+    }
+
+    fn check_pattern(
+        &mut self,
+        pat: &Pattern,
+        subject_ty: &Type,
+        bindings: &mut BTreeMap<String, (Type, Span)>,
+    ) -> CheckedPattern {
+        match &pat.kind {
+            PatternKind::Wildcard => CheckedPattern::Wildcard,
+            PatternKind::IntLit(v) => {
+                if !types_compatible(&Type::Whole, subject_ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Whole literal '{}' cannot match type '{}'", v, subject_ty),
+                        pat.span,
+                    ));
+                }
+                CheckedPattern::IntLit(*v)
+            }
+            PatternKind::DecimalLit(v) => {
+                if !types_compatible(&Type::Decimal, subject_ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Decimal literal '{}' cannot match type '{}'", v, subject_ty),
+                        pat.span,
+                    ));
+                }
+                CheckedPattern::DecimalLit(*v)
+            }
+            PatternKind::BoolLit(b) => {
+                if !types_compatible(&Type::Flag, subject_ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Boolean literal '{}' cannot match type '{}'", b, subject_ty),
+                        pat.span,
+                    ));
+                }
+                CheckedPattern::BoolLit(*b)
+            }
+            PatternKind::StringLit(s) => {
+                if !types_compatible(&Type::Text, subject_ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Text literal '{}' cannot match type '{}'", s, subject_ty),
+                        pat.span,
+                    ));
+                }
+                CheckedPattern::StringLit(s.clone())
+            }
+            PatternKind::None => match subject_ty {
+                Type::Optional(_) | Type::Unknown => CheckedPattern::None,
+                Type::Choice { module_id, name } => {
+                    if let Some(choice) = self.checker.lookup_choice(*module_id, name).cloned()
+                        && let Some(variant) = choice.variants.iter().find(|v| v.name == "none")
+                    {
+                        let fields = variant
+                            .fields
+                            .iter()
+                            .map(|(fn_, ft)| (fn_.clone(), ft.clone(), CheckedPattern::Wildcard))
+                            .collect();
+                        CheckedPattern::Variant {
+                            module_id: *module_id,
+                            choice_name: name.clone(),
+                            variant_name: "none".to_string(),
+                            fields,
+                        }
+                    } else {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E309",
+                            format!("Choice '{}' has no variant named 'none'", name.replace('_', " ")),
+                            pat.span,
+                        ));
+                        CheckedPattern::Wildcard
+                    }
+                }
+                other => {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Pattern 'none' cannot match type '{}'", other),
+                        pat.span,
+                    ));
+                    CheckedPattern::Wildcard
+                }
+            },
+            PatternKind::Ok(inner_opt) => match subject_ty {
+                Type::Result(ok_ty, _) => {
+                    let inner = match inner_opt {
+                        Some(p) => self.check_pattern(p, ok_ty, bindings),
+                        None => CheckedPattern::Wildcard,
+                    };
+                    CheckedPattern::Ok(Box::new(inner))
+                }
+                Type::Unknown => CheckedPattern::Ok(Box::new(CheckedPattern::Wildcard)),
+                other => {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Pattern 'ok' requires a fallible Result type, found '{}'", other),
+                        pat.span,
+                    ));
+                    CheckedPattern::Wildcard
+                }
+            },
+            PatternKind::Error(inner_opt) => match subject_ty {
+                Type::Result(_, err_ty) => {
+                    let inner = match inner_opt {
+                        Some(p) => self.check_pattern(p, err_ty, bindings),
+                        None => CheckedPattern::Wildcard,
+                    };
+                    CheckedPattern::Error(Box::new(inner))
+                }
+                Type::Unknown => CheckedPattern::Error(Box::new(CheckedPattern::Wildcard)),
+                other => {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Pattern 'error' requires a fallible Result type, found '{}'", other),
+                        pat.span,
+                    ));
+                    CheckedPattern::Wildcard
+                }
+            },
+            PatternKind::Some(inner_opt) => match subject_ty {
+                Type::Optional(inner_ty) => {
+                    let inner = match inner_opt {
+                        Some(p) => self.check_pattern(p, inner_ty, bindings),
+                        None => CheckedPattern::Wildcard,
+                    };
+                    CheckedPattern::Some(Box::new(inner))
+                }
+                Type::Unknown => CheckedPattern::Some(Box::new(CheckedPattern::Wildcard)),
+                other => {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Pattern 'some' requires an optional type, found '{}'", other),
+                        pat.span,
+                    ));
+                    CheckedPattern::Wildcard
+                }
+            },
+            PatternKind::NameOrVariant(name) => {
+                if name == "_" {
+                    return CheckedPattern::Wildcard;
+                }
+                if let Type::Choice {
+                    module_id,
+                    name: choice_name,
+                } = subject_ty
+                    && let Some(choice) = self.checker.lookup_choice(*module_id, choice_name).cloned()
+                    && let Some(variant) = choice.variants.iter().find(|v| &v.name == name)
+                {
+                    let fields = variant
+                        .fields
+                        .iter()
+                        .map(|(fn_, ft)| (fn_.clone(), ft.clone(), CheckedPattern::Wildcard))
+                        .collect();
+                    return CheckedPattern::Variant {
+                        module_id: *module_id,
+                        choice_name: choice_name.clone(),
+                        variant_name: variant.name.clone(),
+                        fields,
+                    };
+                }
+                if bindings.contains_key(name) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("Duplicate pattern binding '{}'", name.replace('_', " ")),
+                        pat.span,
+                    ));
+                } else {
+                    bindings.insert(name.clone(), (subject_ty.clone(), pat.span));
+                }
+                CheckedPattern::Bind {
+                    name: name.clone(),
+                    ty: subject_ty.clone(),
+                }
+            }
+            PatternKind::Variant {
+                choice_name,
+                name: vname,
+                args,
+            } => {
+                let Type::Choice {
+                    module_id,
+                    name: subj_choice,
+                } = subject_ty
+                else {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!(
+                            "Variant pattern '{}' cannot match non-choice type '{}'",
+                            vname.replace('_', " "),
+                            subject_ty
+                        ),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                };
+                if let Some(explicit_choice) = choice_name
+                    && explicit_choice != subj_choice
+                {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!(
+                            "Pattern for choice '{}' does not match subject type '{}'",
+                            explicit_choice.replace('_', " "),
+                            subj_choice.replace('_', " ")
+                        ),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                }
+                let Some(choice) = self.checker.lookup_choice(*module_id, subj_choice).cloned() else {
+                    return CheckedPattern::Wildcard;
+                };
+                let Some(variant) = choice.variants.iter().find(|v| &v.name == vname) else {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!(
+                            "Choice '{}' has no variant named '{}'",
+                            subj_choice.replace('_', " "),
+                            vname.replace('_', " ")
+                        ),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                };
+                let checked_fields = if args.is_empty() && !variant.fields.is_empty() {
+                    variant
+                        .fields
+                        .iter()
+                        .map(|(fn_, ft)| (fn_.clone(), ft.clone(), CheckedPattern::Wildcard))
+                        .collect()
+                } else {
+                    if args.len() != variant.fields.len() {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E309",
+                            format!(
+                                "Variant '{}.{}' has {} field(s), found {} sub-pattern(s)",
+                                subj_choice.replace('_', " "),
+                                vname.replace('_', " "),
+                                variant.fields.len(),
+                                args.len()
+                            ),
+                            pat.span,
+                        ));
+                    }
+                    variant
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (fn_, ft))| {
+                            let sub = args
+                                .get(i)
+                                .map(|a| self.check_pattern(a, ft, bindings))
+                                .unwrap_or(CheckedPattern::Wildcard);
+                            (fn_.clone(), ft.clone(), sub)
+                        })
+                        .collect()
+                };
+                CheckedPattern::Variant {
+                    module_id: *module_id,
+                    choice_name: subj_choice.clone(),
+                    variant_name: vname.clone(),
+                    fields: checked_fields,
+                }
+            }
+            PatternKind::Record { name: rec_name, fields } => {
+                let Type::Record {
+                    module_id,
+                    name: subj_rec,
+                } = subject_ty
+                else {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!(
+                            "Record pattern '{}' cannot match type '{}'",
+                            rec_name.replace('_', " "),
+                            subject_ty
+                        ),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                };
+                if rec_name != subj_rec {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!(
+                            "Record pattern '{}' does not match subject type '{}'",
+                            rec_name.replace('_', " "),
+                            subj_rec.replace('_', " ")
+                        ),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                }
+                let Some(record) = self.checker.lookup_record(*module_id, subj_rec).cloned() else {
+                    return CheckedPattern::Wildcard;
+                };
+                let mut seen = HashSet::new();
+                let mut checked_fields = Vec::new();
+                for (fname, fpat, fspan) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E309",
+                            format!(
+                                "Duplicate field '{}' in record pattern '{}'",
+                                fname.replace('_', " "),
+                                subj_rec.replace('_', " ")
+                            ),
+                            *fspan,
+                        ));
+                        continue;
+                    }
+                    let Some((_, fty)) = record.fields.iter().find(|(n, _)| n == fname) else {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E309",
+                            format!(
+                                "Record '{}' has no field named '{}'",
+                                subj_rec.replace('_', " "),
+                                fname.replace('_', " ")
+                            ),
+                            *fspan,
+                        ));
+                        continue;
+                    };
+                    let sub = self.check_pattern(fpat, fty, bindings);
+                    checked_fields.push((fname.clone(), fty.clone(), sub));
+                }
+                CheckedPattern::Record {
+                    module_id: *module_id,
+                    record_name: subj_rec.clone(),
+                    fields: checked_fields,
+                }
+            }
+            PatternKind::List { elements, rest } => {
+                let Type::List(elem_ty) = subject_ty else {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E309",
+                        format!("List pattern cannot match non-list type '{}'", subject_ty),
+                        pat.span,
+                    ));
+                    return CheckedPattern::Wildcard;
+                };
+                let checked_elems: Vec<CheckedPattern> = elements
+                    .iter()
+                    .map(|e| self.check_pattern(e, elem_ty, bindings))
+                    .collect();
+                if let Some(rname) = rest
+                    && rname != "_"
+                {
+                    if bindings.contains_key(rname) {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E309",
+                            format!("Duplicate pattern binding '{}'", rname.replace('_', " ")),
+                            pat.span,
+                        ));
+                    } else {
+                        bindings.insert(
+                            rname.clone(),
+                            (Type::List(elem_ty.clone()), pat.span),
+                        );
+                    }
+                }
+                CheckedPattern::List {
+                    elem_ty: (**elem_ty).clone(),
+                    elements: checked_elems,
+                    rest: rest.clone(),
+                }
+            }
+            PatternKind::Or(alts) => {
+                let mut checked_alts = Vec::with_capacity(alts.len());
+                let mut first_bindings: Option<BTreeMap<String, (Type, Span)>> = None;
+                for alt in alts {
+                    let mut alt_b = BTreeMap::new();
+                    let cp = self.check_pattern(alt, subject_ty, &mut alt_b);
+                    if let Some(expected_b) = &first_bindings {
+                        let same_keys = expected_b.len() == alt_b.len()
+                            && expected_b.iter().all(|(k, (t1, _))| {
+                                alt_b
+                                    .get(k)
+                                    .is_some_and(|(t2, _)| types_compatible(t1, t2))
                             });
+                        if !same_keys {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E309",
+                                "Every branch of an 'or' pattern must bind the same variables with the same types",
+                                alt.span,
+                            ));
                         }
-                        PatternKind::None => {
-                            if let Some(variant) = choice.variants.iter().find(|v| v.name == "none")
-                            {
-                                if !variant.fields.is_empty() {
-                                    self.checker.diagnostics.push(Diagnostic::error(
-                                        "E309",
-                                        format!(
-                                            "Variant '{}.none' expects {} binding(s)",
-                                            name,
-                                            variant.fields.len()
-                                        ),
-                                        arm.pattern.span,
-                                    ));
-                                }
-                                covered.insert("none".to_string());
-                                let body = self.check_block(&arm.body);
-                                if !block_always_returns(&body) {
-                                    merged_moved.extend(self.moved_externals.clone());
-                                }
-                                checked_arms.push(CheckedChoiceArm {
-                                    variant_name: Some("none".to_string()),
-                                    bindings: Vec::new(),
-                                    body,
-                                });
-                            } else {
-                                self.checker.diagnostics.push(Diagnostic::error(
-                                    "E309",
-                                    format!("Choice '{}' has no variant named 'none'", name),
-                                    arm.pattern.span,
-                                ));
-                            }
-                        }
-                        PatternKind::Variant {
-                            name: v_name,
-                            bindings,
-                        } => {
-                            let Some(variant) = choice.variants.iter().find(|v| &v.name == v_name)
-                            else {
-                                self.checker.diagnostics.push(Diagnostic::error(
-                                    "E309",
-                                    format!("Choice '{}' has no variant named '{}'", name, v_name),
-                                    arm.pattern.span,
-                                ));
-                                continue;
-                            };
-                            if bindings.len() != variant.fields.len() {
+                    } else {
+                        first_bindings = Some(alt_b);
+                    }
+                    checked_alts.push(cp);
+                }
+                if let Some(fb) = first_bindings {
+                    for (k, v) in fb {
+                        match bindings.entry(k) {
+                            std::collections::btree_map::Entry::Occupied(occ) => {
                                 self.checker.diagnostics.push(Diagnostic::error(
                                     "E309",
                                     format!(
-                                        "Variant '{}.{}' has {} field(s), found {} binding(s)",
-                                        name,
-                                        v_name,
-                                        variant.fields.len(),
-                                        bindings.len()
+                                        "Duplicate pattern binding '{}'",
+                                        occ.key().replace('_', " ")
                                     ),
-                                    arm.pattern.span,
+                                    v.1,
                                 ));
                             }
-                            covered.insert(v_name.clone());
-                            self.push_scope();
-                            let mut checked_bindings = Vec::new();
-                            for (b_name, (f_name, f_ty)) in
-                                bindings.iter().zip(variant.fields.iter())
-                            {
-                                self.define_local(b_name.clone(), f_ty.clone(), false);
-                                checked_bindings.push((
-                                    b_name.clone(),
-                                    f_name.clone(),
-                                    f_ty.clone(),
-                                ));
+                            std::collections::btree_map::Entry::Vacant(vac) => {
+                                vac.insert(v);
                             }
-                            let body = self.check_block_inner(&arm.body);
-                            self.pop_scope();
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            checked_arms.push(CheckedChoiceArm {
-                                variant_name: Some(v_name.clone()),
-                                bindings: checked_bindings,
-                                body,
-                            });
-                        }
-                        other => {
-                            self.checker.diagnostics.push(Diagnostic::error(
-                                "E309",
-                                format!("Pattern {:?} does not match choice '{}'", other, name),
-                                arm.pattern.span,
-                            ));
                         }
                     }
                 }
-                self.moved_externals = merged_moved;
-
-                if !has_wildcard {
-                    let missing: Vec<&str> = choice
-                        .variants
-                        .iter()
-                        .filter(|v| !covered.contains(&v.name))
-                        .map(|v| v.name.as_str())
-                        .collect();
-                    if !missing.is_empty() {
-                        self.checker.diagnostics.push(Diagnostic::error(
-                            "E310",
-                            format!(
-                                "Non-exhaustive match on choice '{}'; missing variant(s): {}",
-                                name,
-                                missing.join(", ")
-                            ),
-                            span,
-                        ));
-                    }
-                }
-
-                Some(CheckedStmtKind::MatchChoice {
-                    subject: checked_subject,
-                    module_id,
-                    choice_name: name,
-                    arms: checked_arms,
-                })
-            }
-            Type::Optional(inner_ty) => {
-                let mut some_arm = None;
-                let mut none_arm = None;
-                let mut wildcard_arm = None;
-                let saved_moved = self.moved_externals.clone();
-                let mut merged_moved = saved_moved.clone();
-                for arm in arms {
-                    self.moved_externals = saved_moved.clone();
-                    match &arm.pattern.kind {
-                        PatternKind::Some(b) => {
-                            self.push_scope();
-                            self.define_local(b.clone(), (*inner_ty).clone(), false);
-                            let body = self.check_block_inner(&arm.body);
-                            self.pop_scope();
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            some_arm = Some((b.clone(), body));
-                        }
-                        PatternKind::None => {
-                            let body = self.check_block(&arm.body);
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            none_arm = Some(body);
-                        }
-                        PatternKind::Wildcard => {
-                            let body = self.check_block(&arm.body);
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            wildcard_arm = Some(body);
-                        }
-                        _ => {
-                            self.checker.diagnostics.push(Diagnostic::error(
-                                "E309",
-                                "Expected 'when some(x)', 'when none', or 'when otherwise' for Optional match",
-                                arm.pattern.span,
-                            ));
-                        }
-                    }
-                }
-                self.moved_externals = merged_moved;
-                if wildcard_arm.is_none() && (some_arm.is_none() || none_arm.is_none()) {
-                    self.checker.diagnostics.push(Diagnostic::error(
-                        "E310",
-                        "Non-exhaustive match on Optional (must handle both 'some' and 'none')",
-                        span,
-                    ));
-                }
-                Some(CheckedStmtKind::MatchOptional {
-                    subject: checked_subject,
-                    inner_ty: *inner_ty,
-                    some_arm,
-                    none_arm,
-                    wildcard_arm,
-                })
-            }
-            Type::Result(ok_ty, err_ty) => {
-                let mut ok_arm = None;
-                let mut err_arm = None;
-                let mut wildcard_arm = None;
-                let saved_moved = self.moved_externals.clone();
-                let mut merged_moved = saved_moved.clone();
-                for arm in arms {
-                    self.moved_externals = saved_moved.clone();
-                    match &arm.pattern.kind {
-                        PatternKind::Ok(b) => {
-                            self.push_scope();
-                            self.define_local(b.clone(), (*ok_ty).clone(), false);
-                            let body = self.check_block_inner(&arm.body);
-                            self.pop_scope();
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            ok_arm = Some((b.clone(), body));
-                        }
-                        PatternKind::Error(b) => {
-                            self.push_scope();
-                            self.define_local(b.clone(), (*err_ty).clone(), false);
-                            let body = self.check_block_inner(&arm.body);
-                            self.pop_scope();
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            err_arm = Some((b.clone(), body));
-                        }
-                        PatternKind::Wildcard => {
-                            let body = self.check_block(&arm.body);
-                            if !block_always_returns(&body) {
-                                merged_moved.extend(self.moved_externals.clone());
-                            }
-                            wildcard_arm = Some(body);
-                        }
-                        _ => {
-                            self.checker.diagnostics.push(Diagnostic::error(
-                                "E309",
-                                "Expected 'when ok(v)', 'when error(e)', or 'when otherwise' for Result match",
-                                arm.pattern.span,
-                            ));
-                        }
-                    }
-                }
-                self.moved_externals = merged_moved;
-                if wildcard_arm.is_none() && (ok_arm.is_none() || err_arm.is_none()) {
-                    self.checker.diagnostics.push(Diagnostic::error(
-                        "E310",
-                        "Non-exhaustive match on Result (must handle both 'ok' and 'error')",
-                        span,
-                    ));
-                }
-                Some(CheckedStmtKind::MatchResult {
-                    subject: checked_subject,
-                    ok_ty: *ok_ty,
-                    err_ty: *err_ty,
-                    ok_arm,
-                    err_arm,
-                    wildcard_arm,
-                })
-            }
-            other => {
-                self.checker.diagnostics.push(Diagnostic::error(
-                    "E311",
-                    format!(
-                        "Cannot 'match' on type '{}' (only choice, Optional, and Result types support match)",
-                        other
-                    ),
-                    subject.span,
-                ));
-                None
+                CheckedPattern::Or(checked_alts)
             }
         }
     }
@@ -2974,6 +3904,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             span,
                         }
                     }
+                    Type::List(_) | Type::Map(_, _) | Type::Text if field == "len" => CheckedExpr {
+                        kind: CheckedExprKind::LengthOf(Box::new(checked_target)),
+                        ty: Type::Whole,
+                        span,
+                    },
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E308",
@@ -2991,10 +3926,69 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
             }
+            ExprKind::Index { target, index } => {
+                let checked_target = self.check_expr(target, None);
+                match checked_target.ty.clone() {
+                    Type::List(elem_ty) => {
+                        let idx = self.check_expr(index, Some(&Type::Whole));
+                        if idx.ty != Type::Whole && idx.ty != Type::Unknown {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("List index must be 'Int', found '{}'", idx.ty),
+                                index.span,
+                            ));
+                        }
+                        CheckedExpr {
+                            kind: CheckedExprKind::ItemAt {
+                                index: Box::new(idx),
+                                list: Box::new(checked_target),
+                            },
+                            ty: Type::Optional(elem_ty),
+                            span,
+                        }
+                    }
+                    Type::Map(k_ty, v_ty) => {
+                        let mut k = self.check_expr(index, Some(&k_ty));
+                        if !types_compatible(&k_ty, &k.ty) {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Map lookup expects key of type '{}', found '{}'", k_ty, k.ty),
+                                index.span,
+                            ));
+                        } else {
+                            patch_expr_type(&mut k, &k_ty);
+                        }
+                        CheckedExpr {
+                            kind: CheckedExprKind::ValueAt {
+                                key: Box::new(k),
+                                map: Box::new(checked_target),
+                            },
+                            ty: Type::Optional(v_ty),
+                            span,
+                        }
+                    }
+                    other => {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "Cannot index into type '{}' (only List and Map support '[]')",
+                                other
+                            ),
+                            target.span,
+                        ));
+                        CheckedExpr {
+                            kind: CheckedExprKind::NoneLit,
+                            ty: Type::Optional(Box::new(Type::Unknown)),
+                            span,
+                        }
+                    }
+                }
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
+                phrase_slots,
             } => {
                 // Choice variant construction with payload: ChoiceName.variant(arg1, ...)
                 if let ExprKind::Ident(type_name) = &receiver.kind
@@ -3047,17 +4041,24 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     };
                 }
 
-                self.check_method_or_combinator_call(receiver, method, args, expected, span)
+                self.check_method_or_combinator_call(
+                    receiver,
+                    method,
+                    args,
+                    phrase_slots.as_deref(),
+                    expected,
+                    span,
+                )
             }
             ExprKind::Await(inner) => {
                 if !self.in_async {
                     self.checker.diagnostics.push(
                         Diagnostic::error(
                             "E319",
-                            "'await' can only be used inside an 'async' function or method",
+                            "'wait for' can only be used inside an 'async' or 'stream' action",
                             span,
                         )
-                        .with_hint("Mark the enclosing function or method with 'async'"),
+                        .with_hint("Mark the enclosing action with 'async to' or 'stream to'"),
                     );
                 }
                 let exp_future = expected.map(|t| Type::Future(Box::new(t.clone())));
@@ -3069,7 +4070,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
-                            format!("'await' expects a Future from an async call, found '{}'", other),
+                            format!("'wait for' expects a Future from an async action, found '{}'", other),
                             inner.span,
                         ));
                         Type::Unknown
@@ -3081,7 +4082,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            ExprKind::Call { callee, args } => self.check_call_expr(callee, args, expected, span),
+            ExprKind::Call {
+                callee,
+                args,
+                phrase_slots,
+            } => self.check_call_expr(callee, args, phrase_slots.as_deref(), expected, span),
             ExprKind::Lambda { params, body } => {
                 self.check_lambda(params, body, expected, span)
             }
@@ -3157,112 +4162,180 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            ExprKind::OrFail(inner) => {
+            ExprKind::IsEmpty { expr: inner, negated } => {
                 let checked = self.check_expr(inner, None);
-                let in_gen = self.yield_type.is_some();
-                if let Type::Host { target, .. } = checked.ty.clone() {
-                    let enclosing_res = if let Some(yt) = &self.yield_type {
-                        yt.clone()
-                    } else if self.expected_return != Type::Unknown {
-                        self.expected_return.clone()
-                    } else {
-                        self.inferred_return.clone().unwrap_or(Type::Unknown)
-                    };
-                    let (enc_ok, enc_err) = match enclosing_res {
-                        Type::Result(ok, err) => (*ok, *err),
-                        _ => (Type::Unknown, Type::Text),
-                    };
-                    return CheckedExpr {
-                        kind: CheckedExprKind::OrFail {
-                            expr: Box::new(checked),
-                            ok_ty: Type::Host {
-                                target,
-                                go_type: None,
-                            },
-                            err_ty: enc_err,
-                            enclosing_ok_ty: enc_ok,
-                            in_generator: in_gen,
-                        },
-                        ty: Type::Host {
-                            target,
-                            go_type: None,
-                        },
-                        span,
-                    };
-                }
-                let Type::Result(ok_ty, err_ty) = checked.ty.clone() else {
+                if !matches!(
+                    checked.ty,
+                    Type::Text | Type::List(_) | Type::Map(_, _) | Type::Unknown
+                ) {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
-                        format!("'or fail' requires a Result expression, found '{}'", checked.ty),
+                        format!(
+                            "'is empty' requires Text, List, or Map, found '{}'",
+                            checked.ty
+                        ),
                         inner.span,
                     ));
-                    return CheckedExpr {
-                        kind: CheckedExprKind::OrFail {
-                            expr: Box::new(checked),
-                            ok_ty: Type::Unknown,
-                            err_ty: Type::Unknown,
-                            enclosing_ok_ty: Type::Unknown,
-                            in_generator: in_gen,
-                        },
-                        ty: Type::Unknown,
-                        span,
-                    };
+                }
+                let len_expr = CheckedExpr {
+                    kind: CheckedExprKind::LengthOf(Box::new(checked)),
+                    ty: Type::Whole,
+                    span: inner.span,
                 };
-                let enclosing_res = if let Some(yt) = &self.yield_type {
-                    yt.clone()
-                } else if self.expected_return != Type::Unknown {
-                    self.expected_return.clone()
-                } else {
-                    self.inferred_return.clone().unwrap_or(Type::Unknown)
-                };
-                let enclosing_ok_ty = match enclosing_res {
-                    Type::Result(enc_ok, enc_err) => {
-                        if !types_compatible(&enc_err, &err_ty) {
-                            self.checker.diagnostics.push(Diagnostic::error(
-                                "E303",
-                                format!(
-                                    "'or fail' error type '{}' does not match enclosing error type '{}'",
-                                    err_ty, enc_err
-                                ),
-                                span,
-                            ));
-                        }
-                        *enc_ok
-                    }
-                    Type::Unknown => {
-                        // Record partial Result(_, err_ty) for lambda return inference.
-                        self.record_inferred_return(
-                            &Type::Result(Box::new(Type::Unknown), err_ty.clone()),
-                            span,
-                        );
-                        Type::Unknown
-                    }
-                    other => {
-                        self.checker.diagnostics.push(
-                            Diagnostic::error(
-                                "E313",
-                                format!(
-                                    "'or fail' can only be used inside a function returning Result or a generator emitting Result, found '{}'",
-                                    other
-                                ),
-                                span,
-                            )
-                            .with_hint("Declare 'returning ... or fails with ...' or 'emitting ... or fails with ...'"),
-                        );
-                        Type::Unknown
-                    }
+                let zero = CheckedExpr {
+                    kind: CheckedExprKind::IntLit(0),
+                    ty: Type::Whole,
+                    span,
                 };
                 CheckedExpr {
-                    kind: CheckedExprKind::OrFail {
-                        expr: Box::new(checked),
-                        ok_ty: (*ok_ty).clone(),
-                        err_ty: *err_ty,
-                        enclosing_ok_ty,
-                        in_generator: in_gen,
+                    kind: CheckedExprKind::Binary {
+                        op: if *negated { BinaryOp::Neq } else { BinaryOp::Eq },
+                        left: Box::new(len_expr),
+                        right: Box::new(zero),
                     },
-                    ty: *ok_ty,
+                    ty: Type::Flag,
                     span,
                 }
+            }
+            ExprKind::OrFail(inner) => {
+                let checked = self.check_expr(inner, None);
+                self.wrap_checked_or_fail(checked, inner.span, span)
+            }
+            ExprKind::OrFailWith { expr: inner, error_expr } => {
+                let checked = self.check_expr(inner, None);
+                let result_expr = match checked.ty.clone() {
+                    Type::Optional(ok_ty) => {
+                        let expected_err = self.enclosing_result_err_type();
+                        let mut err_ce = self.check_expr(error_expr, expected_err.as_ref());
+                        if let Some(ref ee) = expected_err
+                            && types_compatible(ee, &err_ce.ty)
+                        {
+                            patch_expr_type(&mut err_ce, ee);
+                        }
+                        let err_ty = err_ce.ty.clone();
+                        CheckedExpr {
+                            kind: CheckedExprKind::Combinator {
+                                receiver: Box::new(checked),
+                                kind: CombinatorKind::OptionOkOr,
+                                arg: Box::new(err_ce),
+                            },
+                            ty: Type::Result(ok_ty, Box::new(err_ty)),
+                            span,
+                        }
+                    }
+                    Type::Result(ok_ty, orig_err_ty) => {
+                        let expected_err = self.enclosing_result_err_type();
+                        let mut err_ce = self.check_expr(error_expr, expected_err.as_ref());
+                        if let Some(ref ee) = expected_err
+                            && types_compatible(ee, &err_ce.ty)
+                        {
+                            patch_expr_type(&mut err_ce, ee);
+                        }
+                        let new_err_ty = err_ce.ty.clone();
+                        let mut captures = HashSet::new();
+                        collect_checked_expr_free_vars(&err_ce, &HashSet::new(), &mut captures);
+                        let cap_list: Vec<(String, Type)> = captures
+                            .into_iter()
+                            .filter_map(|v| self.lookup_local(&v).map(|b| (v, b.ty)))
+                            .collect();
+                        let lam = CheckedExpr {
+                            kind: CheckedExprKind::Lambda {
+                                params: vec![("_ignored_err".to_string(), (*orig_err_ty).clone())],
+                                ret_ty: new_err_ty.clone(),
+                                captures: cap_list,
+                                body: CheckedLambdaBody::Expr(Box::new(err_ce)),
+                            },
+                            ty: Type::Function {
+                                params: vec![*orig_err_ty],
+                                ret: Box::new(new_err_ty.clone()),
+                            },
+                            span: error_expr.span,
+                        };
+                        CheckedExpr {
+                            kind: CheckedExprKind::Combinator {
+                                receiver: Box::new(checked),
+                                kind: CombinatorKind::ResultMapError,
+                                arg: Box::new(lam),
+                            },
+                            ty: Type::Result(ok_ty, Box::new(new_err_ty)),
+                            span,
+                        }
+                    }
+                    Type::Host { .. } => checked,
+                    other => {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "'or fail with' requires an optional or fallible value, found '{}'",
+                                other
+                            ),
+                            inner.span,
+                        ));
+                        checked
+                    }
+                };
+                self.wrap_checked_or_fail(result_expr, inner.span, span)
+            }
+            ExprKind::OrFailVia { expr: inner, mapper } => {
+                let checked = self.check_expr(inner, None);
+                let mapped = self.check_combinator_call_with_recv(
+                    checked,
+                    "mapError",
+                    &[CallArg::positional((**mapper).clone())],
+                    None,
+                    span,
+                );
+                self.wrap_checked_or_fail(mapped, inner.span, span)
+            }
+            ExprKind::OrError { expr: inner, error_expr } => {
+                let checked = self.check_expr(inner, None);
+                self.check_combinator_call_with_recv(
+                    checked,
+                    "orError",
+                    &[CallArg::positional((**error_expr).clone())],
+                    expected,
+                    span,
+                )
+            }
+            ExprKind::Transform { expr: inner, mapper } => {
+                let checked = self.check_expr(inner, None);
+                self.check_combinator_call_with_recv(
+                    checked,
+                    "map",
+                    &[CallArg::positional((**mapper).clone())],
+                    expected,
+                    span,
+                )
+            }
+            ExprKind::TryChain { expr: inner, mapper } => {
+                let checked = self.check_expr(inner, None);
+                self.check_combinator_call_with_recv(
+                    checked,
+                    "andThen",
+                    &[CallArg::positional((**mapper).clone())],
+                    expected,
+                    span,
+                )
+            }
+            ExprKind::Recover { expr: inner, handler } => {
+                let checked = self.check_expr(inner, None);
+                self.check_combinator_call_with_recv(
+                    checked,
+                    "recover",
+                    &[CallArg::positional((**handler).clone())],
+                    expected,
+                    span,
+                )
+            }
+            ExprKind::ChangeError { expr: inner, mapper } => {
+                let checked = self.check_expr(inner, None);
+                self.check_combinator_call_with_recv(
+                    checked,
+                    "mapError",
+                    &[CallArg::positional((**mapper).clone())],
+                    expected,
+                    span,
+                )
             }
             ExprKind::OrDefault {
                 expr: inner,
@@ -3442,11 +4515,166 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
     }
 
+    fn enclosing_result_err_type(&self) -> Option<Type> {
+        let enclosing_res = if let Some(yt) = &self.yield_type {
+            yt.clone()
+        } else if self.expected_return != Type::Unknown {
+            self.expected_return.clone()
+        } else {
+            self.inferred_return.clone().unwrap_or(Type::Unknown)
+        };
+        match enclosing_res {
+            Type::Result(_, err) => Some(*err),
+            _ => None,
+        }
+    }
+
+    fn wrap_checked_or_fail(&mut self, checked: CheckedExpr, inner_span: Span, span: Span) -> CheckedExpr {
+        let in_gen = self.yield_type.is_some();
+        if let Type::Host { target, .. } = checked.ty.clone() {
+            let enclosing_res = if let Some(yt) = &self.yield_type {
+                yt.clone()
+            } else if self.expected_return != Type::Unknown {
+                self.expected_return.clone()
+            } else {
+                self.inferred_return.clone().unwrap_or(Type::Unknown)
+            };
+            let (enc_ok, enc_err) = match enclosing_res {
+                Type::Result(ok, err) => (*ok, *err),
+                _ => (Type::Unknown, Type::Text),
+            };
+            return CheckedExpr {
+                kind: CheckedExprKind::OrFail {
+                    expr: Box::new(checked),
+                    ok_ty: Type::Host {
+                        target,
+                        go_type: None,
+                    },
+                    err_ty: enc_err,
+                    enclosing_ok_ty: enc_ok,
+                    in_generator: in_gen,
+                },
+                ty: Type::Host {
+                    target,
+                    go_type: None,
+                },
+                span,
+            };
+        }
+        let Type::Result(ok_ty, err_ty) = checked.ty.clone() else {
+            let mut diag = Diagnostic::error(
+                "E303",
+                format!("'or fail' requires a fallible Result expression, found '{}'", checked.ty),
+                inner_span,
+            );
+            if matches!(checked.ty, Type::Optional(_)) {
+                diag = diag.with_hint("Use 'or fail with <error>' to provide an error for an optional value");
+            }
+            self.checker.diagnostics.push(diag);
+            return CheckedExpr {
+                kind: CheckedExprKind::OrFail {
+                    expr: Box::new(checked),
+                    ok_ty: Type::Unknown,
+                    err_ty: Type::Unknown,
+                    enclosing_ok_ty: Type::Unknown,
+                    in_generator: in_gen,
+                },
+                ty: Type::Unknown,
+                span,
+            };
+        };
+        let enclosing_res = if let Some(yt) = &self.yield_type {
+            yt.clone()
+        } else if self.expected_return != Type::Unknown {
+            self.expected_return.clone()
+        } else {
+            self.inferred_return.clone().unwrap_or(Type::Unknown)
+        };
+        let enclosing_ok_ty = match enclosing_res {
+            Type::Result(enc_ok, enc_err) => {
+                if !types_compatible(&enc_err, &err_ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'or fail' error type '{}' does not match enclosing error type '{}'",
+                            err_ty, enc_err
+                        ),
+                        span,
+                    ));
+                }
+                *enc_ok
+            }
+            Type::Unknown => {
+                self.record_inferred_return(
+                    &Type::Result(Box::new(Type::Unknown), err_ty.clone()),
+                    span,
+                );
+                Type::Unknown
+            }
+            other => {
+                self.checker.diagnostics.push(
+                    Diagnostic::error(
+                        "E313",
+                        format!(
+                            "'or fail' can only be used inside an action returning 'T or fails with E' or a stream emitting 'T or fails with E', found '{}'",
+                            other
+                        ),
+                        span,
+                    )
+                    .with_hint("Declare 'returning T or fails with E' or 'emitting T or fails with E'"),
+                );
+                Type::Unknown
+            }
+        };
+        CheckedExpr {
+            kind: CheckedExprKind::OrFail {
+                expr: Box::new(checked),
+                ok_ty: (*ok_ty).clone(),
+                err_ty: *err_ty,
+                enclosing_ok_ty,
+                in_generator: in_gen,
+            },
+            ty: *ok_ty,
+            span,
+        }
+    }
+
+    fn verify_phrase_slots(
+        &mut self,
+        declared: &[Vec<String>],
+        called: Option<&[Vec<String>]>,
+        span: Span,
+    ) {
+        let is_phrase = declared.len() > 1
+            || declared.first().is_some_and(|w| w.len() > 1);
+        if !is_phrase {
+            return;
+        }
+        let Some(call_slots) = called else {
+            return;
+        };
+        if call_slots != declared {
+            self.checker.diagnostics.push(
+                Diagnostic::error(
+                    "E307",
+                    format!(
+                        "Call phrase '{}' does not match declaration '{}'",
+                        format_phrase_slots(call_slots),
+                        format_phrase_slots(declared),
+                    ),
+                    span,
+                )
+                .with_hint(format!("Use '{}'", format_phrase_slots(declared))),
+            );
+        }
+    }
+
     fn check_method_or_combinator_call(
         &mut self,
         receiver: &Expr,
         method: &str,
         args: &[CallArg],
+        phrase_slots: Option<&[Vec<String>]>,
         expected: Option<&Type>,
         span: Span,
     ) -> CheckedExpr {
@@ -3459,6 +4687,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             if let Some(cls) = self.checker.lookup_class(module_id, &class_name).cloned()
                 && let Some(msig) = cls.methods.get(method)
             {
+                self.verify_phrase_slots(&msig.phrase_slots, phrase_slots, span);
                 let checked_args = self.check_arg_list(method, &msig.params, args, span);
                 let res_ty = if msig.is_async && !msig.is_generator {
                     Type::Future(Box::new(msig.ret.clone()))
@@ -3723,7 +4952,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Result(ok_ty, err_ty), "and_then") => {
+            (Type::Result(ok_ty, err_ty), "andThen") => {
                 let exp_ok = match expected {
                     Some(Type::Result(u, _)) => u.as_ref().clone(),
                     _ => Type::Unknown,
@@ -3745,7 +4974,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 self.checker.diagnostics.push(Diagnostic::error(
                                     "E303",
                                     format!(
-                                        "'.and_then' callback must return Result of U or '{}', found '{}'",
+                                        "'.andThen' callback must return Result<U, {}>, found '{}'",
                                         err_ty, other
                                     ),
                                     arg.span,
@@ -3758,7 +4987,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'.and_then' expects function({}) returning Result of U or {}, found '{}'",
+                                "'.andThen' expects fn({}) -> Result<U, {}>, found '{}'",
                                 ok_ty, err_ty, other
                             ),
                             arg.span,
@@ -3776,7 +5005,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Result(ok_ty, err_ty), "map_error") => {
+            (Type::Result(ok_ty, err_ty), "mapError") => {
                 let exp_err = match expected {
                     Some(Type::Result(_, f_ty)) => f_ty.as_ref().clone(),
                     _ => Type::Unknown,
@@ -3796,7 +5025,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'.map_error' expects function({}) returning F, found '{}'",
+                                "'.mapError' expects fn({}) -> F, found '{}'",
                                 err_ty, other
                             ),
                             arg.span,
@@ -3814,7 +5043,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Result(ok_ty, err_ty), "or_else") => {
+            (Type::Result(ok_ty, err_ty), "recover") => {
                 let exp_err = match expected {
                     Some(Type::Result(_, f_ty)) => f_ty.as_ref().clone(),
                     _ => Type::Unknown,
@@ -3836,7 +5065,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 self.checker.diagnostics.push(Diagnostic::error(
                                     "E303",
                                     format!(
-                                        "'.or_else' callback must return Result of {} or F, found '{}'",
+                                        "'.recover' callback must return Result<{}, F>, found '{}'",
                                         ok_ty, other
                                     ),
                                     arg.span,
@@ -3849,7 +5078,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'.or_else' expects function({}) returning Result of {} or F, found '{}'",
+                                "'.recover' expects fn({}) -> Result<{}, F>, found '{}'",
                                 err_ty, ok_ty, other
                             ),
                             arg.span,
@@ -3875,27 +5104,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Result(ok_ty, _), "unwrap_or") => {
-                let mut fb = self.check_expr(arg, Some(&ok_ty));
-                if !types_compatible(&ok_ty, &fb.ty) {
-                    self.checker.diagnostics.push(Diagnostic::error(
-                        "E303",
-                        format!("'.unwrap_or' expects '{}', found '{}'", ok_ty, fb.ty),
-                        arg.span,
-                    ));
-                } else {
-                    patch_expr_type(&mut fb, &ok_ty);
-                }
-                CheckedExpr {
-                    kind: CheckedExprKind::Combinator {
-                        receiver: Box::new(recv),
-                        kind: CombinatorKind::ResultUnwrapOr,
-                        arg: Box::new(fb),
-                    },
-                    ty: *ok_ty,
-                    span,
-                }
-            }
             (Type::Optional(inner_ty), "map") => {
                 let exp_out = match expected {
                     Some(Type::Optional(u)) => u.as_ref().clone(),
@@ -3916,7 +5124,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'.map' on Optional expects function({}) returning U, found '{}'",
+                                "'.map' on Option expects fn({}) -> U, found '{}'",
                                 inner_ty, other
                             ),
                             arg.span,
@@ -3934,7 +5142,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Optional(inner_ty), "and_then") => {
+            (Type::Optional(inner_ty), "andThen") => {
                 let exp_out = match expected {
                     Some(Type::Optional(u)) => u.as_ref().clone(),
                     _ => Type::Unknown,
@@ -3954,7 +5162,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 self.checker.diagnostics.push(Diagnostic::error(
                                     "E303",
                                     format!(
-                                        "'.and_then' on Optional must return Optional U, found '{}'",
+                                        "'.andThen' on Option must return Option<U>, found '{}'",
                                         other
                                     ),
                                     arg.span,
@@ -3967,7 +5175,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
                             format!(
-                                "'.and_then' on Optional expects function({}) returning Optional U, found '{}'",
+                                "'.andThen' on Option expects fn({}) -> Option<U>, found '{}'",
                                 inner_ty, other
                             ),
                             arg.span,
@@ -3985,28 +5193,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            (Type::Optional(inner_ty), "unwrap_or") => {
-                let mut fb = self.check_expr(arg, Some(&inner_ty));
-                if !types_compatible(&inner_ty, &fb.ty) {
-                    self.checker.diagnostics.push(Diagnostic::error(
-                        "E303",
-                        format!("'.unwrap_or' expects '{}', found '{}'", inner_ty, fb.ty),
-                        arg.span,
-                    ));
-                } else {
-                    patch_expr_type(&mut fb, &inner_ty);
-                }
-                CheckedExpr {
-                    kind: CheckedExprKind::Combinator {
-                        receiver: Box::new(recv),
-                        kind: CombinatorKind::OptionUnwrapOr,
-                        arg: Box::new(fb),
-                    },
-                    ty: *inner_ty,
-                    span,
-                }
-            }
-            (Type::Optional(inner_ty), "ok_or") => {
+            (Type::Optional(inner_ty), "orError") => {
                 let err_hint = match expected {
                     Some(Type::Result(_, e)) => Some(e.as_ref()),
                     _ => None,
@@ -4024,11 +5211,26 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
             }
             (other, _) => {
-                self.checker.diagnostics.push(Diagnostic::error(
+                let mut diag = Diagnostic::error(
                     "E314",
                     format!("Type '{}' has no method named '{}'", other, method),
                     span,
-                ));
+                );
+                match method {
+                    "unwrapOr" | "unwrap_or" => {
+                        diag = diag.with_hint("Use 'expr ?? fallback' instead of '.unwrapOr(fallback)'");
+                    }
+                    "okOr" | "ok_or" => {
+                        diag = diag.with_hint("Use '.orError(err)' to convert Option<T> to Result<T, E>");
+                    }
+                    "orElse" | "or_else" => {
+                        diag = diag.with_hint("Use '.recover(fn)' to recover from a Result error");
+                    }
+                    "and_then" => diag = diag.with_hint("Use '.andThen(fn)'"),
+                    "map_error" => diag = diag.with_hint("Use '.mapError(fn)'"),
+                    _ => {}
+                }
+                self.checker.diagnostics.push(diag);
                 CheckedExpr {
                     kind: CheckedExprKind::ListLit(vec![]),
                     ty: Type::Unknown,
@@ -4191,6 +5393,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         &mut self,
         callee: &Expr,
         args: &[CallArg],
+        phrase_slots: Option<&[Vec<String>]>,
         expected: Option<&Type>,
         span: Span,
     ) -> CheckedExpr {
@@ -4213,6 +5416,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             // Module or imported Clarity function
             if let Some(fref) = self.checker.scopes[self.mod_idx].functions.get(name).cloned() {
+                self.verify_phrase_slots(&fref.phrase_slots, phrase_slots, span);
                 let checked_args = self.check_arg_list(&fref.name, &fref.params, args, span);
                 let ret_ty = if fref.is_async && !fref.is_generator {
                     Type::Future(Box::new(fref.ret))
@@ -4237,6 +5441,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 .get(name)
                 .cloned()
             {
+                if let Some(decl_slots) = self.checker.scopes[self.mod_idx]
+                    .external_phrase_slots
+                    .get(name)
+                    .cloned()
+                {
+                    self.verify_phrase_slots(&decl_slots, phrase_slots, span);
+                }
                 self.verify_external_callable_targets(&ext, span);
                 let borrowed_flags: Vec<bool> = self
                     .required_targets
@@ -4790,11 +6001,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 })
             }
             "to_text" => {
-                self.reject_named_args("built-in 'to_text'", args);
+                self.reject_named_args("built-in 'text of'", args);
                 if args.len() != 1 {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E314",
-                        format!("'to_text' expects 1 argument, found {}", args.len()),
+                        format!("'text of' expects 1 argument, found {}", args.len()),
                         span,
                     ));
                     return Some(CheckedExpr {
@@ -4811,7 +6022,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
                         format!(
-                            "'to_text' expects Text, Whole, Decimal, or Flag, found '{}'",
+                            "'text of' expects Text, Whole, Decimal, or Boolean, found '{}'",
                             a.ty
                         ),
                         args[0].span,
@@ -4826,9 +6037,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 })
             }
-            "parse_whole" => {
-                let checked =
-                    self.check_arg_list("parse_whole", &[("text".into(), Type::Text)], args, span);
+            "parse_int" => {
+                let checked = self.check_arg_list(
+                    "parse whole from",
+                    &[("text".into(), Type::Text)],
+                    args,
+                    span,
+                );
                 Some(CheckedExpr {
                     kind: CheckedExprKind::Call {
                         callee: CallTarget::Builtin(BuiltinFunc::ParseWhole),
@@ -4838,9 +6053,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 })
             }
-            "parse_decimal" => {
+            "parse_float" => {
                 let checked = self.check_arg_list(
-                    "parse_decimal",
+                    "parse decimal from",
                     &[("text".into(), Type::Text)],
                     args,
                     span,
@@ -4856,7 +6071,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             "safe_divide" => {
                 let checked = self.check_arg_list(
-                    "safe_divide",
+                    "divide (...) by (...)",
                     &[
                         ("numerator".into(), Type::Whole),
                         ("denominator".into(), Type::Whole),
@@ -4930,11 +6145,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 })
             }
             "keys_of" => {
-                self.reject_named_args("built-in 'keys_of'", args);
+                self.reject_named_args("built-in 'keys of'", args);
                 if args.len() != 1 {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E314",
-                        format!("'keys_of' expects 1 argument, found {}", args.len()),
+                        format!("'keys of' expects 1 argument, found {}", args.len()),
                         span,
                     ));
                     return Some(CheckedExpr {
@@ -4952,7 +6167,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
-                            format!("'keys_of' expects a Map, found '{}'", other),
+                            format!("'keys of' expects a Map, found '{}'", other),
                             args[0].span,
                         ));
                         Type::Unknown
@@ -4967,12 +6182,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 })
             }
-            "combine" => {
-                self.reject_named_args("built-in 'combine'", args);
+            "all_ok" => {
+                self.reject_named_args("built-in 'all ok from'", args);
                 if args.len() != 1 {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E314",
-                        format!("'combine' expects 1 argument, found {}", args.len()),
+                        format!("'all ok from' expects 1 argument, found {}", args.len()),
                         span,
                     ));
                     return Some(CheckedExpr {
@@ -5005,7 +6220,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             self.checker.diagnostics.push(Diagnostic::error(
                                 "E303",
                                 format!(
-                                    "'combine' expects a List of Result, found List of '{}'",
+                                    "'all ok from' expects List of (T or fails with E), found List of {}",
                                     other
                                 ),
                                 args[0].span,
@@ -5016,7 +6231,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
-                            format!("'combine' expects a List of Result, found '{}'", other),
+                            format!("'all ok from' expects List of (T or fails with E), found '{}'", other),
                             args[0].span,
                         ));
                         (Type::Unknown, Type::Unknown)
@@ -5048,12 +6263,24 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             patch_expr_type(&mut l, &r.ty);
         }
 
+        let mut final_op = op;
         let res_ty = match op {
+            BinaryOp::Add if l.ty == Type::Text => {
+                final_op = BinaryOp::JoinText;
+                if r.ty != Type::Text && r.ty != Type::Unknown {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("Text concatenation '+' expects Text on right, found '{}'", r.ty),
+                        right.span,
+                    ));
+                }
+                Type::Text
+            }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 if !matches!(l.ty, Type::Whole | Type::Decimal | Type::Unknown) {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
-                        format!("Arithmetic requires Whole or Decimal, found '{}'", l.ty),
+                        format!("Arithmetic requires Int or Float, found '{}'", l.ty),
                         left.span,
                     ));
                 }
@@ -5067,7 +6294,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if matches!(op, BinaryOp::Mod) && l.ty == Type::Decimal {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
-                        "Modulo '%' is only supported on Whole numbers",
+                        "Modulo '%' is only supported on Int values",
                         span,
                     ));
                 }
@@ -5141,7 +6368,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
         CheckedExpr {
             kind: CheckedExprKind::Binary {
-                op,
+                op: final_op,
                 left: Box::new(l),
                 right: Box::new(r),
             },
@@ -5161,9 +6388,30 @@ fn resolve_type_expr(
             "Text" => Type::Text,
             "Whole" => Type::Whole,
             "Decimal" => Type::Decimal,
-            "Flag" => Type::Flag,
+            "Boolean" => Type::Flag,
             "Nothing" => Type::Nothing,
             "ClassRef" => Type::ClassRef,
+            "Int" => {
+                diagnostics.push(
+                    Diagnostic::error("E301", "Unknown type 'Int'", ty.span)
+                        .with_hint("Use 'Whole' for whole numbers"),
+                );
+                Type::Whole
+            }
+            "Float" => {
+                diagnostics.push(
+                    Diagnostic::error("E301", "Unknown type 'Float'", ty.span)
+                        .with_hint("Use 'Decimal' for decimal numbers"),
+                );
+                Type::Decimal
+            }
+            "Bool" | "Flag" => {
+                diagnostics.push(
+                    Diagnostic::error("E301", format!("Unknown type '{}'", name), ty.span)
+                        .with_hint("Use 'Boolean' for true/false values"),
+                );
+                Type::Flag
+            }
             other => match scope.types.get(other) {
                 Some(ResolvedTypeRef::Alias(t)) => t.clone(),
                 Some(ResolvedTypeRef::Record { module_id, name }) => Type::Record {
@@ -5389,9 +6637,25 @@ fn patch_block_return_type(stmts: &mut [CheckedStmt], ret_ty: &Type) {
             CheckedStmtKind::Let { value, .. }
             | CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
+            | CheckedStmtKind::Discard(value)
             | CheckedStmtKind::Expr(value) => {
                 if let Some(ok_t) = enc_ok {
                     patch_or_fail_in_expr(value, ok_t);
+                }
+            }
+            CheckedStmtKind::LetMatch { match_stmt, .. } => {
+                patch_block_return_type(std::slice::from_mut(match_stmt.as_mut()), ret_ty);
+            }
+            CheckedStmtKind::LetOrReturn { expr, fallback, .. } => {
+                patch_expr_type(fallback, ret_ty);
+                if let Some(ok_t) = enc_ok {
+                    patch_or_fail_in_expr(expr, ok_t);
+                    patch_or_fail_in_expr(fallback, ok_t);
+                }
+            }
+            CheckedStmtKind::TargetBlock(map) => {
+                for stmts in map.values_mut() {
+                    patch_block_return_type(stmts, ret_ty);
                 }
             }
             CheckedStmtKind::Put { value, key, .. } => {
@@ -5417,41 +6681,9 @@ fn patch_block_return_type(stmts: &mut [CheckedStmt], ret_ty: &Type) {
             | CheckedStmtKind::While { body, .. } => {
                 patch_block_return_type(body, ret_ty);
             }
-            CheckedStmtKind::MatchChoice { arms, .. } => {
+            CheckedStmtKind::Match { arms, .. } => {
                 for arm in arms {
                     patch_block_return_type(&mut arm.body, ret_ty);
-                }
-            }
-            CheckedStmtKind::MatchOptional {
-                some_arm,
-                none_arm,
-                wildcard_arm,
-                ..
-            } => {
-                if let Some((_, b)) = some_arm {
-                    patch_block_return_type(b, ret_ty);
-                }
-                if let Some(b) = none_arm {
-                    patch_block_return_type(b, ret_ty);
-                }
-                if let Some(b) = wildcard_arm {
-                    patch_block_return_type(b, ret_ty);
-                }
-            }
-            CheckedStmtKind::MatchResult {
-                ok_arm,
-                err_arm,
-                wildcard_arm,
-                ..
-            } => {
-                if let Some((_, b)) = ok_arm {
-                    patch_block_return_type(b, ret_ty);
-                }
-                if let Some((_, b)) = err_arm {
-                    patch_block_return_type(b, ret_ty);
-                }
-                if let Some(b) = wildcard_arm {
-                    patch_block_return_type(b, ret_ty);
                 }
             }
             _ => {}
@@ -5524,49 +6756,235 @@ fn stmt_always_returns(stmt: &CheckedStmt) -> bool {
             else_stmts: Some(else_stmts),
             ..
         } => block_always_returns(then_stmts) && block_always_returns(else_stmts),
-        CheckedStmtKind::MatchChoice { arms, .. } => {
+        CheckedStmtKind::Match { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|a| block_always_returns(&a.body))
         }
-        CheckedStmtKind::MatchOptional {
-            some_arm,
-            none_arm,
-            wildcard_arm,
-            ..
-        } => {
-            let s = some_arm
-                .as_ref()
-                .map(|(_, b)| block_always_returns(b))
-                .unwrap_or(true);
-            let n = none_arm
-                .as_ref()
-                .map(|b| block_always_returns(b))
-                .unwrap_or(true);
-            let w = wildcard_arm
-                .as_ref()
-                .map(|b| block_always_returns(b))
-                .unwrap_or(true);
-            s && n && w && (wildcard_arm.is_some() || (some_arm.is_some() && none_arm.is_some()))
+        CheckedStmtKind::TargetBlock(map) => {
+            !map.is_empty() && map.values().all(|b| block_always_returns(b))
         }
-        CheckedStmtKind::MatchResult {
-            ok_arm,
-            err_arm,
-            wildcard_arm,
-            ..
-        } => {
-            let o = ok_arm
-                .as_ref()
-                .map(|(_, b)| block_always_returns(b))
-                .unwrap_or(true);
-            let e = err_arm
-                .as_ref()
-                .map(|(_, b)| block_always_returns(b))
-                .unwrap_or(true);
-            let w = wildcard_arm
-                .as_ref()
-                .map(|b| block_always_returns(b))
-                .unwrap_or(true);
-            o && e && w && (wildcard_arm.is_some() || (ok_arm.is_some() && err_arm.is_some()))
-        }
+        CheckedStmtKind::LetMatch { match_stmt, .. } => stmt_always_returns(match_stmt),
         _ => false,
+    }
+}
+
+fn patch_let_match_arms(kind: &mut CheckedStmtKind, target_ty: &Type) {
+    let patch_body = |stmts: &mut [CheckedStmt]| {
+        if let Some(CheckedStmt {
+            kind: CheckedStmtKind::Set { value, .. },
+            ..
+        }) = stmts.last_mut()
+        {
+            patch_expr_type(value, target_ty);
+        }
+    };
+    if let CheckedStmtKind::Match { arms, .. } = kind {
+        for arm in arms {
+            patch_body(&mut arm.body);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatCtor {
+    Int(i64),
+    Decimal(u64),
+    Bool(bool),
+    Str(String),
+    Some,
+    None,
+    Ok,
+    Error,
+    Variant(String),
+    Record(String),
+    ListNil,
+    ListCons,
+}
+
+fn expand_matrix_col0(matrix: &[Vec<CheckedPattern>]) -> Vec<Vec<CheckedPattern>> {
+    let mut out = Vec::with_capacity(matrix.len());
+    for row in matrix {
+        if row.is_empty() {
+            continue;
+        }
+        expand_row_col0(&row[0], &row[1..], &mut out);
+    }
+    out
+}
+
+fn expand_row_col0(
+    head: &CheckedPattern,
+    tail: &[CheckedPattern],
+    out: &mut Vec<Vec<CheckedPattern>>,
+) {
+    if let CheckedPattern::Or(alts) = head {
+        for alt in alts {
+            expand_row_col0(alt, tail, out);
+        }
+    } else {
+        let mut r = Vec::with_capacity(1 + tail.len());
+        r.push(head.clone());
+        r.extend_from_slice(tail);
+        out.push(r);
+    }
+}
+
+fn default_matrix(matrix: &[Vec<CheckedPattern>]) -> Vec<Vec<CheckedPattern>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        if matches!(row.first(), Some(CheckedPattern::Wildcard | CheckedPattern::Bind { .. }))
+            || matches!(
+                row.first(),
+                Some(CheckedPattern::List { elements, rest: Some(_), .. }) if elements.is_empty()
+            )
+        {
+            out.push(row[1..].to_vec());
+        }
+    }
+    out
+}
+
+fn format_ctor_witness(ctor: &PatCtor, sub: &[String]) -> String {
+    match ctor {
+        PatCtor::Int(v) => v.to_string(),
+        PatCtor::Decimal(bits) => format!("{}", f64::from_bits(*bits)),
+        PatCtor::Bool(b) => b.to_string(),
+        PatCtor::Str(s) => format!("\"{}\"", s),
+        PatCtor::None => "none".to_string(),
+        PatCtor::Some => format!("some({})", sub.first().map(String::as_str).unwrap_or("_")),
+        PatCtor::Ok => format!("ok({})", sub.first().map(String::as_str).unwrap_or("_")),
+        PatCtor::Error => format!("error({})", sub.first().map(String::as_str).unwrap_or("_")),
+        PatCtor::Variant(v) => {
+            let pretty = v.replace('_', " ");
+            if sub.is_empty() {
+                pretty
+            } else {
+                format!("{}({})", pretty, sub.join(", "))
+            }
+        }
+        PatCtor::Record(r) => format!("{} {{ ... }}", r.replace('_', " ")),
+        PatCtor::ListNil => "[]".to_string(),
+        PatCtor::ListCons => {
+            let head = sub.first().map(String::as_str).unwrap_or("_");
+            let tail = sub.get(1).map(String::as_str).unwrap_or("rest");
+            if tail == "[]" {
+                format!("[{}]", head)
+            } else if tail == "_" || tail == "anything else" {
+                format!("[{}, then rest]", head)
+            } else if let Some(inner) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                format!("[{}, {}]", head, inner)
+            } else {
+                format!("[{}, then rest]", head)
+            }
+        }
+    }
+}
+
+fn format_phrase_slots(slots: &[Vec<String>]) -> String {
+    if slots.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for slot in slots {
+        parts.push(format!("{} (...)", slot.join(" ")));
+    }
+    parts.join(" ")
+}
+
+fn collect_checked_expr_free_vars(
+    expr: &CheckedExpr,
+    bound: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    match &expr.kind {
+        CheckedExprKind::LocalVar(n) => {
+            if !bound.contains(n) {
+                out.insert(n.clone());
+            }
+        }
+        CheckedExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let CheckedStringPart::Expr(e) = p {
+                    collect_checked_expr_free_vars(e, bound, out);
+                }
+            }
+        }
+        CheckedExprKind::ListLit(items) => {
+            for e in items {
+                collect_checked_expr_free_vars(e, bound, out);
+            }
+        }
+        CheckedExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_checked_expr_free_vars(k, bound, out);
+                collect_checked_expr_free_vars(v, bound, out);
+            }
+        }
+        CheckedExprKind::ObjectLit(entries) => {
+            for (_, v) in entries {
+                collect_checked_expr_free_vars(v, bound, out);
+            }
+        }
+        CheckedExprKind::RecordLit { fields, .. } | CheckedExprKind::ChoiceConstruct { args: fields, .. } => {
+            for (_, v) in fields {
+                collect_checked_expr_free_vars(v, bound, out);
+            }
+        }
+        CheckedExprKind::RecordUpdate { base, updates, .. } => {
+            collect_checked_expr_free_vars(base, bound, out);
+            for (_, v) in updates {
+                collect_checked_expr_free_vars(v, bound, out);
+            }
+        }
+        CheckedExprKind::FieldAccess { target, .. }
+        | CheckedExprKind::Unary { expr: target, .. }
+        | CheckedExprKind::StateCheck { expr: target, .. }
+        | CheckedExprKind::OrFail { expr: target, .. }
+        | CheckedExprKind::LengthOf(target)
+        | CheckedExprKind::Await(target)
+        | CheckedExprKind::TargetCast { expr: target, .. }
+        | CheckedExprKind::HostMember { target_expr: target, .. } => {
+            collect_checked_expr_free_vars(target, bound, out);
+        }
+        CheckedExprKind::Binary { left, right, .. }
+        | CheckedExprKind::OrDefault { expr: left, fallback: right, .. }
+        | CheckedExprKind::ItemAt { index: left, list: right }
+        | CheckedExprKind::ValueAt { key: left, map: right }
+        | CheckedExprKind::Combinator { receiver: left, arg: right, .. } => {
+            collect_checked_expr_free_vars(left, bound, out);
+            collect_checked_expr_free_vars(right, bound, out);
+        }
+        CheckedExprKind::Call { callee, args } => {
+            if let CallTarget::Indirect(e) = callee {
+                collect_checked_expr_free_vars(e, bound, out);
+            }
+            for a in args {
+                collect_checked_expr_free_vars(a, bound, out);
+            }
+        }
+        CheckedExprKind::ClassMethodCall { receiver, args, .. } => {
+            collect_checked_expr_free_vars(receiver, bound, out);
+            for a in args {
+                collect_checked_expr_free_vars(a, bound, out);
+            }
+        }
+        CheckedExprKind::HostCall { callee, args, .. } | CheckedExprKind::HostNew { callee, args, .. } => {
+            collect_checked_expr_free_vars(callee, bound, out);
+            for a in args {
+                collect_checked_expr_free_vars(a, bound, out);
+            }
+        }
+        CheckedExprKind::IfExpr { condition, then_expr, else_expr } => {
+            collect_checked_expr_free_vars(condition, bound, out);
+            collect_checked_expr_free_vars(then_expr, bound, out);
+            collect_checked_expr_free_vars(else_expr, bound, out);
+        }
+        CheckedExprKind::Lambda { captures, .. } => {
+            for (c, _) in captures {
+                if !bound.contains(c) {
+                    out.insert(c.clone());
+                }
+            }
+        }
+        _ => {}
     }
 }
