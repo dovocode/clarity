@@ -1,0 +1,80 @@
+record Order {
+    id: Text
+    cents: Integer
+}
+
+function releaseStock(id: Text) {
+    print("unlock {id}")
+}
+
+async function finish(id: Text) {
+    print("finish {id}")
+}
+
+async function chargeCard(cents: Integer) returns Text or error Text {
+    require cents is at most 10000 otherwise fail with "declined"
+    return "charge-{cents}"
+}
+
+async function checkout(order: Order) returns Text or error Text {
+    require order.cents is positive otherwise fail with "invalid amount"
+    always releaseStock(order.id)
+    always finish(order.id)
+
+    let payment = await chargeCard(order.cents) or fail
+    return payment
+}
+
+retryable async function checkStatus(id: Text) returns Text or error Text {
+    print("check {id}")
+    require id is not empty otherwise fail with "offline"
+    return "ready"
+}
+
+async function double(n: Integer) returns Integer {
+    return n * 2
+}
+
+async function label(n: Integer) returns Text {
+    return "item-{n}"
+}
+
+async function main() {
+    let orders = [
+        Order { id: "A", cents: 2500 },
+        Order { id: "B", cents: 12000 },
+        Order { id: "C", cents: 0 },
+    ]
+    for each order in orders {
+        let payment = await checkout(order)
+        if payment fails with issue {
+            print(issue)
+        } otherwise {
+            print(payment)
+        }
+    }
+
+    let first, second = together {
+        double(2)
+        label(3)
+    }
+    print("{first}, {second}")
+
+    let numbers = [1, 2, 3, 4, 5]
+    let labels = for each number in numbers
+        run up to 3 at once
+        collect label(number)
+    print(join labels with ", ")
+
+    let status = checkStatus("sample")
+        retry up to 3 times
+        wait 2 seconds between attempts
+        timeout after 10 seconds
+    print(status or default "unavailable")
+
+    let offline = checkStatus("") retry up to 1 time
+    if offline fails with reason { print(reason) }
+
+    let late = checkStatus("expired") timeout after 0 milliseconds
+    if late fails with reason { print(reason) }
+}

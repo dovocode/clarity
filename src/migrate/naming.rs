@@ -14,7 +14,7 @@ const HARD_KEYWORDS: &[&str] = &[
 /// when used as a standalone value or function identifier.
 const VALUE_COLLISION_WORDS: &[&str] = &[
     "var", "fn", "match", "await", "not", "new", "some", "ok", "error", "for", "to", "type",
-    "stream", "use", "in", "from", "where", "returning", "emitting", "as", "with", "each",
+    "stream", "use", "in", "from", "where", "returning", "returns", "variable", "emitting", "as", "with", "each",
     "through", "add", "subtract", "increase", "decrease", "append", "remove", "using", "marked",
     "handling", "needs", "borrowed",
 ];
@@ -117,6 +117,47 @@ pub fn to_clarity_value_name(raw: &str) -> String {
         joined = format!("v{}", joined);
     }
     joined
+}
+
+/// Returns true for `SCREAMING_SNAKE_CASE` or all-caps constant identifiers
+/// (e.g. `MAX_RETRIES`, `INVOICE_STATUS_MAP`, `DEFAULT_VISIBLE_COLUMNS`, `STATUSES`, `DRAFT`, `KEY`).
+pub fn is_screaming_constant(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() >= 2
+        && t.chars().any(|c| c.is_ascii_uppercase())
+        && t.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Converts a TypeScript value/constant name into Clarity, preserving intentional
+/// `SCREAMING_SNAKE_CASE` / all-caps constant names verbatim so reviewers can
+/// cross-reference them directly with the source code.
+pub fn to_clarity_ts_value_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_screaming_constant(trimmed) {
+        return trimmed.to_string();
+    }
+    to_clarity_value_name(trimmed)
+}
+
+/// Preserves exact TypeScript property / wire field names (`expires_in`, `crm_id`,
+/// `DRAFT`, `KEY`, `refreshAt`, `type`) so external API payloads and lookup keys
+/// are never silently renamed in reviews.
+pub fn to_clarity_ts_member_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "_" {
+        return "_".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if valid_ident {
+        trimmed.to_string()
+    } else {
+        to_clarity_member_name(trimmed)
+    }
 }
 
 /// Converts a host field, property, or member name into clean `camelCase`

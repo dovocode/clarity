@@ -243,7 +243,7 @@ fn verify_go(dir: &Path, generated: &GeneratedProject) -> Vec<Diagnostic> {
         }
     }
 
-    for subcmd in [&["build", "./..."][..], &["vet", "./..."][..]] {
+    for subcmd in [&["build", "-buildvcs=false", "./..."][..], &["vet", "./..."][..]] {
         let output = match Command::new("go").args(subcmd).current_dir(dir).output() {
             Ok(o) => o,
             Err(err) => {

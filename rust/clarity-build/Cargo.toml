@@ -1,0 +1,9 @@
+[package]
+name = "clarity-build"
+version = "0.1.0"
+edition = "2024"
+description = "Cargo build.rs integration for compiling .clarity (and cross-language .ts/.go) modules into Rust"
+
+[lib]
+name = "clarity_build"
+path = "src/lib.rs"

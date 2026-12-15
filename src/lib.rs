@@ -5,15 +5,19 @@ pub mod checker;
 pub mod cli;
 pub mod codegen;
 pub mod diagnostics;
+pub mod go_runner;
 pub mod host_go;
 pub mod lexer;
 pub mod lsp;
 pub mod migrate;
+pub mod native_bridge;
+pub mod node_compat;
 pub mod parser;
 pub mod project;
 pub mod review;
 pub mod types;
 pub mod verify;
+pub mod wasm_bridge;
 
 use std::path::Path;
 

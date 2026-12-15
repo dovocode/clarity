@@ -1,5 +1,14 @@
 use crate::diagnostics::{FileId, Span};
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetryPolicy<Deadline = u32> {
+    pub retries: u32,
+    pub wait_ms: u32,
+    pub timeout: Option<Deadline>,
+}
+
+pub const QUERY_ROW: &str = "$queryRow";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     TypeScript,
@@ -30,6 +39,28 @@ impl Target {
     }
 }
 
+/// Returns true when a package/import specifier points to a local filesystem path
+/// (`./...`, `../...`, or `/...`) rather than a registry or stdlib package name.
+pub fn is_local_native_path(path: &str) -> bool {
+    path.starts_with("./") || path.starts_with("../") || path.starts_with('/')
+}
+
+/// Infers a native host target from a source file extension (`.ts`, `.tsx`, `.mts`, `.cts`,
+/// `.js`, `.mjs`, `.cjs`, `.go`, `.rs`). Returns `None` for `.clarity` or extensionless paths.
+pub fn infer_target_from_file_ext(path: &str) -> Option<Target> {
+    let (_, ext) = path.rsplit_once('.')?;
+    // Guard against dots only in directory segments like `../foo` or `./v1.0/bar`
+    if ext.contains('/') || ext.contains('\\') {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Target::TypeScript),
+        "go" => Some(Target::Go),
+        "rs" => Some(Target::Rust),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     pub file: FileId,
@@ -48,6 +79,17 @@ pub struct Module {
 pub struct ImportDecl {
     pub path: String,
     pub items: Vec<ImportedItem>,
+    /// True when written as `transpile from ...` to cross-transpile source-available
+    /// TS/Go/Rust files or packages through Clarity into any target.
+    pub transpile: bool,
+    /// True when written as `transpile wasm from ...` to opt this specific import into
+    /// WebAssembly fallback if native source-to-source transpiling fails.
+    pub allow_wasm: bool,
+    /// True when written as `transpile native from ...` to opt this specific import into
+    /// a persistent native-runtime bridge (supports C/C++ addons, CGO, OS, network, DB, full runtimes).
+    pub allow_native: bool,
+    /// Optional explicit source language for `transpile [wasm|native] from typescript|go|rust "..."`.
+    pub source_target: Option<Target>,
     pub span: Span,
 }
 
@@ -55,6 +97,7 @@ pub struct ImportDecl {
 pub struct ImportedItem {
     pub name: String,
     pub alias: Option<String>,
+    pub type_only: bool,
     pub span: Span,
 }
 
@@ -243,6 +286,7 @@ pub struct ClassMethodDecl {
 
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
+    pub retryable: bool,
     pub public: bool,
     pub is_async: bool,
     pub is_generator: bool,
@@ -348,6 +392,8 @@ pub enum StmtKind {
         value: Expr,
         fallback: Expr,
     },
+    Always(Expr),
+    Together(Vec<(String, Expr)>),
     Discard(Expr),
     Set {
         name: String,
@@ -370,6 +416,22 @@ pub enum StmtKind {
         condition: Expr,
         then_block: Block,
         else_branch: Option<ElseBranch>,
+    },
+    /// Conditional pattern / narrowing branch:
+    /// - `if expr has value name { ... } [else/otherwise { ... }]`
+    /// - `if expr succeeds with name { ... } [else/otherwise { ... }]`
+    /// - `if expr fails with errName { ... } [else/otherwise { ... }]`
+    IfPattern {
+        subject: Expr,
+        kind: IfPatternKind,
+        binding: String,
+        binding_span: Span,
+        then_block: Block,
+        else_branch: Option<ElseBranch>,
+    },
+    Repeat {
+        count: Expr,
+        body: Block,
     },
     ForEach {
         var: String,
@@ -400,6 +462,13 @@ pub enum StmtKind {
     Stop,
     Skip,
     Expr(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfPatternKind {
+    HasValue,
+    SucceedsWith,
+    FailsWith,
 }
 
 #[derive(Debug, Clone)]
@@ -532,6 +601,12 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Between {
+        value: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
     StateCheck {
         expr: Box<Expr>,
         check: StateCheckKind,
@@ -574,6 +649,54 @@ pub enum ExprKind {
         mapper: Box<Expr>,
     },
     LengthOf(Box<Expr>),
+    Retry {
+        call: Box<Expr>,
+        policy: crate::ast::RetryPolicy,
+    },
+    Batch {
+        item: String,
+        list: Box<Expr>,
+        limit: u32,
+        call: Box<Expr>,
+    },
+    Rows {
+        list: Box<Expr>,
+        filters: Vec<Expr>,
+        order: Option<(String, bool)>,
+        take: Option<Box<Expr>>,
+    },
+    Distinct(Box<Expr>),
+    OptionalField {
+        target: Box<Expr>,
+        field: String,
+    },
+    Clamp {
+        value: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+    },
+    Round(Box<Expr>),
+    Percent {
+        value: Box<Expr>,
+        rate: Box<Expr>,
+        subtract: bool,
+    },
+    LastOf(Box<Expr>),
+    FilterList {
+        item_var: String,
+        list: Box<Expr>,
+        predicate: Box<Expr>,
+    },
+    MapList {
+        item_var: String,
+        list: Box<Expr>,
+        transform: Box<Expr>,
+    },
+    SumOf(Box<Expr>),
+    JoinText {
+        list: Box<Expr>,
+        sep: Box<Expr>,
+    },
     ItemAt {
         index: Box<Expr>,
         list: Box<Expr>,

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::ast::{
     BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
@@ -11,6 +11,48 @@ use crate::codegen::{
 use crate::diagnostics::Span;
 use crate::types::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TsEmitMode {
+    /// Standard project build into `src/*.ts` (`clarity build` / `clarity check` / `clarity run`).
+    ProjectBuild,
+    /// In-place Node execution (`clarity transpile --in-place`):
+    /// uses `"clarity:runtime"`, real relative `.clarity` module paths, and real relative `.ts`/`.js` paths.
+    InPlace { auto_run_main: bool },
+}
+
+pub fn runtime_ts_source() -> &'static str {
+    RUNTIME_TS
+}
+
+/// Emits every Clarity module in `program` as in-place TypeScript keyed by its canonical path on disk.
+pub fn generate_in_place_modules(
+    program: &CheckedProgram,
+    auto_run_main: bool,
+) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::with_capacity(program.modules.len());
+    for (idx, module) in program.modules.iter().enumerate() {
+        let is_entry = idx == program.entry_module_index;
+        let mut emitter = TsModuleEmitter {
+            program,
+            module,
+            is_entry,
+            mode: TsEmitMode::InPlace { auto_run_main },
+            tmp_counter: 0,
+            out: String::new(),
+            line_spans: BTreeMap::new(),
+        };
+        emitter.emit_module();
+        let mod_key = if let Some(canonical) = &module.node_builtin {
+            let short = canonical.strip_prefix("node:").unwrap_or(canonical);
+            PathBuf::from(format!("clarity:builtin/{}", short))
+        } else {
+            module.source_path.clone()
+        };
+        out.push((mod_key, emitter.out));
+    }
+    out
+}
+
 pub fn generate(program: &CheckedProgram) -> GeneratedProject {
     let mut files = Vec::new();
     files.push(GeneratedFile::plain(
@@ -21,14 +63,37 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
         .modules
         .iter()
         .any(|m| !m.classes.is_empty() || !m.external_decorators.is_empty());
+    let needs_allow_js = program.local_native_files.iter().any(|f| {
+        f.target == Target::TypeScript
+            && f.staged_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "js" | "mjs" | "cjs"))
+    });
+    let needs_jsx = program.local_native_files.iter().any(|f| {
+        f.target == Target::TypeScript
+            && f.staged_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "tsx")
+    });
     files.push(GeneratedFile::plain(
         PathBuf::from("tsconfig.json"),
-        emit_tsconfig_json(needs_decorators),
+        emit_tsconfig_json(needs_decorators, needs_allow_js, needs_jsx),
     ));
     files.push(GeneratedFile::plain(
         PathBuf::from("src/_clarity_runtime.ts"),
         RUNTIME_TS.to_string(),
     ));
+
+    for native in &program.local_native_files {
+        if native.target == Target::TypeScript {
+            files.push(GeneratedFile::plain(
+                native.staged_path.clone(),
+                native.content.clone(),
+            ));
+        }
+    }
 
     for (idx, module) in program.modules.iter().enumerate() {
         let is_entry = idx == program.entry_module_index;
@@ -41,6 +106,7 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             program,
             module,
             is_entry,
+            mode: TsEmitMode::ProjectBuild,
             tmp_counter: 0,
             out: String::new(),
             line_spans: BTreeMap::new(),
@@ -69,7 +135,7 @@ fn emit_package_json(program: &CheckedProgram) -> String {
     }
     for module in &program.modules {
         for pkg in &module.external_packages {
-            if pkg.target == Target::TypeScript {
+            if pkg.target == Target::TypeScript && !pkg.is_local_native {
                 if !pkg.package.starts_with("node:")
                     && let Some(ver) = &pkg.version
                 {
@@ -138,12 +204,32 @@ fn emit_package_json(program: &CheckedProgram) -> String {
     out
 }
 
-fn emit_tsconfig_json(needs_decorators: bool) -> String {
+fn emit_tsconfig_json(needs_decorators: bool, needs_allow_js: bool, needs_jsx: bool) -> String {
     let dec_opts = if needs_decorators {
         "\n    \"experimentalDecorators\": true,\n    \"emitDecoratorMetadata\": true,"
     } else {
         ""
     };
+    let js_opts = if needs_allow_js {
+        "\n    \"allowJs\": true,"
+    } else {
+        ""
+    };
+    let jsx_opts = if needs_jsx {
+        "\n    \"jsx\": \"react-jsx\","
+    } else {
+        ""
+    };
+    let mut includes = vec!["\"src/**/*.ts\""];
+    if needs_jsx {
+        includes.push("\"src/**/*.tsx\"");
+    }
+    if needs_allow_js {
+        includes.push("\"src/**/*.js\"");
+        includes.push("\"src/**/*.mjs\"");
+        includes.push("\"src/**/*.cjs\"");
+    }
+    let include_list = includes.join(", ");
     format!(
         r#"{{
   "compilerOptions": {{
@@ -154,12 +240,12 @@ fn emit_tsconfig_json(needs_decorators: bool) -> String {
     "rootDir": "src",
     "strict": true,
     "noImplicitReturns": true,
-    "noFallthroughCasesInSwitch": true,{dec_opts}
+    "noFallthroughCasesInSwitch": true,{dec_opts}{js_opts}{jsx_opts}
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   }},
-  "include": ["src/**/*.ts"]
+  "include": [{include_list}]
 }}
 "#
     )
@@ -445,12 +531,59 @@ struct TsModuleEmitter<'a> {
     program: &'a CheckedProgram,
     module: &'a CheckedModule,
     is_entry: bool,
+    mode: TsEmitMode,
     tmp_counter: usize,
     out: String,
     line_spans: BTreeMap<usize, Span>,
 }
 
 impl<'a> TsModuleEmitter<'a> {
+    fn is_in_place(&self) -> bool {
+        matches!(self.mode, TsEmitMode::InPlace { .. })
+    }
+
+    fn resolve_pkg_specifier(&self, pkg: &str) -> String {
+        if self.is_in_place()
+            && let Some(target_path) = self.module.in_place_native_paths.get(pkg)
+        {
+            let from_dir = self
+                .module
+                .source_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            return relative_import_specifier(from_dir, target_path);
+        }
+        pkg.to_string()
+    }
+
+    fn resolve_local_fn_name<'b>(&'b self, module_id: usize, name: &'b str) -> &'b str {
+        if module_id != self.module.id {
+            if let Some(imp) = self.module.local_imports.iter().find(|imp| {
+                imp.source_module_id == module_id
+                    && imp.kind == ImportedSymbolKind::Function
+                    && imp.symbol_name == name
+            }) {
+                return imp.local_name.as_str();
+            }
+        }
+        name
+    }
+
+    fn resolve_clarity_module_specifier(&self, src_mod: &CheckedModule) -> String {
+        if self.is_in_place() {
+            if let Some(canonical) = &src_mod.node_builtin {
+                let short = canonical.strip_prefix("node:").unwrap_or(canonical);
+                return format!("clarity:builtin/{}", short);
+            }
+            let from_dir = self
+                .module
+                .source_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            return relative_import_specifier(from_dir, &src_mod.source_path);
+        }
+        format!("./{}.js", src_mod.name)
+    }
     fn mark_span(&mut self, span: Span) {
         let line = self.out.bytes().filter(|&b| b == b'\n').count() + 1;
         self.line_spans.entry(line).or_insert(span);
@@ -462,17 +595,43 @@ impl<'a> TsModuleEmitter<'a> {
     }
 
     fn emit_module(&mut self) {
+        if let Some(canonical) = &self.module.node_builtin {
+            self.out.push_str(&crate::node_compat::emit_ts_node_builtin(
+                canonical,
+                self.is_in_place(),
+            ));
+            return;
+        }
+        if let Some(wasm) = &self.module.wasm_artifact {
+            self.out
+                .push_str(&crate::wasm_bridge::emit_ts_wasm_module(wasm, self.is_in_place()));
+            return;
+        }
+        if let Some(native) = &self.module.native_bridge {
+            self.out.push_str(&crate::native_bridge::emit_ts_native_bridge_module(
+                native,
+                self.is_in_place(),
+            ));
+            return;
+        }
         for pkg in &self.module.external_packages {
             if pkg.target == Target::TypeScript && pkg.side_effect {
+                let spec = self.resolve_pkg_specifier(&pkg.package);
                 self.out.push_str(&format!(
                     "import {};\n",
-                    escape_string_literal(&pkg.package)
+                    escape_string_literal(&spec)
                 ));
             }
         }
-        self.out.push_str(
-            "import {\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n  clarityResolveDefault,\n} from \"./_clarity_runtime.js\";\n",
-        );
+        let runtime_spec = if self.is_in_place() {
+            "clarity:runtime"
+        } else {
+            "./_clarity_runtime.js"
+        };
+        self.out.push_str(&format!(
+            "import {{\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n  clarityResolveDefault,\n}} from {};\n",
+            escape_string_literal(runtime_spec)
+        ));
 
         // Local Clarity module imports grouped by source module, plus transitive types referenced in type annotations.
         let mut by_src: BTreeMap<usize, Vec<(String, String, bool)>> = BTreeMap::new();
@@ -516,10 +675,11 @@ impl<'a> TsModuleEmitter<'a> {
                 }
             }
             if !specifiers.is_empty() {
+                let mod_spec = self.resolve_clarity_module_specifier(src_mod);
                 self.out.push_str(&format!(
-                    "import {{ {} }} from \"./{}.js\";\n",
+                    "import {{ {} }} from {};\n",
                     specifiers.join(", "),
-                    src_mod.name
+                    escape_string_literal(&mod_spec)
                 ));
             }
         }
@@ -605,25 +765,42 @@ impl<'a> TsModuleEmitter<'a> {
                 if let Some(first_f) = cls.injected_fields.first() {
                     self.mark_span(first_f.span);
                 }
-                let mut ctor_params = Vec::new();
-                for f in &cls.injected_fields {
-                    let decs: Vec<String> = f.decorators.iter().map(|d| self.emit_decorator(d)).collect();
-                    let dec_prefix = if decs.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} ", decs.join(" "))
-                    };
-                    ctor_params.push(format!(
-                        "{}private readonly {}: {}",
-                        dec_prefix,
-                        ts_ident(&f.name),
-                        self.ts_type(&f.ty)
+                let has_field_decorators = cls.injected_fields.iter().any(|f| !f.decorators.is_empty());
+                if self.is_in_place() && !has_field_decorators {
+                    let mut ctor_params = Vec::new();
+                    for f in &cls.injected_fields {
+                        let fname = ts_ident(&f.name);
+                        let fty = self.ts_type(&f.ty);
+                        self.out.push_str(&format!("  private readonly {}: {};\n", fname, fty));
+                        ctor_params.push(format!("{}: {}", fname, fty));
+                    }
+                    self.out.push_str(&format!("  constructor({}) {{\n", ctor_params.join(", ")));
+                    for f in &cls.injected_fields {
+                        let fname = ts_ident(&f.name);
+                        self.out.push_str(&format!("    this.{} = {};\n", fname, fname));
+                    }
+                    self.out.push_str("  }\n");
+                } else {
+                    let mut ctor_params = Vec::new();
+                    for f in &cls.injected_fields {
+                        let decs: Vec<String> = f.decorators.iter().map(|d| self.emit_decorator(d)).collect();
+                        let dec_prefix = if decs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} ", decs.join(" "))
+                        };
+                        ctor_params.push(format!(
+                            "{}private readonly {}: {}",
+                            dec_prefix,
+                            ts_ident(&f.name),
+                            self.ts_type(&f.ty)
+                        ));
+                    }
+                    self.out.push_str(&format!(
+                        "  constructor({}) {{}}\n",
+                        ctor_params.join(", ")
                     ));
                 }
-                self.out.push_str(&format!(
-                    "  constructor({}) {{}}\n",
-                    ctor_params.join(", ")
-                ));
             }
             for meth in &cls.methods {
                 self.out.push('\n');
@@ -633,6 +810,7 @@ impl<'a> TsModuleEmitter<'a> {
                     self.out.push_str(&format!("  {}\n", d));
                 }
                 self.mark_span(meth.span);
+                let vis_kw = if meth.public { "" } else { "private " };
                 let async_kw = if meth.is_async { "async " } else { "" };
                 let gen_star = if meth.is_generator { "*" } else { "" };
                 let params = meth
@@ -662,7 +840,8 @@ impl<'a> TsModuleEmitter<'a> {
                     self.ts_type(&meth.return_type)
                 };
                 self.out.push_str(&format!(
-                    "  {}{}{}({}): {} {{\n",
+                    "  {}{}{}{}({}): {} {{\n",
+                    vis_kw,
                     async_kw,
                     gen_star,
                     ts_ident(&meth.name),
@@ -722,7 +901,11 @@ impl<'a> TsModuleEmitter<'a> {
             self.out.push_str("}\n");
         }
 
-        if self.is_entry && self.program.has_main() {
+        let should_auto_run_main = match self.mode {
+            TsEmitMode::ProjectBuild => true,
+            TsEmitMode::InPlace { auto_run_main } => auto_run_main,
+        };
+        if should_auto_run_main && self.is_entry && self.program.has_main() {
             let main_is_async = self
                 .module
                 .functions
@@ -954,20 +1137,23 @@ impl<'a> TsModuleEmitter<'a> {
         }
 
         for (pkg, local) in default_imports {
+            let spec = self.resolve_pkg_specifier(&pkg);
             self.out.push_str(&format!(
                 "import {} from {};\n",
                 local,
-                escape_string_literal(&pkg)
+                escape_string_literal(&spec)
             ));
         }
         for (pkg, ns) in namespace_imports {
+            let spec = self.resolve_pkg_specifier(&pkg);
             self.out.push_str(&format!(
                 "import * as {} from {};\n",
                 ns,
-                escape_string_literal(&pkg)
+                escape_string_literal(&spec)
             ));
         }
         for (pkg, syms) in named_imports {
+            let spec = self.resolve_pkg_specifier(&pkg);
             let specs = syms
                 .into_iter()
                 .map(|(orig, local)| {
@@ -982,16 +1168,17 @@ impl<'a> TsModuleEmitter<'a> {
             self.out.push_str(&format!(
                 "import {{ {} }} from {};\n",
                 specs,
-                escape_string_literal(&pkg)
+                escape_string_literal(&spec)
             ));
         }
         for (pkg, syms) in type_only_imports {
+            let spec = self.resolve_pkg_specifier(&pkg);
             let specs: Vec<String> = syms.into_iter().collect();
             if !specs.is_empty() {
                 self.out.push_str(&format!(
                     "import type {{ {} }} from {};\n",
                     specs.join(", "),
-                    escape_string_literal(&pkg)
+                    escape_string_literal(&spec)
                 ));
             }
         }
@@ -1073,8 +1260,45 @@ impl<'a> TsModuleEmitter<'a> {
         }
     }
 
+    // Capture arguments once, in source order, before registering cleanup or starting tasks.
+    fn prepare_task(&mut self, call: &CheckedExpr, prelude: &mut Vec<String>) -> String {
+        let CheckedExprKind::Call {
+            callee: CallTarget::ModuleFunc { module_id, name },
+            args,
+        } = &call.kind
+        else {
+            unreachable!()
+        };
+        let mut values = vec![];
+        for a in args {
+            let tmp = self.fresh_tmp("arg");
+            let value = self.emit_expr(a, prelude);
+
+            prelude.push(format!("const {tmp} = {value};"));
+            values.push(tmp);
+        }
+        let function = ts_ident(self.resolve_local_fn_name(*module_id, name));
+        format!("{function}({})", values.join(", "))
+    }
+
     fn emit_stmts(&mut self, stmts: &[CheckedStmt], indent: usize) {
-        for stmt in stmts {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let CheckedStmtKind::Always(call) = &stmt.kind {
+                let mut prelude = vec![];
+                let action = self.prepare_task(call, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                let pad = "  ".repeat(indent);
+                self.out.push_str(&format!("{pad}try {{\n"));
+                self.emit_stmts(&stmts[i + 1..], indent + 1);
+                let wait = if matches!(call.ty, Type::Future(_)) {
+                    "await "
+                } else {
+                    ""
+                };
+                self.out
+                    .push_str(&format!("{pad}}} finally {{ {wait}{action}; }}\n"));
+                return;
+            }
             self.emit_stmt(stmt, indent);
         }
     }
@@ -1386,6 +1610,33 @@ impl<'a> TsModuleEmitter<'a> {
             }
             CheckedStmtKind::Skip => {
                 self.out.push_str(&format!("{}continue;\n", pad));
+            }
+            CheckedStmtKind::Always(_) => unreachable!("handled by emit_stmts"),
+            CheckedStmtKind::Together(tasks) => {
+                let calls = tasks
+                    .iter()
+                    .map(|(_, c)| self.prepare_task(c, &mut prelude))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.emit_prelude(&prelude, indent);
+                let names = tasks
+                    .iter()
+                    .map(|(n, _)| ts_ident(n))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let results = self.fresh_tmp("joined");
+                self.out.push_str(&format!(
+                    "{pad}const {results} = await Promise.allSettled([{calls}] as const);\n"
+                ));
+                for (i, _) in tasks.iter().enumerate() {
+                    self.out.push_str(&format!("{pad}if ({results}[{i}].status === 'rejected') throw {results}[{i}].reason;\n"));
+                }
+                let values = (0..tasks.len())
+                    .map(|i| format!("{results}[{i}].value"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.out
+                    .push_str(&format!("{pad}const [{names}] = [{values}] as const;\n"));
             }
             CheckedStmtKind::Discard(e) => {
                 let val = self.emit_expr(e, &mut prelude);
@@ -1725,7 +1976,9 @@ impl<'a> TsModuleEmitter<'a> {
                 let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a, prelude)).collect();
                 format!("new {}({})", c, ra.join(", "))
             }
-            CheckedExprKind::FuncRef { name, .. } => ts_ident(name),
+            CheckedExprKind::FuncRef { module_id, name } => {
+                ts_ident(self.resolve_local_fn_name(*module_id, name))
+            }
             CheckedExprKind::ExternalFuncRef { name, .. } => {
                 format!("__clarity_ext_{}", ts_ident(name))
             }
@@ -1800,8 +2053,9 @@ impl<'a> TsModuleEmitter<'a> {
                     .map(|a| self.emit_expr(a, prelude))
                     .collect();
                 match callee {
-                    CallTarget::ModuleFunc { name, .. } => {
-                        format!("{}({})", ts_ident(name), rendered_args.join(", "))
+                    CallTarget::ModuleFunc { module_id, name } => {
+                        let call_name = self.resolve_local_fn_name(*module_id, name);
+                        format!("{}({})", ts_ident(call_name), rendered_args.join(", "))
                     }
                     CallTarget::External { name, .. } => {
                         format!("__clarity_ext_{}({})", ts_ident(name), rendered_args.join(", "))
@@ -2039,6 +2293,225 @@ impl<'a> TsModuleEmitter<'a> {
                 let k = self.emit_expr(key, prelude);
                 format!("clarityValueAt({}, {})", m, k)
             }
+            CheckedExprKind::Between {
+                value,
+                low,
+                high,
+                negated,
+            } => {
+                let v = self.emit_expr(value, prelude);
+                let tmp = self.fresh_tmp("between");
+                prelude.push(format!("const {} = {};", tmp, v));
+                let l = self.emit_expr(low, prelude);
+                let h = self.emit_expr(high, prelude);
+                if *negated {
+                    format!("(({0} < {1}) || ({0} > {2}))", tmp, l, h)
+                } else {
+                    format!("(({0} >= {1}) && ({0} <= {2}))", tmp, l, h)
+                }
+            }
+            CheckedExprKind::Retry { call, policy } => {
+                let action = self.prepare_task(call, prelude);
+                let ty = self.ts_type(&expr.ty);
+                let retries = policy.retries;
+                let start = policy
+                    .timeout
+                    .as_ref()
+                    .map(|(n, _)| format!("const __end = performance.now() + {n};"))
+                    .unwrap_or_default();
+                let deadline = policy
+                    .timeout
+                    .as_ref()
+                    .map(|(_, failure)| {
+                        format!(
+                            "if (performance.now() >= __end) return {};",
+                            self.emit_expr(failure, prelude)
+                        )
+                    })
+                    .unwrap_or_default();
+                let delay = if policy.timeout.is_some() {
+                    format!("Math.min({}, __end - performance.now())", policy.wait_ms)
+                } else {
+                    policy.wait_ms.to_string()
+                };
+                let wait = if policy.wait_ms == 0 {
+                    String::new()
+                } else {
+                    format!("await new Promise<void>(resolve => setTimeout(resolve, {delay}));")
+                };
+                format!(
+                    "(await (async (): Promise<{ty}> => {{
+                    {start}
+                    for (let __attempt = 0;; __attempt++) {{
+                        {deadline}
+                        const __result = await {action};
+                        {deadline}
+                        if (__result.isOk() || __attempt >= {retries}) return __result;
+                        {wait}
+                    }}
+                }})())"
+                )
+            }
+            CheckedExprKind::Batch {
+                list,
+                item,
+                call,
+                limit,
+            } => {
+                let source = self.emit_expr(list, prelude);
+                let ty = self.ts_type(&expr.ty);
+                let v = ts_ident(item);
+                let mut pre = vec![];
+                let action = self.emit_expr(call, &mut pre);
+                let args = pre.join(" ");
+                format!("(await (async () => {{
+                    const __src = {source};
+                    const __out: {ty} = [];
+                    for (let __i = 0; __i < __src.length; __i += {limit}) {{
+                        const __batch = await Promise.allSettled(__src.slice(__i, __i + {limit}).map(async ({v}) => {{ {args} return {action}; }}));
+                        for (const __r of __batch) {{
+                            if (__r.status === 'rejected') throw __r.reason;
+                            __out.push(__r.value);
+                        }}
+                    }}
+                    return __out;
+                }})())")
+            }
+            CheckedExprKind::Rows {
+                list,
+                filters,
+                order,
+                take,
+            } => {
+                let src = self.emit_expr(list, prelude);
+                let limit = take
+                    .as_ref()
+                    .map(|t| self.emit_expr(t, prelude))
+                    .unwrap_or_else(|| "Infinity".into());
+                let v = ts_ident(crate::ast::QUERY_ROW);
+                let ty = self.ts_type(&list.ty);
+                let mut checks = String::new();
+                for f in filters {
+                    let mut pre = vec![];
+                    let cond = self.emit_expr(f, &mut pre);
+                    checks.push_str(&format!("{} if (!({cond})) continue; ", pre.join(" ")));
+                }
+                let mut finish = "return __rows;".to_string();
+                let mut stop = "if (__rows.length >= __limit) break;";
+                if let Some((field, desc)) = order {
+                    let k = ts_ident(field);
+                    let (a, b) = if *desc { ("b", "a") } else { ("a", "b") };
+                    finish = format!(
+                        "return __rows.sort((a,b) => {a}.{k} < {b}.{k} ? -1 : {a}.{k} > {b}.{k} ? 1 : 0).slice(0,__limit);"
+                    );
+                    stop = "";
+                }
+                format!(
+                    "((__src:{ty}, __limit:number) => {{ const __rows:{ty} = []; if (__limit <= 0) return __rows; for (const {v} of __src) {{ {checks} __rows.push({v}); {stop} }} {finish} }})({src},{limit})"
+                )
+            }
+            CheckedExprKind::Distinct(list) => {
+                format!("Array.from(new Set({}))", self.emit_expr(list, prelude))
+            }
+            CheckedExprKind::OptionalField {
+                target,
+                field,
+                flatten,
+            } => {
+                let op = if *flatten {
+                    "clarityOptionAndThen"
+                } else {
+                    "clarityOptionMap"
+                };
+                format!(
+                    "{op}({}, __v => __v.{})",
+                    self.emit_expr(target, prelude),
+                    ts_ident(field)
+                )
+            }
+            CheckedExprKind::Clamp { value, low, high } => format!(
+                "((x:number,l:number,h:number)=>Math.min(Math.max(x,l),h))({},{},{})",
+                self.emit_expr(value, prelude),
+                self.emit_expr(low, prelude),
+                self.emit_expr(high, prelude)
+            ),
+            CheckedExprKind::Round(value) => {
+                format!("Math.round({})", self.emit_expr(value, prelude))
+            }
+            CheckedExprKind::Percent {
+                value,
+                rate,
+                subtract,
+            } => {
+                let op = if *subtract { "-" } else { "+" };
+                format!(
+                    "((n:bigint)=>Number((n + (n < 0n ? -49n : 50n)) / 100n))(BigInt({}) * (100n {op} BigInt({})))",
+                    self.emit_expr(value, prelude),
+                    self.emit_expr(rate, prelude)
+                )
+            }
+            CheckedExprKind::LastOf(list) => {
+                let l = self.emit_expr(list, prelude);
+                let tmp = self.fresh_tmp("last");
+                prelude.push(format!("const {} = {};", tmp, l));
+                format!(
+                    "({0}.length > 0 ? claritySome({0}[{0}.length - 1]!) : clarityNone())",
+                    tmp
+                )
+            }
+            CheckedExprKind::FilterList {
+                item_var,
+                list,
+                predicate,
+                ..
+            } => {
+                let l = self.emit_expr(list, prelude);
+                let mut pred_pre = Vec::new();
+                let p = self.emit_expr(predicate, &mut pred_pre);
+                let v = ts_ident(item_var);
+                if pred_pre.is_empty() {
+                    format!("({}).filter(({}) => ({}))", l, v, p)
+                } else {
+                    format!(
+                        "({}).filter(({}) => {{ {} return {}; }})",
+                        l,
+                        v,
+                        pred_pre.join(" "),
+                        p
+                    )
+                }
+            }
+            CheckedExprKind::MapList {
+                item_var,
+                list,
+                transform,
+                ..
+            } => {
+                let l = self.emit_expr(list, prelude);
+                let mut tr_pre = Vec::new();
+                let tr = self.emit_expr(transform, &mut tr_pre);
+                let v = ts_ident(item_var);
+                if tr_pre.is_empty() {
+                    format!("({}).map(({}) => ({}))", l, v, tr)
+                } else {
+                    format!(
+                        "({}).map(({}) => {{ {} return {}; }})",
+                        l,
+                        v,
+                        tr_pre.join(" "),
+                        tr
+                    )
+                }
+            }
+            CheckedExprKind::SumOf { list, .. } => {
+                let l = self.emit_expr(list, prelude);
+                format!("({}).reduce((__acc, __x) => __acc + __x, 0)", l)
+            }
+            CheckedExprKind::JoinText { list, sep } => {
+                let l = self.emit_expr(list, prelude);
+                let s = self.emit_expr(sep, prelude);
+                format!("({}).join({})", l, s)
+            }
             CheckedExprKind::IfExpr {
                 condition,
                 then_expr,
@@ -2048,6 +2521,44 @@ impl<'a> TsModuleEmitter<'a> {
                 let t = self.emit_expr(then_expr, prelude);
                 let e = self.emit_expr(else_expr, prelude);
                 format!("({} ? {} : {})", c, t, e)
+            }
+            CheckedExprKind::IfNarrow {
+                subject,
+                binding,
+                is_result,
+                guard,
+                then_expr,
+                else_expr,
+            } => {
+                let s = self.emit_expr(subject, prelude);
+                let b = ts_ident(binding);
+                let mut g_pre = Vec::new();
+                let g_str = guard.as_ref().map(|g| self.emit_expr(g, &mut g_pre));
+                let mut t_pre = Vec::new();
+                let t = self.emit_expr(then_expr, &mut t_pre);
+                let mut e_pre = Vec::new();
+                let e = self.emit_expr(else_expr, &mut e_pre);
+                let check_cond = if *is_result { "__s.isOk()" } else { "__s.some" };
+                let inner_then = if let Some(g) = g_str {
+                    format!(
+                        "{} if ({}) {{ {} return {}; }}",
+                        g_pre.join(" "),
+                        g,
+                        t_pre.join(" "),
+                        t
+                    )
+                } else {
+                    format!("{} return {};", t_pre.join(" "), t)
+                };
+                format!(
+                    "((__s) => {{ if ({}) {{ const {} = __s.value; {} }} {} return {}; }})({})",
+                    check_cond,
+                    b,
+                    inner_then,
+                    e_pre.join(" "),
+                    e,
+                    s
+                )
             }
         }
     }
@@ -2166,6 +2677,11 @@ fn collect_local_types_in_stmts(
                 collect_local_types_in_type(ty, self_id, out);
                 collect_local_types_in_stmts(std::slice::from_ref(match_stmt.as_ref()), self_id, out);
             }
+            CheckedStmtKind::Together(tasks) => {
+                for (_, e) in tasks {
+                    collect_local_types_in_expr(e, self_id, out);
+                }
+            }
             CheckedStmtKind::LetOrReturn {
                 ty, expr, fallback, ..
             } => {
@@ -2180,6 +2696,7 @@ fn collect_local_types_in_stmts(
             }
             CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
+            | CheckedStmtKind::Always(value)
             | CheckedStmtKind::Discard(value)
             | CheckedStmtKind::Expr(value) => collect_local_types_in_expr(value, self_id, out),
             CheckedStmtKind::Put { value, key, .. } => {
@@ -2313,6 +2830,76 @@ fn collect_local_types_in_expr(
             collect_local_types_in_expr(then_expr, self_id, out);
             collect_local_types_in_expr(else_expr, self_id, out);
         }
+
+        CheckedExprKind::Retry { call, .. } => collect_local_types_in_expr(call, self_id, out),
+        CheckedExprKind::Batch { list, call, .. } => {
+            collect_local_types_in_expr(list, self_id, out);
+            collect_local_types_in_expr(call, self_id, out);
+        }
+        CheckedExprKind::Rows {
+            list,
+            filters,
+            take,
+            ..
+        } => {
+            collect_local_types_in_expr(list, self_id, out);
+            for f in filters {
+                collect_local_types_in_expr(f, self_id, out);
+            }
+            if let Some(t) = take {
+                collect_local_types_in_expr(t, self_id, out);
+            }
+        }
+        CheckedExprKind::Distinct(e)
+        | CheckedExprKind::Round(e)
+        | CheckedExprKind::OptionalField { target: e, .. } => {
+            collect_local_types_in_expr(e, self_id, out)
+        }
+        CheckedExprKind::Percent { value, rate, .. } => {
+            collect_local_types_in_expr(value, self_id, out);
+            collect_local_types_in_expr(rate, self_id, out);
+        }
+        CheckedExprKind::Clamp { value, low, high }
+        | CheckedExprKind::Between {
+            value, low, high, ..
+        } => {
+            collect_local_types_in_expr(value, self_id, out);
+            collect_local_types_in_expr(low, self_id, out);
+            collect_local_types_in_expr(high, self_id, out);
+        }
+        CheckedExprKind::LastOf(list) | CheckedExprKind::SumOf { list, .. } => {
+            collect_local_types_in_expr(list, self_id, out);
+        }
+        CheckedExprKind::FilterList {
+            list, predicate, ..
+        } => {
+            collect_local_types_in_expr(list, self_id, out);
+            collect_local_types_in_expr(predicate, self_id, out);
+        }
+        CheckedExprKind::MapList {
+            list, transform, ..
+        } => {
+            collect_local_types_in_expr(list, self_id, out);
+            collect_local_types_in_expr(transform, self_id, out);
+        }
+        CheckedExprKind::JoinText { list, sep } => {
+            collect_local_types_in_expr(list, self_id, out);
+            collect_local_types_in_expr(sep, self_id, out);
+        }
+        CheckedExprKind::IfNarrow {
+            subject,
+            guard,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_local_types_in_expr(subject, self_id, out);
+            if let Some(g) = guard {
+                collect_local_types_in_expr(g, self_id, out);
+            }
+            collect_local_types_in_expr(then_expr, self_id, out);
+            collect_local_types_in_expr(else_expr, self_id, out);
+        }
         CheckedExprKind::Binary { left, right, .. } => {
             collect_local_types_in_expr(left, self_id, out);
             collect_local_types_in_expr(right, self_id, out);
@@ -2349,6 +2936,9 @@ fn collect_local_types_in_expr(
 }
 
 fn ts_ident(name: &str) -> String {
+    if name == crate::ast::QUERY_ROW {
+        return "__query_row".into();
+    }
     let camel = to_camel_case(name);
     match camel.as_str() {
         "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
@@ -2358,5 +2948,36 @@ fn ts_ident(name: &str) -> String {
         | "void" | "while" | "with" | "yield" | "let" | "static" | "implements" | "interface"
         | "package" | "private" | "protected" | "public" | "await" => format!("c_{}", camel),
         _ => camel,
+    }
+}
+
+fn relative_import_specifier(from_dir: &Path, to_path: &Path) -> String {
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_path.components().collect();
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_string());
+        }
+    }
+    for comp in &to_comps[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_string()),
+            _ => {}
+        }
+    }
+    let joined = parts.join("/");
+    if joined.starts_with("./") || joined.starts_with("../") {
+        joined
+    } else {
+        format!("./{}", joined)
     }
 }

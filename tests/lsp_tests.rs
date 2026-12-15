@@ -358,7 +358,7 @@ to main {
         .and_then(JsonValue::as_str)
         .unwrap_or("");
     assert!(hover_text.contains("public record LineItem"), "got: {}", hover_text);
-    assert!(hover_text.contains("cents: Whole"), "got: {}", hover_text);
+    assert!(hover_text.contains("cents: Integer"), "got: {}", hover_text);
 
     // Verify cross-module go-to-definition lands in pricing.clarity
     let def_resp = messages

@@ -522,11 +522,65 @@ impl<'a> Lexer<'a> {
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        '0' => out.push('\0'),
                         '\\' => out.push('\\'),
                         '"' => out.push('"'),
+                        '\'' => out.push('\''),
                         '$' => out.push('$'),
                         '{' => out.push('{'),
                         '}' => out.push('}'),
+                        'x' => {
+                            let hex = self.src.get(self.pos..self.pos + 2);
+                            if let Some(h) = hex
+                                && let Ok(v) = u8::from_str_radix(h, 16)
+                            {
+                                out.push(v as char);
+                                self.pos += 2;
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E104",
+                                    "Invalid '\\x' hex escape in text literal",
+                                    Span::new(self.file, esc_start, self.pos),
+                                ));
+                            }
+                        }
+                        'u' => {
+                            if self.src[self.pos..].starts_with('{') {
+                                if let Some(close_rel) = self.src[self.pos + 1..].find('}') {
+                                    let hex = &self.src[self.pos + 1..self.pos + 1 + close_rel];
+                                    if let Ok(code) = u32::from_str_radix(hex, 16)
+                                        && let Some(ch) = char::from_u32(code)
+                                    {
+                                        out.push(ch);
+                                        self.pos += close_rel + 2;
+                                    } else {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E104",
+                                            format!("Invalid unicode escape '\\u{{{}}}'", hex),
+                                            Span::new(self.file, esc_start, self.pos),
+                                        ));
+                                    }
+                                } else {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E104",
+                                        "Unterminated '\\u{...}' escape in text literal",
+                                        Span::new(self.file, esc_start, self.pos),
+                                    ));
+                                }
+                            } else if let Some(hex) = self.src.get(self.pos..self.pos + 4)
+                                && let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(ch) = char::from_u32(code)
+                            {
+                                out.push(ch);
+                                self.pos += 4;
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E104",
+                                    "Invalid '\\u' unicode escape in text literal",
+                                    Span::new(self.file, esc_start, self.pos),
+                                ));
+                            }
+                        }
                         other => {
                             self.diagnostics.push(Diagnostic::error(
                                 "E104",

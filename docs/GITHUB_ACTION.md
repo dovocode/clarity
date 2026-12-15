@@ -3,7 +3,7 @@
 Review pull requests and commits in **TypeScript, Go, and Rust** repositories directly in Clarity's plain-English syntax.
 
 Every run automatically:
-1. Translates changed `.ts`, `.go`, and `.rs` files into Clarity syntax and computes semantic diffs.
+1. Compares `.clarity` files directly and translates changes in `.ts`, `.go` and `.rs` files. Single numeric comparisons show example inputs near the boundary.
 2. Posts (and updates in-place) a single sticky **PR comment** with both the Clarity diff and collapsible original-language diffs.
 3. Writes the Markdown review into the **GitHub Actions Job Summary**.
 4. Uploads a self-contained **interactive HTML diff viewer** (`clarity-diff.html`) as a workflow artifact with:
@@ -83,7 +83,7 @@ jobs:
 | `range` | _auto_ | Explicit Git range (e.g. `origin/main...HEAD`). Auto-detected on `pull_request` and `push`. |
 | `path` | `.` | File or directory to render when `mode: review`. |
 | `language` | `auto` | Filter by language: `auto`, `rust`, `typescript`, or `go`. |
-| `context` | `3` | Context lines around each diff hunk. |
+| `context` | `1` | Context lines around each diff hunk. |
 | `comment-pr` | `true` | Post or update a single sticky comment on pull requests. |
 | `write-summary` | `true` | Append Markdown diff to `$GITHUB_STEP_SUMMARY`. |
 | `upload-artifact` | `true` | Upload `clarity-diff.html` as a workflow artifact. |

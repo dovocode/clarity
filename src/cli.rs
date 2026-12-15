@@ -40,6 +40,8 @@ pub fn run_args(args: &[String]) -> Result<(), String> {
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "transpile" => cmd_transpile(&args[1..]),
+        "go" => crate::go_runner::cmd_go(&args[1..]),
         other => Err(format!(
             "Unknown command '{}'. Run 'clarity --help' for usage.",
             other
@@ -57,8 +59,10 @@ USAGE:\n  \
   clarity review  <path|-> [--from ts|go|rust|auto] [--side-by-side] [--format text|markdown|html] [--out <file>] [--no-color]\n  \
   clarity lsp\n  \
   clarity check   <path> [--target ts|go|rust|all] [--clarity-only]\n  \
-  clarity build   <path> [--target ts|go|rust|all] [--out <dir>] [--verify]\n  \
-  clarity run     <path> --target ts|go|rust [--out <dir>]"
+  clarity build     <path> [--target ts|go|rust|all] [--out <dir>] [--verify]\n  \
+  clarity run       <path> --target ts|go|rust [--out <dir>]\n  \
+  clarity transpile <file | --package lang:pkg> [--target ts|go|rust] [--allow-wasm] [--allow-native] [--in-place] [--no-main] [--json]\n  \
+  clarity go        <run|test|build|vet|list> [go args...]"
     );
 }
 
@@ -109,15 +113,13 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     fs::write(dir.join("clarity.toml"), manifest)
         .map_err(|e| format!("Failed to write clarity.toml: {}", e))?;
 
-    let starter = r#"fn greet(name: Text) -> Text ! Text {
-    if name is empty => fail "Name cannot be empty"
-    succeed "Hello, {name}!"
+    let starter = r#"function greet(name: Text) returns Text or error Text {
+    require name is not empty otherwise fail with "Name cannot be empty"
+    return "Hello, {name}!"
 }
 
-fn main() {
-    message = greet("Clarity")
-        then transform with (text) { text + " Welcome aboard." }
-        or default "Hello, friend!"
+function main() {
+    let message = greet("Clarity") or default "Hello, friend!"
     print(message)
 }
 "#;
@@ -751,4 +753,580 @@ fn run_host_cmd(dir: &Path, program: &str, args: &[&str]) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+fn cmd_transpile(args: &[String]) -> Result<(), String> {
+    let mut path: Option<PathBuf> = None;
+    let mut package_spec: Option<String> = None;
+    let mut from_dir: Option<PathBuf> = None;
+    let mut target = Target::TypeScript;
+    let mut in_place = false;
+    let mut no_main = false;
+    let mut json_output = false;
+    let mut allow_wasm_flag = false;
+    let mut allow_native_flag = false;
+    let mut runtime_only: Option<Target> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" | "-t" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --target".to_string())?;
+                target = Target::parse_name(val).ok_or_else(|| {
+                    format!(
+                        "Invalid target '{}'. Expected 'ts', 'typescript', 'go', or 'rust'.",
+                        val
+                    )
+                })?;
+            }
+            "--package" | "-p" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --package".to_string())?;
+                package_spec = Some(val.clone());
+            }
+            "--from-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --from-dir".to_string())?;
+                from_dir = Some(PathBuf::from(val));
+            }
+            "--allow-wasm" | "--wasm" => allow_wasm_flag = true,
+            "--allow-native" | "--native" => allow_native_flag = true,
+            "--in-place" => in_place = true,
+            "--no-main" => no_main = true,
+            "--json" => json_output = true,
+            "--runtime-ts" => runtime_only = Some(Target::TypeScript),
+            "--runtime-go" => runtime_only = Some(Target::Go),
+            "--runtime-rs" | "--runtime-rust" => runtime_only = Some(Target::Rust),
+            arg if arg.starts_with('-') => {
+                return Err(format!("Unknown option '{}'", arg));
+            }
+            arg => {
+                path = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(rt_target) = runtime_only {
+        match rt_target {
+            Target::TypeScript => print!("{}", codegen::typescript::runtime_ts_source()),
+            Target::Go => print!("{}", codegen::go::runtime_go_source()),
+            Target::Rust => print!("{}", codegen::rust::runtime_rs_source()),
+        }
+        return Ok(());
+    }
+
+    let search_dir = match from_dir {
+        Some(d) => d,
+        None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+
+    let (input, src_target_hint, pkg_label) = if let Some(spec) = &package_spec {
+        let (src_target, pkg_name) = if let Some((prefix, rest)) = spec.split_once(':')
+            && let Some(parsed) = Target::parse_name(prefix)
+        {
+            (Some(parsed), rest.to_string())
+        } else {
+            (None, spec.clone())
+        };
+        let resolved =
+            crate::project::resolve_source_package(src_target, &pkg_name, &search_dir, &search_dir)?;
+        let effective_src = src_target
+            .or_else(|| crate::ast::infer_target_from_file_ext(&resolved.to_string_lossy()));
+        (resolved, effective_src, pkg_name)
+    } else {
+        let p = path.ok_or_else(|| {
+            "Missing file path or --package for 'clarity transpile'. Usage: clarity transpile <file | --package lang:pkg> [--target ts|go|rust] [--allow-wasm] [--in-place] [--no-main] [--json]"
+                .to_string()
+        })?;
+        let effective_src = crate::ast::infer_target_from_file_ext(&p.to_string_lossy());
+        let label = p.to_string_lossy().into_owned();
+        (p, effective_src, label)
+    };
+
+    let wasm_opted_in = allow_wasm_flag
+        || crate::project::is_package_wasm_opted_in_from_dir(
+            &search_dir,
+            src_target_hint,
+            &pkg_label,
+        );
+    let native_opted_in = allow_native_flag
+        || crate::project::is_package_native_opted_in_from_dir(
+            &search_dir,
+            src_target_hint,
+            &pkg_label,
+        );
+
+    // Tier 1 (native source-to-source transpiling) ALWAYS runs first!
+    let program = match crate::compile_path(&input, &[target]) {
+        Ok((_, prog)) => prog,
+        Err((sources, diags)) => {
+            if let Some(src_target) = src_target_hint {
+                let mut fallback_errs: Vec<String> = Vec::new();
+                if wasm_opted_in {
+                    match crate::wasm_bridge::compile_wasm_package(
+                        src_target,
+                        &pkg_label,
+                        &input,
+                        &search_dir,
+                        &search_dir,
+                    ) {
+                        Ok(artifact) => {
+                            return emit_single_wasm_transpile_output(
+                                &artifact,
+                                target,
+                                in_place,
+                                json_output,
+                            );
+                        }
+                        Err(wasm_err) => {
+                            fallback_errs.push(format!("WebAssembly fallback: {}", wasm_err));
+                        }
+                    }
+                }
+                if native_opted_in {
+                    match crate::native_bridge::compile_native_bridge_package(
+                        src_target,
+                        &pkg_label,
+                        &input,
+                        &search_dir,
+                        &search_dir,
+                    ) {
+                        Ok(artifact) => {
+                            return emit_single_native_bridge_transpile_output(
+                                &artifact,
+                                target,
+                                in_place,
+                                json_output,
+                            );
+                        }
+                        Err(native_err) => {
+                            fallback_errs.push(format!("Native bridge fallback: {}", native_err));
+                        }
+                    }
+                }
+                if !fallback_errs.is_empty() {
+                    return Err(format!(
+                        "Native transpiling failed and opted-in fallback also failed for '{}':\n{}",
+                        pkg_label,
+                        fallback_errs.join("\n")
+                    ));
+                }
+            }
+            let mut rendered = render_diagnostics(&diags, &sources);
+            if let Some(src_target) = src_target_hint
+                && !rendered.contains("Opt in per package:")
+            {
+                rendered.push_str(&format!(
+                    "\nhint: {} (Or pass --allow-wasm / --allow-native, '?wasm' / '?native' in Node, or add_wasm_package / add_native_package in clarity-build.)\n",
+                    crate::project::wasm_opt_in_hint(src_target, &pkg_label)
+                ));
+            }
+            return Err(rendered);
+        }
+    };
+
+    let used_wasm = program.has_wasm_modules();
+    let used_native_bridge = program.has_native_bridges();
+    let mode_str = if used_native_bridge {
+        "\"native-bridge\""
+    } else if used_wasm {
+        "\"wasm\""
+    } else {
+        "\"native\""
+    };
+
+    if target == Target::TypeScript && (in_place || json_output) {
+        let emitted = codegen::typescript::generate_in_place_modules(&program, !no_main);
+        if json_output {
+            let entry_path = program.modules[program.entry_module_index]
+                .source_path
+                .to_string_lossy()
+                .into_owned();
+            let mut out = String::new();
+            out.push_str("{\"mode\":");
+            out.push_str(mode_str);
+            out.push_str(",\"needs_wasm_runtime\":");
+            out.push_str(if used_wasm { "true" } else { "false" });
+            out.push_str(",\"needs_native_bridge_runtime\":");
+            out.push_str(if used_native_bridge { "true" } else { "false" });
+            out.push_str(",\"runtime\":");
+            out.push_str(&json_escape_string(codegen::typescript::runtime_ts_source()));
+            out.push_str(",\"entry\":");
+            out.push_str(&json_escape_string(&entry_path));
+            out.push_str(",\"modules\":{");
+            for (idx, (mod_path, code)) in emitted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape_string(&mod_path.to_string_lossy()));
+                out.push(':');
+                out.push_str(&json_escape_string(code));
+            }
+            out.push_str("}}\n");
+            print!("{}", out);
+        } else {
+            let (_, entry_code) = &emitted[program.entry_module_index];
+            print!("{}", entry_code);
+        }
+        return Ok(());
+    }
+
+    if target == Target::Rust && (in_place || json_output) {
+        let (emitted, native_mods) = codegen::rust::generate_in_place_modules(&program, no_main);
+        if json_output {
+            let entry_mod = &emitted[program.entry_module_index];
+            let mut out = String::new();
+            out.push_str("{\"mode\":");
+            out.push_str(mode_str);
+            out.push_str(",\"needs_wasm_runtime\":");
+            out.push_str(if used_wasm { "true" } else { "false" });
+            if used_wasm {
+                out.push_str(",\"wasm_runtime\":");
+                out.push_str(&json_escape_string(crate::wasm_bridge::runtime_rs_wasm_source()));
+            }
+            out.push_str(",\"needs_native_bridge_runtime\":");
+            out.push_str(if used_native_bridge { "true" } else { "false" });
+            if used_native_bridge {
+                out.push_str(",\"native_bridge_runtime\":");
+                out.push_str(&json_escape_string(
+                    crate::native_bridge::runtime_rs_native_bridge_source(),
+                ));
+            }
+            out.push_str(",\"runtime\":");
+            out.push_str(&json_escape_string(codegen::rust::runtime_rs_source()));
+            out.push_str(",\"entry\":");
+            out.push_str(&json_escape_string(&entry_mod.mod_ident));
+            out.push_str(",\"entry_path\":");
+            out.push_str(&json_escape_string(&entry_mod.source_path.to_string_lossy()));
+            out.push_str(",\"modules\":[");
+            for (idx, m) in emitted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"mod_ident\":");
+                out.push_str(&json_escape_string(&m.mod_ident));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&m.source_path.to_string_lossy()));
+                out.push_str(",\"content\":");
+                out.push_str(&json_escape_string(&m.content));
+                out.push('}');
+            }
+            out.push_str("],\"native_mods\":[");
+            for (idx, (mod_ident, src_path)) in native_mods.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"mod_ident\":");
+                out.push_str(&json_escape_string(mod_ident));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&src_path.to_string_lossy()));
+                out.push('}');
+            }
+            out.push_str("]}\n");
+            print!("{}", out);
+        } else {
+            print!("{}", emitted[program.entry_module_index].content);
+        }
+        return Ok(());
+    }
+
+    if target == Target::Go && (in_place || json_output) {
+        let layout = codegen::go::GoInPlaceLayout {
+            runtime_import_path: "clarity.local/clarityrt".to_string(),
+            module_targets: std::collections::BTreeMap::new(),
+            native_pkg_remap: std::collections::BTreeMap::new(),
+            skip_main: no_main,
+        };
+        let emitted = codegen::go::generate_in_place_modules(&program, &layout);
+        if json_output {
+            let entry_mod = &emitted[program.entry_module_index];
+            let mut out = String::new();
+            out.push_str("{\"mode\":");
+            out.push_str(mode_str);
+            out.push_str(",\"needs_wasm_runtime\":");
+            out.push_str(if used_wasm { "true" } else { "false" });
+            if used_wasm {
+                out.push_str(",\"wasm_runtime\":");
+                out.push_str(&json_escape_string(crate::wasm_bridge::runtime_go_wasm_source()));
+            }
+            out.push_str(",\"needs_native_bridge_runtime\":");
+            out.push_str(if used_native_bridge { "true" } else { "false" });
+            if used_native_bridge {
+                out.push_str(",\"native_bridge_runtime\":");
+                out.push_str(&json_escape_string(
+                    crate::native_bridge::runtime_go_native_bridge_source(),
+                ));
+            }
+            out.push_str(",\"runtime\":");
+            out.push_str(&json_escape_string(codegen::go::runtime_go_source()));
+            out.push_str(",\"entry\":");
+            out.push_str(&json_escape_string(&entry_mod.pkg_name));
+            out.push_str(",\"entry_path\":");
+            out.push_str(&json_escape_string(&entry_mod.source_path.to_string_lossy()));
+            out.push_str(",\"modules\":[");
+            for (idx, m) in emitted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"pkg_name\":");
+                out.push_str(&json_escape_string(&m.pkg_name));
+                out.push_str(",\"import_path\":");
+                out.push_str(&json_escape_string(&m.import_path));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&m.source_path.to_string_lossy()));
+                out.push_str(",\"is_transpiled_source\":");
+                out.push_str(if m.is_transpiled_source { "true" } else { "false" });
+                out.push_str(",\"content\":");
+                out.push_str(&json_escape_string(&m.content));
+                out.push('}');
+            }
+            out.push_str("]}\n");
+            print!("{}", out);
+        } else {
+            print!("{}", emitted[program.entry_module_index].content);
+        }
+        return Ok(());
+    }
+
+    let generated = codegen::generate_for_target(&program, target);
+    let entry_mod = &program.modules[program.entry_module_index];
+    let entry_rel = match target {
+        Target::TypeScript => {
+            if program.has_main() {
+                PathBuf::from("src/main.ts")
+            } else {
+                PathBuf::from(format!("src/{}.ts", entry_mod.name))
+            }
+        }
+        Target::Go => {
+            if program.has_main() {
+                PathBuf::from("main.go")
+            } else {
+                PathBuf::from(format!("{}.go", entry_mod.name))
+            }
+        }
+        Target::Rust => {
+            if program.has_main() {
+                PathBuf::from("src/main.rs")
+            } else {
+                PathBuf::from("src/lib.rs")
+            }
+        }
+    };
+    let entry_file = generated
+        .find_file(&entry_rel)
+        .or_else(|| generated.files.last())
+        .ok_or_else(|| "No generated source file produced".to_string())?;
+    print!("{}", entry_file.content);
+    Ok(())
+}
+
+fn emit_single_wasm_transpile_output(
+    artifact: &crate::wasm_bridge::WasmModuleArtifact,
+    target: Target,
+    in_place: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    match target {
+        Target::TypeScript => {
+            let code = crate::wasm_bridge::emit_ts_wasm_module(artifact, in_place || json_output);
+            if json_output {
+                let entry_path = artifact.source_path.to_string_lossy().into_owned();
+                let mut out = String::new();
+                out.push_str("{\"mode\":\"wasm\",\"needs_wasm_runtime\":true,\"wasm_path\":");
+                out.push_str(&json_escape_string(&artifact.wasm_path.to_string_lossy()));
+                out.push_str(",\"runtime\":");
+                out.push_str(&json_escape_string(codegen::typescript::runtime_ts_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&entry_path));
+                out.push_str(",\"modules\":{");
+                out.push_str(&json_escape_string(&entry_path));
+                out.push(':');
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+        Target::Rust => {
+            let code = crate::wasm_bridge::emit_rs_wasm_module(artifact);
+            if json_output {
+                let mut out = String::new();
+                out.push_str("{\"mode\":\"wasm\",\"needs_wasm_runtime\":true,\"wasm_path\":");
+                out.push_str(&json_escape_string(&artifact.wasm_path.to_string_lossy()));
+                out.push_str(",\"wasm_runtime\":");
+                out.push_str(&json_escape_string(crate::wasm_bridge::runtime_rs_wasm_source()));
+                out.push_str(",\"runtime\":");
+                out.push_str(&json_escape_string(codegen::rust::runtime_rs_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"entry_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"modules\":[{\"mod_ident\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"content\":");
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}],\"native_mods\":[]}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+        Target::Go => {
+            let rt_import = "clarity.local/clarityrt";
+            let code = crate::wasm_bridge::emit_go_wasm_module(artifact, &artifact.module_name, rt_import);
+            if json_output {
+                let mut out = String::new();
+                out.push_str("{\"mode\":\"wasm\",\"needs_wasm_runtime\":true,\"wasm_path\":");
+                out.push_str(&json_escape_string(&artifact.wasm_path.to_string_lossy()));
+                out.push_str(",\"wasm_runtime\":");
+                out.push_str(&json_escape_string(crate::wasm_bridge::runtime_go_wasm_source()));
+                out.push_str(",\"runtime\":");
+                out.push_str(&json_escape_string(codegen::go::runtime_go_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"entry_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"modules\":[{\"pkg_name\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"import_path\":");
+                out.push_str(&json_escape_string(&format!("{}/{}", rt_import, artifact.module_name)));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"is_transpiled_source\":true,\"content\":");
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}]}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_single_native_bridge_transpile_output(
+    artifact: &crate::native_bridge::NativeBridgeArtifact,
+    target: Target,
+    in_place: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    match target {
+        Target::TypeScript => {
+            let code =
+                crate::native_bridge::emit_ts_native_bridge_module(artifact, in_place || json_output);
+            if json_output {
+                let entry_path = artifact.source_path.to_string_lossy().into_owned();
+                let mut out = String::new();
+                out.push_str("{\"mode\":\"native-bridge\",\"needs_native_bridge_runtime\":true,\"runtime\":");
+                out.push_str(&json_escape_string(codegen::typescript::runtime_ts_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&entry_path));
+                out.push_str(",\"modules\":{");
+                out.push_str(&json_escape_string(&entry_path));
+                out.push(':');
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+        Target::Rust => {
+            let code = crate::native_bridge::emit_rs_native_bridge_module(artifact);
+            if json_output {
+                let mut out = String::new();
+                out.push_str(
+                    "{\"mode\":\"native-bridge\",\"needs_native_bridge_runtime\":true,\"native_bridge_runtime\":",
+                );
+                out.push_str(&json_escape_string(
+                    crate::native_bridge::runtime_rs_native_bridge_source(),
+                ));
+                out.push_str(",\"runtime\":");
+                out.push_str(&json_escape_string(codegen::rust::runtime_rs_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"entry_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"modules\":[{\"mod_ident\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"content\":");
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}],\"native_mods\":[]}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+        Target::Go => {
+            let rt_import = "clarity.local/clarityrt";
+            let code = crate::native_bridge::emit_go_native_bridge_module(
+                artifact,
+                &artifact.module_name,
+                rt_import,
+            );
+            if json_output {
+                let mut out = String::new();
+                out.push_str(
+                    "{\"mode\":\"native-bridge\",\"needs_native_bridge_runtime\":true,\"native_bridge_runtime\":",
+                );
+                out.push_str(&json_escape_string(
+                    crate::native_bridge::runtime_go_native_bridge_source(),
+                ));
+                out.push_str(",\"runtime\":");
+                out.push_str(&json_escape_string(codegen::go::runtime_go_source()));
+                out.push_str(",\"entry\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"entry_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"modules\":[{\"pkg_name\":");
+                out.push_str(&json_escape_string(&artifact.module_name));
+                out.push_str(",\"import_path\":");
+                out.push_str(&json_escape_string(&format!(
+                    "{}/{}",
+                    rt_import, artifact.module_name
+                )));
+                out.push_str(",\"source_path\":");
+                out.push_str(&json_escape_string(&artifact.source_path.to_string_lossy()));
+                out.push_str(",\"is_transpiled_source\":true,\"content\":");
+                out.push_str(&json_escape_string(&code));
+                out.push_str("}]}\n");
+                print!("{}", out);
+            } else {
+                print!("{}", code);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

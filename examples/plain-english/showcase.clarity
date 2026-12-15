@@ -1,0 +1,71 @@
+record Event {
+    service: Text
+    latencyMs: Integer
+    ok: Boolean
+}
+
+record Summary {
+    service: Text
+    latencyMs: Integer
+}
+
+function slowErrors(events: List of Event) returns List of Text {
+    return from events
+        where not ok
+        where latencyMs is above 200
+        take 3
+        select "{service}:{latencyMs}ms"
+}
+
+function slowest(events: List of Event) returns List of Summary {
+    return from events
+        order by latencyMs descending
+        take 2
+        select Summary { service, latencyMs }
+}
+
+choice PaymentError {
+    invalidAmount
+    invalidDiscount(percent: Integer)
+}
+
+function total(cents: Integer, discount: Integer)
+    returns Integer
+    or error PaymentError
+{
+    require cents is positive
+        otherwise fail with invalidAmount
+    require discount is between 0 and 100
+        otherwise fail with invalidDiscount(discount)
+
+    let discounted = cents minus discount percent rounded to nearest
+    return discounted plus 21 percent rounded to nearest
+}
+
+function main() {
+    let events = [
+        Event { service: "checkout", latencyMs: 200, ok: false },
+        Event { service: "orders", latencyMs: 415, ok: false },
+        Event { service: "checkout", latencyMs: 510, ok: false },
+        Event { service: "payments", latencyMs: 510, ok: true },
+    ]
+    let errors = slowErrors(events)
+    let top = slowest(events)
+    let services = from events select service distinct
+    let fastest = from events order by latencyMs ascending first
+    let elapsed = from events where not ok sum latencyMs
+    let fastestService = fastest?.service or default "unknown"
+    let slowestService = top[0]?.service or default "unknown"
+    let price = total(1000, 10) or default 0
+    let reading = clamp -130 between -100 and 100
+    let bucket = round (12.5 - 10.0) * 3.0 to nearest
+
+    let errorList = join errors with ", "
+    let serviceList = join services with ", "
+    print("Slow errors: {errorList}")
+    print("Services: {serviceList}")
+    print("Fastest: {fastestService}, slowest: {slowestService}")
+    print("Time in failed requests: {elapsed}ms")
+    print("Total after discount and tax: {price} cents")
+    print("Clamped reading: {reading}, rounded bucket: {bucket}")
+}

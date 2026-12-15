@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::ast::{
     BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
 };
 use crate::diagnostics::Span;
-use crate::project::ProjectConfig;
+use crate::native_bridge::NativeBridgeArtifact;
+use crate::project::{LocalNativeFile, ProjectConfig};
+use crate::wasm_bridge::WasmModuleArtifact;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CheckedTemplateTypePart {
@@ -124,8 +127,8 @@ impl fmt::Display for Type {
                 }
                 write!(f, "\"")
             }
-            Type::Whole => write!(f, "Whole"),
-            Type::Decimal => write!(f, "Decimal"),
+            Type::Whole => write!(f, "Integer"),
+            Type::Decimal => write!(f, "Float"),
             Type::Flag => write!(f, "Boolean"),
             Type::Nothing => write!(f, "Nothing"),
             Type::ClassRef => write!(f, "ClassRef"),
@@ -135,7 +138,7 @@ impl fmt::Display for Type {
             Type::List(t) => write!(f, "List of {}", t),
             Type::Map(k, v) => write!(f, "Map of {} to {}", k, v),
             Type::Optional(t) => write!(f, "optional {}", t),
-            Type::Result(ok, err) => write!(f, "{} or fails with {}", ok, err),
+            Type::Result(ok, err) => write!(f, "{} or error {}", ok, err),
             Type::Record { name, type_args, .. }
             | Type::Choice { name, type_args, .. }
             | Type::Class { name, type_args, .. }
@@ -167,7 +170,7 @@ impl fmt::Display for Type {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(f, "action({}) returning {}", ps, ret)
+                write!(f, "function({}) returns {}", ps, ret)
             }
             Type::Unknown => write!(f, "<unknown>"),
         }
@@ -179,6 +182,7 @@ pub struct CheckedProgram {
     pub config: ProjectConfig,
     pub modules: Vec<CheckedModule>,
     pub entry_module_index: usize,
+    pub local_native_files: Vec<LocalNativeFile>,
 }
 
 impl CheckedProgram {
@@ -187,6 +191,18 @@ impl CheckedProgram {
             .functions
             .iter()
             .any(|f| f.name == "main")
+    }
+
+    pub fn has_wasm_modules(&self) -> bool {
+        self.modules.iter().any(|m| m.wasm_artifact.is_some())
+    }
+
+    pub fn has_native_bridges(&self) -> bool {
+        self.modules.iter().any(|m| m.native_bridge.is_some())
+    }
+
+    pub fn has_node_builtins(&self) -> bool {
+        self.modules.iter().any(|m| m.node_builtin.is_some())
     }
 
     pub fn record_def(&self, module_id: usize, name: &str) -> Option<&CheckedRecord> {
@@ -230,8 +246,19 @@ impl CheckedProgram {
 pub struct CheckedModule {
     pub id: usize,
     pub name: String,
+    pub source_path: PathBuf,
+    /// True when this module was auto-transpiled from a `.ts`, `.go`, or `.rs` source file/package.
+    pub is_transpiled_source: bool,
+    /// Present when this opted-in package fell back to real-compiler WebAssembly compilation.
+    pub wasm_artifact: Option<WasmModuleArtifact>,
+    /// Present when this opted-in package fell back to a persistent native-runtime bridge.
+    pub native_bridge: Option<NativeBridgeArtifact>,
+    /// Present when this is a virtual portable Node.js built-in module (e.g. `"node:path"`, `"node:fs"`).
+    pub node_builtin: Option<String>,
     pub local_imports: Vec<CheckedLocalImport>,
     pub external_packages: Vec<CheckedExternalPackage>,
+    /// Maps normalized native specifier (e.g. `"./helper.js"`) -> original canonical source path on disk.
+    pub in_place_native_paths: HashMap<String, PathBuf>,
     pub inferred_imports: Vec<CheckedInferredImport>,
     pub external_types: BTreeMap<String, CheckedExternalType>,
     pub external_decorators: BTreeMap<String, CheckedExternalDecorator>,
@@ -276,6 +303,7 @@ pub enum ImportedSymbolKind {
 pub struct CheckedExternalPackage {
     pub target: Target,
     pub package: String,
+    pub is_local_native: bool,
     pub go_module: Option<String>,
     pub version: Option<String>,
     pub ts_types_package: Option<(String, String)>,
@@ -520,6 +548,8 @@ pub enum CheckedStmtKind {
     YieldAll(CheckedExpr),
     Stop,
     Skip,
+    Always(CheckedExpr),
+    Together(Vec<(String, CheckedExpr)>),
     Discard(CheckedExpr),
     Expr(CheckedExpr),
 }
@@ -684,6 +714,12 @@ pub enum CheckedExprKind {
         left: Box<CheckedExpr>,
         right: Box<CheckedExpr>,
     },
+    Between {
+        value: Box<CheckedExpr>,
+        low: Box<CheckedExpr>,
+        high: Box<CheckedExpr>,
+        negated: bool,
+    },
     StateCheck {
         expr: Box<CheckedExpr>,
         check: StateCheckKind,
@@ -701,6 +737,61 @@ pub enum CheckedExprKind {
         is_result: bool,
     },
     LengthOf(Box<CheckedExpr>),
+    Retry {
+        call: Box<CheckedExpr>,
+        policy: crate::ast::RetryPolicy<(u32, Box<CheckedExpr>)>,
+    },
+    Batch {
+        item: String,
+        list: Box<CheckedExpr>,
+        limit: u32,
+        call: Box<CheckedExpr>,
+    },
+    Rows {
+        list: Box<CheckedExpr>,
+        filters: Vec<CheckedExpr>,
+        order: Option<(String, bool)>,
+        take: Option<Box<CheckedExpr>>,
+    },
+    Distinct(Box<CheckedExpr>),
+    OptionalField {
+        target: Box<CheckedExpr>,
+        field: String,
+        flatten: bool,
+    },
+    Clamp {
+        value: Box<CheckedExpr>,
+        low: Box<CheckedExpr>,
+        high: Box<CheckedExpr>,
+    },
+    Round(Box<CheckedExpr>),
+    Percent {
+        value: Box<CheckedExpr>,
+        rate: Box<CheckedExpr>,
+        subtract: bool,
+    },
+    LastOf(Box<CheckedExpr>),
+    FilterList {
+        item_var: String,
+        item_ty: Type,
+        list: Box<CheckedExpr>,
+        predicate: Box<CheckedExpr>,
+    },
+    MapList {
+        item_var: String,
+        item_ty: Type,
+        list: Box<CheckedExpr>,
+        transform: Box<CheckedExpr>,
+        out_ty: Type,
+    },
+    SumOf {
+        list: Box<CheckedExpr>,
+        is_float: bool,
+    },
+    JoinText {
+        list: Box<CheckedExpr>,
+        sep: Box<CheckedExpr>,
+    },
     ItemAt {
         index: Box<CheckedExpr>,
         list: Box<CheckedExpr>,
@@ -711,6 +802,14 @@ pub enum CheckedExprKind {
     },
     IfExpr {
         condition: Box<CheckedExpr>,
+        then_expr: Box<CheckedExpr>,
+        else_expr: Box<CheckedExpr>,
+    },
+    IfNarrow {
+        subject: Box<CheckedExpr>,
+        binding: String,
+        is_result: bool,
+        guard: Option<Box<CheckedExpr>>,
         then_expr: Box<CheckedExpr>,
         else_expr: Box<CheckedExpr>,
     },

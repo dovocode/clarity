@@ -1,50 +1,50 @@
 from typescript "node:url" {
     type Url as "URL"
-    new parseUrl(raw: Text) -> Url ! Text as "URL"
-    property hostname(self: Url) -> Text as "hostname"
+    new parseUrl(raw: Text) returns Url or error Text as "URL"
+    property hostname(self: Url) returns Text as "hostname"
 }
 
 from go "net/url" {
     type Url as "*url.URL"
-    fn parseUrl(raw: Text) -> Url ! Text as "Parse"
-    method hostname(self: Url) -> Text as "Hostname"
+    function parseUrl(raw: Text) returns Url or error Text as "Parse"
+    method hostname(self: Url) returns Text as "Hostname"
 }
 
 from rust "url" {
     type Url as "url::Url"
-    fn parseUrl(borrowed raw: Text) -> Url ! Text as "url::Url::parse"
-    method hostText(borrowed self: Url) -> Text? as "host_str"
+    function parseUrl(borrowed raw: Text) returns Url or error Text as "url::Url::parse"
+    method hostText(borrowed self: Url) returns optional Text as "host_str"
 }
 
-fn extractHost(raw: Text) -> Text ! Text {
-    url = parseUrl(raw) or fail
+function extractHost(raw: Text) returns Text or error Text {
+    let url = parseUrl(raw) or fail
     for target {
         on typescript, go {
-            host = hostname(url)
+            let host = hostname(url)
             if host is empty {
-                fail "URL has no host"
+                fail with "URL has no host"
             }
-            succeed host
+            return host
         }
         on rust {
-            host = hostText(url) or fail with "URL has no host"
-            succeed host
+            let host = hostText(url) or fail with "URL has no host"
+            return host
         }
     }
 }
 
-fn inspect(raw: Text) -> Text {
-    host = extractHost(raw) or return "INVALID: {raw}"
+function inspect(raw: Text) returns Text {
+    let host = extractHost(raw) or return "INVALID: {raw}"
     return "OK: {raw} -> {host}"
 }
 
-fn main() {
-    urls = [
+function main() {
+    let urls = [
         "https://docs.clarity-lang.dev/guide",
         "https://api.example.com:8443/v1/orders",
         "not a valid url",
     ]
-    for raw in urls {
+    for each raw in urls {
         print(inspect(raw))
     }
 }

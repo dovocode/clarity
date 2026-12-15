@@ -9,6 +9,133 @@ use crate::codegen::{
 use crate::diagnostics::Span;
 use crate::types::*;
 
+#[derive(Debug, Clone)]
+pub struct GoModuleTarget {
+    pub pkg_name: String,
+    pub import_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoInPlaceLayout {
+    pub runtime_import_path: String,
+    pub module_targets: BTreeMap<usize, GoModuleTarget>,
+    /// Maps staged local native Go import paths (from `LocalNativeFile.go_import_path`)
+    /// to their real in-place Go import path in the host Go module.
+    pub native_pkg_remap: BTreeMap<String, String>,
+    pub skip_main: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InPlaceGoModule {
+    pub module_id: usize,
+    pub pkg_name: String,
+    pub import_path: String,
+    pub source_path: PathBuf,
+    pub is_transpiled_source: bool,
+    pub content: String,
+}
+
+pub fn runtime_go_source() -> &'static str {
+    RUNTIME_GO
+}
+
+/// Emits every Clarity module in `program` using caller-supplied real Go package names and
+/// import paths (for `clarity go` `-overlay` and `clarity transpile --target go --in-place`).
+pub fn generate_in_place_modules(
+    program: &CheckedProgram,
+    layout: &GoInPlaceLayout,
+) -> Vec<InPlaceGoModule> {
+    let mut out = Vec::with_capacity(program.modules.len());
+    for (idx, module) in program.modules.iter().enumerate() {
+        let is_entry = idx == program.entry_module_index;
+        let target = layout.module_targets.get(&idx).cloned().unwrap_or_else(|| {
+            let pkg_name = if is_entry && program.has_main() && !layout.skip_main {
+                "main".to_string()
+            } else {
+                module.name.clone()
+            };
+            let import_path = format!("{}/{}", program.config.go_module, module.name);
+            GoModuleTarget {
+                pkg_name,
+                import_path,
+            }
+        });
+
+        if let Some(canonical) = &module.node_builtin {
+            out.push(InPlaceGoModule {
+                module_id: idx,
+                pkg_name: target.pkg_name.clone(),
+                import_path: target.import_path,
+                source_path: module.source_path.clone(),
+                is_transpiled_source: true,
+                content: crate::node_compat::emit_go_node_builtin(
+                    canonical,
+                    &target.pkg_name,
+                    &layout.runtime_import_path,
+                ),
+            });
+            continue;
+        }
+        if let Some(wasm) = &module.wasm_artifact {
+            out.push(InPlaceGoModule {
+                module_id: idx,
+                pkg_name: target.pkg_name.clone(),
+                import_path: target.import_path,
+                source_path: module.source_path.clone(),
+                is_transpiled_source: true,
+                content: crate::wasm_bridge::emit_go_wasm_module(
+                    wasm,
+                    &target.pkg_name,
+                    &layout.runtime_import_path,
+                ),
+            });
+            continue;
+        }
+        if let Some(native) = &module.native_bridge {
+            out.push(InPlaceGoModule {
+                module_id: idx,
+                pkg_name: target.pkg_name.clone(),
+                import_path: target.import_path,
+                source_path: module.source_path.clone(),
+                is_transpiled_source: true,
+                content: crate::native_bridge::emit_go_native_bridge_module(
+                    native,
+                    &target.pkg_name,
+                    &layout.runtime_import_path,
+                ),
+            });
+            continue;
+        }
+
+        let mut emitter = GoModuleEmitter {
+            program,
+            module,
+            is_entry,
+            pkg_name: target.pkg_name.clone(),
+            current_import_path: Some(target.import_path.clone()),
+            runtime_import_path: layout.runtime_import_path.clone(),
+            in_place_layout: Some(layout),
+            skip_main: layout.skip_main,
+            tmp_counter: 0,
+            imports: BTreeMap::new(),
+            ext_pkg_aliases: BTreeMap::new(),
+            body: String::new(),
+            body_line_spans: BTreeMap::new(),
+        };
+        emitter.emit_module();
+        let (content, _) = emitter.finish();
+        out.push(InPlaceGoModule {
+            module_id: idx,
+            pkg_name: target.pkg_name,
+            import_path: target.import_path,
+            source_path: module.source_path.clone(),
+            is_transpiled_source: module.is_transpiled_source,
+            content,
+        });
+    }
+    out
+}
+
 pub fn generate(program: &CheckedProgram) -> GeneratedProject {
     let mut files = Vec::new();
     files.push(GeneratedFile::plain(
@@ -19,6 +146,27 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
         PathBuf::from("clarityrt/runtime.go"),
         RUNTIME_GO.to_string(),
     ));
+    if program.has_wasm_modules() {
+        files.push(GeneratedFile::plain(
+            PathBuf::from("clarityrt/wasm.go"),
+            crate::wasm_bridge::runtime_go_wasm_source().to_string(),
+        ));
+    }
+    if program.has_native_bridges() {
+        files.push(GeneratedFile::plain(
+            PathBuf::from("clarityrt/native_bridge.go"),
+            crate::native_bridge::runtime_go_native_bridge_source().to_string(),
+        ));
+    }
+
+    for native in &program.local_native_files {
+        if native.target == Target::Go {
+            files.push(GeneratedFile::plain(
+                native.staged_path.clone(),
+                native.content.clone(),
+            ));
+        }
+    }
 
     for (idx, module) in program.modules.iter().enumerate() {
         let is_entry = idx == program.entry_module_index;
@@ -36,11 +184,40 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             )
         };
 
+        if let Some(canonical) = &module.node_builtin {
+            let rt_import = format!("{}/clarityrt", program.config.go_module);
+            files.push(GeneratedFile::plain(
+                rel_path,
+                crate::node_compat::emit_go_node_builtin(canonical, &pkg_name, &rt_import),
+            ));
+            continue;
+        }
+        if let Some(wasm) = &module.wasm_artifact {
+            let rt_import = format!("{}/clarityrt", program.config.go_module);
+            files.push(GeneratedFile::plain(
+                rel_path,
+                crate::wasm_bridge::emit_go_wasm_module(wasm, &pkg_name, &rt_import),
+            ));
+            continue;
+        }
+        if let Some(native) = &module.native_bridge {
+            let rt_import = format!("{}/clarityrt", program.config.go_module);
+            files.push(GeneratedFile::plain(
+                rel_path,
+                crate::native_bridge::emit_go_native_bridge_module(native, &pkg_name, &rt_import),
+            ));
+            continue;
+        }
+
         let mut emitter = GoModuleEmitter {
             program,
             module,
             is_entry,
             pkg_name,
+            current_import_path: None,
+            runtime_import_path: format!("{}/clarityrt", program.config.go_module),
+            in_place_layout: None,
+            skip_main: false,
             tmp_counter: 0,
             imports: BTreeMap::new(),
             ext_pkg_aliases: BTreeMap::new(),
@@ -64,9 +241,15 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
 
 fn emit_go_mod(program: &CheckedProgram) -> String {
     let mut requires: BTreeMap<String, String> = program.config.go_dependencies.clone();
+    if program.has_wasm_modules() {
+        requires
+            .entry(crate::wasm_bridge::WAZERO_GO_MODULE.to_string())
+            .or_insert_with(|| crate::wasm_bridge::WAZERO_GO_VERSION.to_string());
+    }
     for module in &program.modules {
         for pkg in &module.external_packages {
             if pkg.target == Target::Go
+                && !pkg.is_local_native
                 && let Some(ver) = &pkg.version
             {
                 let mod_path = pkg
@@ -325,6 +508,10 @@ struct GoModuleEmitter<'a> {
     module: &'a CheckedModule,
     is_entry: bool,
     pkg_name: String,
+    current_import_path: Option<String>,
+    runtime_import_path: String,
+    in_place_layout: Option<&'a GoInPlaceLayout>,
+    skip_main: bool,
     tmp_counter: usize,
     /// import_path -> optional explicit alias
     imports: BTreeMap<String, Option<String>>,
@@ -346,7 +533,7 @@ impl<'a> GoModuleEmitter<'a> {
     }
 
     fn use_rt(&mut self) -> &'static str {
-        let rt_path = format!("{}/clarityrt", self.program.config.go_module);
+        let rt_path = self.runtime_import_path.clone();
         self.imports.insert(rt_path, None);
         "clarityrt"
     }
@@ -355,9 +542,40 @@ impl<'a> GoModuleEmitter<'a> {
         self.imports.insert("fmt".to_string(), None);
     }
 
+    fn is_same_go_package(&self, module_id: usize) -> bool {
+        if module_id == self.module.id {
+            return true;
+        }
+        if let (Some(layout), Some(curr)) = (self.in_place_layout, self.current_import_path.as_deref())
+            && let Some(target) = layout.module_targets.get(&module_id)
+        {
+            return target.import_path == curr;
+        }
+        false
+    }
+
+    fn resolve_ext_pkg(&self, pkg_path: &str) -> Option<String> {
+        let resolved = self
+            .in_place_layout
+            .and_then(|l| l.native_pkg_remap.get(pkg_path))
+            .map(String::as_str)
+            .unwrap_or(pkg_path);
+        if resolved.is_empty() {
+            return None;
+        }
+        if self.current_import_path.as_deref() == Some(resolved) {
+            return None;
+        }
+        Some(resolved.to_string())
+    }
+
     fn use_local_module(&mut self, module_id: usize) -> String {
         let m = &self.program.modules[module_id];
-        let import_path = format!("{}/{}", self.program.config.go_module, m.name);
+        let import_path = self
+            .in_place_layout
+            .and_then(|l| l.module_targets.get(&module_id))
+            .map(|t| t.import_path.clone())
+            .unwrap_or_else(|| format!("{}/{}", self.program.config.go_module, m.name));
         let alias = format!("cmod_{}", m.name);
         self.imports.insert(import_path, Some(alias.clone()));
         alias
@@ -466,8 +684,11 @@ impl<'a> GoModuleEmitter<'a> {
 
         // Functions
         for func in &self.module.functions {
+            if self.skip_main && self.is_entry && func.name == "main" {
+                continue;
+            }
             self.mark_span(func.span);
-            let fn_name = if self.is_entry && func.name == "main" {
+            let fn_name = if self.is_entry && func.name == "main" && self.pkg_name == "main" {
                 "main".to_string()
             } else {
                 go_func_ident(&func.name, func.public)
@@ -543,8 +764,12 @@ impl<'a> GoModuleEmitter<'a> {
             };
             let call_expr = match binding.kind {
                 ExternalCallableKind::Function | ExternalCallableKind::Constructor => {
-                    let alias = self.use_ext_pkg(&binding.package);
-                    format!("{}.{}({})", alias, binding.target_symbol, arg_names.join(", "))
+                    if let Some(pkg) = self.resolve_ext_pkg(&binding.package) {
+                        let alias = self.use_ext_pkg(&pkg);
+                        format!("{}.{}({})", alias, binding.target_symbol, arg_names.join(", "))
+                    } else {
+                        format!("{}({})", binding.target_symbol, arg_names.join(", "))
+                    }
                 }
                 ExternalCallableKind::Method => {
                     let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
@@ -664,7 +889,7 @@ impl<'a> GoModuleEmitter<'a> {
                 let rec = self.program.record_def(*module_id, name);
                 let public = rec.map(|r| r.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                let base = if *module_id == self.module.id {
+                let base = if self.is_same_go_package(*module_id) {
                     gname
                 } else {
                     let alias = self.use_local_module(*module_id);
@@ -676,7 +901,7 @@ impl<'a> GoModuleEmitter<'a> {
                 let ch = self.program.choice_def(*module_id, name);
                 let public = ch.map(|c| c.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                let base = if *module_id == self.module.id {
+                let base = if self.is_same_go_package(*module_id) {
                     gname
                 } else {
                     let alias = self.use_local_module(*module_id);
@@ -688,7 +913,7 @@ impl<'a> GoModuleEmitter<'a> {
                 let cls = self.program.class_def(*module_id, name);
                 let public = cls.map(|c| c.public).unwrap_or(true);
                 let gname = go_type_ident(name, public);
-                let base = if *module_id == self.module.id {
+                let base = if self.is_same_go_package(*module_id) {
                     format!("*{}", gname)
                 } else {
                     let alias = self.use_local_module(*module_id);
@@ -705,12 +930,26 @@ impl<'a> GoModuleEmitter<'a> {
                 else {
                     return self.append_go_type_args(to_pascal_case(name), type_args);
                 };
-                // Rewrite package qualifier (e.g. "*url.URL" -> "*ext_url_1.URL", "*chi.Mux" for ".../chi/v5").
+                if spec.global || spec.package.is_empty() {
+                    return self.append_go_type_args(spec.target_type, type_args);
+                }
                 let pkg_short = go_package_short_name(&spec.package);
-                let alias = self.use_ext_pkg(&spec.package);
                 let needle = format!("{}.", pkg_short);
+                let Some(resolved_pkg) = self.resolve_ext_pkg(&spec.package) else {
+                    let base = spec.target_type.replacen(&needle, "", 1);
+                    return self.append_go_type_args(base, type_args);
+                };
+                // Rewrite package qualifier (e.g. "*url.URL" -> "*ext_url_1.URL", "*chi.Mux" for ".../chi/v5",
+                // or bare "PriceConfig" from local Go package -> "ext_pricing_1.PriceConfig").
+                let alias = self.use_ext_pkg(&resolved_pkg);
                 let base = if spec.target_type.contains(&needle) {
                     spec.target_type.replacen(&needle, &format!("{}.", alias), 1)
+                } else if !spec.target_type.contains('.') {
+                    if let Some(rest) = spec.target_type.strip_prefix('*') {
+                        format!("*{}.{}", alias, rest)
+                    } else {
+                        format!("{}.{}", alias, spec.target_type)
+                    }
                 } else {
                     spec.target_type
                 };
@@ -738,9 +977,15 @@ impl<'a> GoModuleEmitter<'a> {
 
     fn resolve_qualified_go_type(&mut self, gt: &str) -> String {
         if let Some((pkg, raw_ty)) = gt.split_once("::") {
+            if pkg.is_empty() {
+                return raw_ty.to_string();
+            }
             let pkg_short = go_package_short_name(pkg);
-            let alias = self.use_ext_pkg(pkg);
             let needle = format!("{}.", pkg_short);
+            let Some(resolved_pkg) = self.resolve_ext_pkg(pkg) else {
+                return raw_ty.replacen(&needle, "", 1);
+            };
+            let alias = self.use_ext_pkg(&resolved_pkg);
             if raw_ty.contains(&needle) {
                 raw_ty.replacen(&needle, &format!("{}.", alias), 1)
             } else {
@@ -749,6 +994,27 @@ impl<'a> GoModuleEmitter<'a> {
         } else {
             gt.to_string()
         }
+    }
+
+    // Capture arguments once, in source order, before registering cleanup or starting tasks.
+    fn prepare_task(&mut self, call: &CheckedExpr, prelude: &mut Vec<String>) -> String {
+        let CheckedExprKind::Call {
+            callee: CallTarget::ModuleFunc { module_id, name },
+            args,
+        } = &call.kind
+        else {
+            unreachable!()
+        };
+        let mut values = vec![];
+        for a in args {
+            let tmp = self.fresh_tmp("arg");
+            let value = self.emit_expr(a, prelude);
+            let ty = self.go_type(&a.ty);
+            prelude.push(format!("var {tmp} {ty} = {value}"));
+            values.push(tmp);
+        }
+        let function = self.qualified_func_name(*module_id, name);
+        format!("{function}({})", values.join(", "))
     }
 
     fn emit_stmts(&mut self, stmts: &[CheckedStmt], indent: usize) {
@@ -1050,6 +1316,30 @@ impl<'a> GoModuleEmitter<'a> {
             CheckedStmtKind::Skip => {
                 self.body.push_str(&format!("{}continue\n", pad));
             }
+            CheckedStmtKind::Always(call) => {
+                let action = self.prepare_task(call, &mut prelude);
+                self.emit_prelude(&prelude, indent);
+                self.body.push_str(&format!("{pad}defer {action}\n"));
+            }
+            CheckedStmtKind::Together(tasks) => {
+                self.imports.insert("sync".into(), None);
+                let wg = self.fresh_tmp("group");
+                let mut workers = String::new();
+                for (name, call) in tasks {
+                    let action = self.prepare_task(call, &mut prelude);
+                    let n = go_local_ident(name);
+                    let ty = self.go_type(&call.ty);
+                    prelude.push(format!("var {n} {ty}; _ = {n}"));
+                    workers.push_str(&format!(
+                        "{pad}go func() {{defer {wg}.Done(); {n} = {action}}}()\n"
+                    ));
+                }
+                self.emit_prelude(&prelude, indent);
+                self.body.push_str(&format!(
+                    "{pad}var {wg} sync.WaitGroup\n{pad}{wg}.Add({})\n{workers}{pad}{wg}.Wait()\n",
+                    tasks.len()
+                ));
+            }
             CheckedStmtKind::Discard(e) => {
                 let val = self.emit_expr(e, &mut prelude);
                 self.emit_prelude(&prelude, indent);
@@ -1201,7 +1491,7 @@ impl<'a> GoModuleEmitter<'a> {
             } => {
                 let ch = self.program.choice_def(*module_id, choice_name);
                 let public = ch.map(|c| c.public).unwrap_or(true);
-                let mod_prefix = if *module_id == self.module.id {
+                let mod_prefix = if self.is_same_go_package(*module_id) {
                     String::new()
                 } else {
                     format!("{}.", self.use_local_module(*module_id))
@@ -1399,12 +1689,18 @@ impl<'a> GoModuleEmitter<'a> {
                 is_namespace,
                 ..
             } => {
-                let alias = self.use_ext_pkg(package);
-                if *is_namespace {
-                    alias
+                if let Some(resolved_pkg) = self.resolve_ext_pkg(package) {
+                    let alias = self.use_ext_pkg(&resolved_pkg);
+                    if *is_namespace {
+                        alias
+                    } else {
+                        let sym = original_name.as_deref().unwrap_or("");
+                        format!("{}.{}", alias, sym)
+                    }
+                } else if *is_namespace {
+                    String::new()
                 } else {
-                    let sym = original_name.as_deref().unwrap_or("");
-                    format!("{}.{}", alias, sym)
+                    original_name.clone().unwrap_or_default()
                 }
             }
             CheckedExprKind::HostMember {
@@ -1412,7 +1708,12 @@ impl<'a> GoModuleEmitter<'a> {
                 member,
                 ..
             } => {
-                format!("{}.{}", self.emit_expr(target_expr, prelude), member)
+                let target = self.emit_expr(target_expr, prelude);
+                if target.is_empty() {
+                    member.clone()
+                } else {
+                    format!("{}.{}", target, member)
+                }
             }
             CheckedExprKind::HostCall {
                 callee,
@@ -1549,7 +1850,7 @@ impl<'a> GoModuleEmitter<'a> {
                     Type::Choice { type_args, .. } => self.append_go_type_args(String::new(), type_args),
                     _ => String::new(),
                 };
-                if *module_id == self.module.id {
+                if self.is_same_go_package(*module_id) {
                     format!("{}({}{}{{}})", iface, vstruct, vtype_args)
                 } else {
                     let alias = self.use_local_module(*module_id);
@@ -1574,7 +1875,7 @@ impl<'a> GoModuleEmitter<'a> {
                     .iter()
                     .map(|(n, e)| format!("{}: {}", to_pascal_case(n), self.emit_expr(e, prelude)))
                     .collect();
-                if *module_id == self.module.id {
+                if self.is_same_go_package(*module_id) {
                     format!("{}({}{}{{{}}})", iface, vstruct, vtype_args, fs.join(", "))
                 } else {
                     let alias = self.use_local_module(*module_id);
@@ -1865,6 +2166,256 @@ impl<'a> GoModuleEmitter<'a> {
                 let k = self.emit_expr(key, prelude);
                 format!("{}.ValueAt({}, {})", rt, m, k)
             }
+            CheckedExprKind::Between {
+                value,
+                low,
+                high,
+                negated,
+            } => {
+                let v = self.emit_expr(value, prelude);
+                let tmp = self.fresh_tmp("between");
+                prelude.push(format!("{} := {}", tmp, v));
+                let l = self.emit_expr(low, prelude);
+                let h = self.emit_expr(high, prelude);
+                if *negated {
+                    format!("(({0} < {1}) || ({0} > {2}))", tmp, l, h)
+                } else {
+                    format!("(({0} >= {1}) && ({0} <= {2}))", tmp, l, h)
+                }
+            }
+            CheckedExprKind::Retry { call, policy } => {
+                let action = self.prepare_task(call, prelude);
+                let ty = self.go_type(&expr.ty);
+                if policy.timeout.is_some() || policy.wait_ms > 0 {
+                    self.imports.insert("time".into(), None);
+                }
+                let (start, deadline) = if let Some((n, failure)) = &policy.timeout {
+                    let timeout = self.emit_expr(failure, prelude);
+                    (
+                        format!("__end := time.Now().Add({n}*time.Millisecond)"),
+                        format!("if time.Until(__end) <= 0 {{return {timeout}}}"),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+                let delay = format!("{}*time.Millisecond", policy.wait_ms);
+                let wait = match (policy.wait_ms, &policy.timeout) {
+                    (0, _) => String::new(),
+                    (_, Some(_)) => format!("time.Sleep(min({delay},time.Until(__end)))"),
+                    _ => format!("time.Sleep({delay})"),
+                };
+                let retries = policy.retries;
+                format!(
+                    "func() {ty} {{
+                    {start}
+                    for __attempt:=0;;__attempt++ {{
+                        {deadline}
+                        __result := {action}
+                        {deadline}
+                        if __result.IsOk() || __attempt >= {retries} {{return __result}}
+                        {wait}
+                    }}
+                }}()"
+                )
+            }
+            CheckedExprKind::Batch {
+                list,
+                item,
+                call,
+                limit,
+            } => {
+                self.imports.insert("sync".into(), None);
+                let source = self.emit_expr(list, prelude);
+                let ty = self.go_type(&expr.ty);
+                let v = go_local_ident(item);
+                let mut pre = vec![];
+                let action = self.emit_expr(call, &mut pre);
+                let args = pre.join("\n");
+                format!(
+                    "func() {ty} {{
+                    __src := {source}
+                    __out := make({ty},len(__src))
+                    var __wg sync.WaitGroup
+                    for __i,{v} := range __src {{
+                        _ = {v}
+                        __wg.Add(1)
+                        go func() {{
+                            defer __wg.Done()
+                            {args}
+                            __out[__i] = {action}
+                        }}()
+                        if (__i+1)%{limit} == 0 {{__wg.Wait()}}
+                    }}
+                    __wg.Wait()
+                    return __out
+                }}()"
+                )
+            }
+            CheckedExprKind::Rows {
+                list,
+                filters,
+                order,
+                take,
+            } => {
+                let src = self.emit_expr(list, prelude);
+                let limit = take
+                    .as_ref()
+                    .map(|t| self.emit_expr(t, prelude))
+                    .unwrap_or_else(|| "9223372036854775807".into());
+                let v = go_local_ident(crate::ast::QUERY_ROW);
+                let ty = self.go_type(&list.ty);
+                let mut checks = String::new();
+                for f in filters {
+                    let mut pre = vec![];
+                    let cond = self.emit_expr(f, &mut pre);
+                    if !pre.is_empty() {
+                        checks.push_str(&pre.join("; "));
+                        checks.push_str("; ");
+                    }
+                    checks.push_str(&format!("if !({cond}) {{continue}}; "));
+                }
+                let mut finish = String::new();
+                let mut stop = "if int64(len(__rows)) >= __limit {break}";
+                if let Some((field, desc)) = order {
+                    self.imports.insert("sort".into(), None);
+                    let k = to_pascal_case(field);
+                    let cmp = if *desc { ">" } else { "<" };
+                    finish = format!(
+                        "sort.SliceStable(__rows,func(i,j int) bool {{ return __rows[i].{k} {cmp} __rows[j].{k} }}); if int64(len(__rows))>__limit {{return __rows[:__limit]}}; "
+                    );
+                    stop = "";
+                }
+                format!(
+                    "func(__src {ty}, __limit int64) {ty} {{ __rows:=make({ty},0); if __limit<=0 {{return __rows}}; for _,{v}:=range __src {{ {checks} __rows=append(__rows,{v}); {stop} }}; {finish}return __rows }}({src},{limit})"
+                )
+            }
+            CheckedExprKind::Distinct(list) => {
+                let ty = self.go_type(&list.ty);
+                let Type::List(t) = &list.ty else {
+                    unreachable!()
+                };
+                let elem = self.go_type(t);
+                let src = self.emit_expr(list, prelude);
+                format!(
+                    "func() {ty} {{ __seen:=map[{elem}]bool{{}}; __out:=make({ty},0); for _,v:=range ({src}) {{ if !__seen[v] {{ __seen[v]=true; __out=append(__out,v) }} }}; return __out }}()"
+                )
+            }
+            CheckedExprKind::OptionalField {
+                target,
+                field,
+                flatten,
+            } => {
+                let Type::Optional(t) = &target.ty else {
+                    unreachable!()
+                };
+                let Type::Optional(u) = &expr.ty else {
+                    unreachable!()
+                };
+                let rt = self.use_rt();
+                let op = if *flatten {
+                    "OptionAndThen"
+                } else {
+                    "OptionMap"
+                };
+                format!(
+                    "{rt}.{op}({},func(v {}) {} {{return v.{}}})",
+                    self.emit_expr(target, prelude),
+                    self.go_type(t),
+                    self.go_type(if *flatten { &expr.ty } else { u }),
+                    to_pascal_case(field)
+                )
+            }
+            CheckedExprKind::Clamp { value, low, high } => format!(
+                "min(max({},{}),{})",
+                self.emit_expr(value, prelude),
+                self.emit_expr(low, prelude),
+                self.emit_expr(high, prelude)
+            ),
+            CheckedExprKind::Round(value) => {
+                self.imports.insert("math".into(), None);
+                format!(
+                    "func(x float64) float64 {{ base:=math.Floor(x); if x-base>=0.5 {{return base+1}}; return base }}({})",
+                    self.emit_expr(value, prelude)
+                )
+            }
+            CheckedExprKind::Percent {
+                value,
+                rate,
+                subtract,
+            } => {
+                self.imports.insert("math/big".into(), None);
+                let op = if *subtract { "Sub" } else { "Add" };
+                format!(
+                    "func(v,r int64) int64 {{ n:=big.NewInt(100); n.{op}(n,big.NewInt(r)); n.Mul(n,big.NewInt(v)); n.Add(n,big.NewInt(50)); return n.Div(n,big.NewInt(100)).Int64() }}({},{})",
+                    self.emit_expr(value, prelude),
+                    self.emit_expr(rate, prelude)
+                )
+            }
+            CheckedExprKind::LastOf(list) => {
+                let rt = self.use_rt();
+                let l = self.emit_expr(list, prelude);
+                let elem_ty = match &expr.ty {
+                    Type::Optional(inner) => self.go_type_arg(inner),
+                    _ => "any".to_string(),
+                };
+                format!(
+                    "func() {rt}.Option[{elem_ty}] {{ __l := {l}; if len(__l) == 0 {{ return {rt}.None[{elem_ty}]() }}; return {rt}.Some(__l[len(__l)-1]) }}()"
+                )
+            }
+            CheckedExprKind::FilterList {
+                item_var,
+                item_ty,
+                list,
+                predicate,
+            } => {
+                let l = self.emit_expr(list, prelude);
+                let elem_gty = self.go_type(item_ty);
+                let v = go_local_ident(item_var);
+                let mut pred_pre = Vec::new();
+                let p = self.emit_expr(predicate, &mut pred_pre);
+                let pre = if pred_pre.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}; ", pred_pre.join("; "))
+                };
+                format!(
+                    "func() []{elem_gty} {{ __out := make([]{elem_gty}, 0); for _, {v} := range ({l}) {{ _ = {v}; {pre}if {p} {{ __out = append(__out, {v}) }} }}; return __out }}()"
+                )
+            }
+            CheckedExprKind::MapList {
+                item_var,
+                list,
+                transform,
+                out_ty,
+                ..
+            } => {
+                let l = self.emit_expr(list, prelude);
+                let out_gty = self.go_type(out_ty);
+                let v = go_local_ident(item_var);
+                let mut tr_pre = Vec::new();
+                let tr = self.emit_expr(transform, &mut tr_pre);
+                let pre = if tr_pre.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}; ", tr_pre.join("; "))
+                };
+                format!(
+                    "func() []{out_gty} {{ __src := ({l}); __out := make([]{out_gty}, 0, len(__src)); for _, {v} := range __src {{ _ = {v}; {pre}__out = append(__out, {tr}) }}; return __out }}()"
+                )
+            }
+            CheckedExprKind::SumOf { list, is_float } => {
+                let l = self.emit_expr(list, prelude);
+                let gty = if *is_float { "float64" } else { "int64" };
+                format!(
+                    "func() {gty} {{ var __sum {gty}; for _, __x := range ({l}) {{ __sum += __x }}; return __sum }}()"
+                )
+            }
+            CheckedExprKind::JoinText { list, sep } => {
+                self.imports.insert("strings".to_string(), None);
+                let l = self.emit_expr(list, prelude);
+                let s = self.emit_expr(sep, prelude);
+                format!("strings.Join({}, {})", l, s)
+            }
             CheckedExprKind::IfExpr {
                 condition,
                 then_expr,
@@ -1879,6 +2430,48 @@ impl<'a> GoModuleEmitter<'a> {
                     gty, c, t, e
                 )
             }
+            CheckedExprKind::IfNarrow {
+                subject,
+                binding,
+                is_result,
+                guard,
+                then_expr,
+                else_expr,
+            } => {
+                let s = self.emit_expr(subject, prelude);
+                let b = go_local_ident(binding);
+                let gty = self.go_type(&expr.ty);
+                let mut g_pre = Vec::new();
+                let g_str = guard.as_ref().map(|g| self.emit_expr(g, &mut g_pre));
+                let mut t_pre = Vec::new();
+                let t = self.emit_expr(then_expr, &mut t_pre);
+                let mut e_pre = Vec::new();
+                let e = self.emit_expr(else_expr, &mut e_pre);
+                let check_cond = if *is_result { "__s.IsOk()" } else { "__s.IsSome()" };
+                let t_pre_s = if t_pre.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}; ", t_pre.join("; "))
+                };
+                let e_pre_s = if e_pre.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}; ", e_pre.join("; "))
+                };
+                let inner_then = if let Some(g) = g_str {
+                    let g_pre_s = if g_pre.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}; ", g_pre.join("; "))
+                    };
+                    format!("{g_pre_s}if {g} {{ {t_pre_s}return {t} }}")
+                } else {
+                    format!("{t_pre_s}return {t}")
+                };
+                format!(
+                    "func() {gty} {{ __s := {s}; if {check_cond} {{ {b} := __s.Value(); _ = {b}; {inner_then} }}; {e_pre_s}return {e} }}()"
+                )
+            }
         }
     }
 
@@ -1890,7 +2483,7 @@ impl<'a> GoModuleEmitter<'a> {
             .map(|f| f.public)
             .unwrap_or(false);
         let gname = go_func_ident(name, public);
-        if module_id == self.module.id {
+        if self.is_same_go_package(module_id) {
             gname
         } else {
             let alias = self.use_local_module(module_id);
@@ -1961,6 +2554,9 @@ fn go_func_ident(name: &str, public: bool) -> String {
 }
 
 fn go_local_ident(name: &str) -> String {
+    if name == crate::ast::QUERY_ROW {
+        return "__query_row".into();
+    }
     let camel = to_camel_case(name);
     let reserved: BTreeSet<&str> = [
         "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",

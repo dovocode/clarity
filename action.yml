@@ -25,7 +25,7 @@ inputs:
   context:
     description: "Number of unchanged context lines around diff hunks."
     required: false
-    default: "3"
+    default: "1"
   comment-pr:
     description: "Post or update a sticky Clarity diff comment on pull requests ('true' or 'false')."
     required: false

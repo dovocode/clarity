@@ -2,66 +2,93 @@
 
 **Clarity** (`.clarity`) is a statically type-safe, readable-at-a-glance programming language whose zero-dependency Rust compiler (`#![forbid(unsafe_code)]`) compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies.
 
-Write scannable code that balances crisp symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `T?`, `T[]`, `T ! E`, `+=`) with plain-English domain clarity (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`) — using single-token `camelCase` values and `PascalCase` types — and compile it to idiomatic TypeScript (`camelCase`), Go (`PascalCase`), and Rust (`snake_case`).
+## Try a rule change
 
-## What Clarity Looks Like
+```bash
+cargo run -- run examples/plain-english/showcase.clarity --target ts
+cargo run -- run examples/plain-english/checkout.clarity --target go
+cargo run -- check examples/plain-english/checkout.clarity --target all
+```
 
-### Business Logic, Flat Error Flows & Deep Pattern Matching
+Try changing `is above 200` to `is at least 200` in a copy of [showcase.clarity](examples/plain-english/showcase.clarity).
+
+```bash
+before=examples/plain-english/showcase.clarity
+after="$(mktemp -d)/showcase.clarity"
+sed 's/is above 200/is at least 200/' "$before" > "$after"
+cargo run -- diff "$before" "$after"
+cargo run -- run "$after" --target ts
+```
+
+The diff shows that 200 now passes the filter. The examples at 199 and 201 stay the same. In the output, `checkout:200ms` now appears first.
+
 ```clarity
-pub record LineItem {
-    title: Text
-    cents: Int
-    quantity: Int
+record Event {
+    service: Text
+    latencyMs: Integer
+    ok: Boolean
 }
 
-pub choice Discount {
-    none
-    percentage(percent: Int)
-    fixed(cents: Int)
-}
-
-pub choice BillingError {
-    invalidDiscount(reason: Text)
-    emptyOrder
-}
-
-pub fn applyDiscount(discount: Discount) to (amount: Int) -> Int ! BillingError {
-    match discount {
-        when none or percentage(0) or fixed(0) => succeed amount
-        when percentage(percent) if percent < 0 or percent > 100 => {
-            fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
-        }
-        when percentage(percent) => {
-            saved = (amount * percent) / 100
-            succeed amount - saved
-        }
-        when fixed(cents) if cents < 0 => {
-            fail BillingError.invalidDiscount("Fixed discount cannot be negative")
-        }
-        when fixed(cents) if cents > amount => succeed 0
-        when fixed(cents) => succeed amount - cents
-    }
+function slowErrors(events: List of Event) returns List of Text {
+    return from events
+        where not ok
+        where latencyMs is above 200
+        take 3
+        select "{service}:{latencyMs}ms"
 }
 ```
+
+The compiler checks every field and condition. The scan stops at the third matching event. For records with a public subset of fields, use a typed projection.
+
+```clarity
+record Summary {
+    service: Text
+    latencyMs: Integer
+}
+
+function slowest(events: List of Event) returns List of Summary {
+    return from events
+        order by latencyMs descending
+        take 2
+        select Summary { service, latencyMs }
+}
+```
+
+### Handle errors and release resources
+
+```clarity
+async function checkout(order: Order) returns Text or error Text {
+    require order.cents is positive otherwise fail with "invalid amount"
+    always releaseStock(order.id)
+    always finish(order.id)
+
+    let payment = await chargeCard(order.cents) or fail
+    return payment
+}
+```
+
+Cleanup runs in reverse order on success and failure. See the [language guide](docs/AGENT_GUIDE.md) for typed errors, retry safety, deadline behavior and bounded concurrency.
 
 ### Real HTTP Frameworks (NestJS, Express, Hono, Go Chi, Go `net/http`, Rust `tiny_http`, Axum)
 ```clarity
 from "./orders" use { lookupOrderText }
+
 from typescript "hono" use { Hono }
+from typescript "@hono/node-server" use { serve }
 
-pub fn createApp() {
-    app = new Hono()
+public function createApp() {
+    let app = new Hono()
 
-    tell app to get("/health") with (ctx) {
-        return ask ctx to text("ok", 200)
+    app.get("/health") with (ctx) {
+        return ctx.text("ok", 200)
     }
 
-    tell app to get("/orders/:id") with (ctx) {
-        orderId: Text = ask ctx.req to param("id")
-        match lookupOrderText(orderId) {
-            when ok(body) => return ask ctx to text(body, 200)
-            when error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
-            when error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
+    app.get("/orders/:id") with (ctx) {
+        let orderId: Text = ctx.req.param("id")
+        check lookupOrderText(orderId) {
+            when ok(body) => return ctx.text(body, 200)
+            when error(invalidId(raw)) => return ctx.text("Invalid order id: {raw}", 400)
+            when error(notFound(id)) => return ctx.text("Order {id} not found", 404)
         }
     }
 
@@ -71,13 +98,17 @@ pub fn createApp() {
 
 ### Pull-for-Pull Cold Lazy Async Streams Across TS, Go & Rust
 ```clarity
-stream fn orderSteps(orderId: Int) -> Text {
-    header = await formatLabel("order", orderId)
+async function formatLabel(tag: Text, num: Integer) returns Text {
+    return "{tag}#{num}"
+}
+
+stream function orderSteps(orderId: Integer) emitting Text {
+    let header = await formatLabel("order", orderId)
     emit "{header}:received"
     emit "{header}:shipped"
 }
 
-async fn main() {
+async function main() {
     await for step in orderSteps(42) {
         print(step)
     }
@@ -86,11 +117,11 @@ async fn main() {
 
 ## Key Features
 
-- **Readable-at-a-Glance Balanced Syntax**: Compact declarations (`pub`, `fn`, `async fn`, `stream fn`, `var`), single-line guards (`if cond => fail ...`), expression-bodied functions (`fn double(n: Int) -> Int => n * 2`), inline choices (`pub choice Status = draft | open | paid`), membership & range checks (`status in ["open", "paid"]`, `code in 200..300`, `key not in blocked`), scannable symbols (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `+=`, `0..n`, `0..=n`), compact types (`Int`, `Float`, `Bool`, `Text`, `Void`, `T?`, `T[]`, `Map<K, V>`, `Set<T>`, `Stream<T>`, `T ! E`, `fn(A) -> B`), and plain-English clarity where words read best (`and`, `or`, `not`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
-- **Low-Noise Semantic PR Diffs (`clarity diff`)**: Patience-anchored diffing, move-aware block folding (collapses reordered blocks and isolates 1-line edits), automatic deleted-file semantic summaries, zero-context import hunks, review-first file ordering (`Domain & Types` -> `Implementation` -> `Tests` -> `Deleted`), an At-a-Glance changed-symbol digest, and `--prod-only`, `--no-imports`, and `--full` focus flags.
+- **Plain English**. Use `function`, `returns`, `Integer`, `Float`, `Boolean`, `List of T`, `optional T` and `T or error E`. Earlier aliases remain valid.
+- **Review a change**. `clarity diff` compares native Clarity and translates TypeScript, Go and Rust. Single numeric comparisons show boundary examples. Check the original source for unsupported changes or when both versions translate to the same lines. Use `--context`, `--prod-only`, `--no-imports` and `--full` to adjust the view.
 - **Automatic Target-Idiomatic Casing**: One canonical single-token name (`lookupOrderText`, `OrderError`) compiles natively to `lookupOrderText`/`OrderError` in TypeScript, `LookupOrderText`/`OrderError` in Go, and `lookup_order_text`/`OrderError` in Rust.
-- **Deep Pattern Matching**: Tabular `match` arms (`when pat if guard => body`, `else => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
-- **Flat, Panic-Free Error Handling**: `succeed`, `fail`, `or fail`, `or fail with`, `or fail via`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
+- **Deep Pattern Matching**: Tabular `check` arms (`when pat if guard => body`, `else => body`) across `Result`, `optional`, `choice`, `record`, `List` (`[]`, `[a, b]`, `[first, then rest]`), literals, `or`-patterns, and `if` guards — backed by a Maranget usefulness matrix for exact missing-case (`E310`) and unreachable-arm (`E311`) errors.
+- **Flat, Panic-Free Error Handling**: `return`, `fail with`, `or fail`, `or fail with`, `or fail using`, `or default`, and `or return` eliminate exceptions and deeply nested callbacks.
 - **Full End-to-End Static Verification (`clarity check`)**: Runs Clarity's static checks plus cached `tsc --strict`, `go build`/`go vet`, and `cargo check`, mapping host compiler errors (`E501`) back to `.clarity` source lines.
 - **Zero External Runtime Dependencies & `#![forbid(unsafe_code)]`**: Generated TypeScript, Go, and Rust projects bundle tiny self-contained runtimes with no external runtime libraries.
 
@@ -107,7 +138,7 @@ cargo run -- migrate ./my-rust-crate --from rust --out ./my-clarity-crate
 
 # Review TypeScript, Go, or Rust code and Git diffs in Clarity syntax
 cargo run -- diff                          # working tree diff in Clarity syntax
-cargo run -- diff main...HEAD              # PR/branch diff (review-ordered, move-folded, deleted-summarized)
+cargo run -- diff main...HEAD              # PR/branch diff (ordered by category with moved blocks folded)
 cargo run -- diff main...HEAD --prod-only --no-imports  # focus only on production logic changes
 cargo run -- diff main...HEAD --full       # raw uncollapsed Clarity diff
 cargo run -- diff --staged --format html --out review.html
@@ -157,7 +188,7 @@ See [docs/GITHUB_ACTION.md](docs/GITHUB_ACTION.md) for full options (`mode: revi
 
 ## Examples Included
 
-- `examples/order-calculator` — Multi-file pricing engine with deep pattern matching, `or fail via`, and cross-target `slugify` bindings (TS, Go, Rust)
+- `examples/order-calculator` — Multi-file pricing engine with deep pattern matching, `or fail using`, and cross-target `slugify` bindings (TS, Go, Rust)
 - `examples/url-inspector` — Multi-target URL parser with `for target` branching and `or return` (TS, Go, Rust)
 - `examples/go-stdlib-demo` — Direct Go stdlib interop
 - `examples/http-ts-nestjs` — Pure Clarity NestJS server with `marked with` / `handling` / `needs ... using` DI

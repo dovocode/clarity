@@ -6,44 +6,44 @@ from typescript "@nestjs/common" use { Controller, Get, Param, Res, Injectable, 
 from typescript "@nestjs/core" use { NestFactory }
 
 marked with Injectable()
-pub class OrdersService {
-    pub fn getOrderSummary(id: Text) -> Text ! OrderError {
+public class OrdersService {
+    public function getOrderSummary(id: Text) returns Text or error OrderError {
         return lookupOrderText(id)
     }
 }
 
 marked with Controller("")
-pub class OrdersController {
+public class OrdersController {
     needs ordersService: OrdersService using Inject(OrdersService)
 
     handling Get("health")
-    pub fn health() -> Text {
+    public function health() returns Text {
         return "ok"
     }
 
     handling Get("orders/:id")
-    pub fn getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
-        summary = ask ordersService to getOrderSummary(orderId)
-        match summary {
-            when ok(body) => tell response to status(200) then send(body)
+    public function getOrder(orderId: Text from Param("id")) replying(response: Response from Res()) {
+        let summary = ordersService.getOrderSummary(orderId)
+        check summary {
+            when ok(body) => response.status(200).send(body)
             when error(err) => {
-                code = statusForError(err)
-                message = messageForError(err)
-                tell response to status(code) then send(message)
+                let code = statusForError(err)
+                let message = messageForError(err)
+                response.status(code).send(message)
             }
         }
     }
 }
 
 marked with Module({ controllers: [OrdersController], providers: [OrdersService] })
-pub class AppModule {}
+public class AppModule {}
 
-pub async fn createApp() {
-    return await ask NestFactory to create(AppModule, { logger: false })
+public async function createApp() {
+    return await NestFactory.create(AppModule, { logger: false })
 }
 
-pub async fn startServer(port: Int) {
-    app = await createApp()
-    await tell app to listen(port)
+public async function startServer(port: Integer) {
+    let app = await createApp()
+    await app.listen(port)
     print("NestJS server listening on http://127.0.0.1:{port}")
 }

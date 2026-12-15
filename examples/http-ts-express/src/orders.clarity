@@ -1,37 +1,37 @@
-pub record OrderRecord {
-    id: Int
+public record OrderRecord {
+    id: Integer
     item: Text
-    totalCents: Int
+    totalCents: Integer
 }
 
-pub choice OrderError {
+public choice OrderError {
     invalidId(raw: Text)
-    notFound(id: Int)
+    notFound(id: Integer)
 }
 
-fn findOrder(id: Int) -> OrderRecord ! OrderError {
-    match id {
-        when 42 => succeed OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
-        when 7 => succeed OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
-        else => fail OrderError.notFound(id)
+function findOrder(id: Integer) returns OrderRecord or error OrderError {
+    check id {
+        when 42 => return OrderRecord { id: 42, item: "Espresso Grinder", totalCents: 24900 }
+        when 7 => return OrderRecord { id: 7, item: "Pour-Over Kettle", totalCents: 8900 }
+        otherwise => fail with OrderError.notFound(id)
     }
 }
 
-pub fn lookupOrderText(rawId: Text) -> Text ! OrderError {
-    id = parse whole from (rawId) or fail with OrderError.invalidId(rawId)
-    order = findOrder(id) or fail
-    succeed "order#{order.id}: {order.item} ({order.totalCents} cents)"
+public function lookupOrderText(rawId: Text) returns Text or error OrderError {
+    let id = parseInteger(rawId) or fail with OrderError.invalidId(rawId)
+    let order = findOrder(id) or fail
+    return "order#{order.id}: {order.item} ({order.totalCents} cents)"
 }
 
-pub fn statusForError(err: OrderError) -> Int {
-    match err {
+public function statusForError(err: OrderError) returns Integer {
+    check err {
         when invalidId => return 400
         when notFound => return 404
     }
 }
 
-pub fn messageForError(err: OrderError) -> Text {
-    match err {
+public function messageForError(err: OrderError) returns Text {
+    check err {
         when invalidId(raw) => return "Invalid order id: {raw}"
         when notFound(id) => return "Order {id} not found"
     }

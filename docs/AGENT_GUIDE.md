@@ -1,153 +1,134 @@
-# Clarity Language Guide (for Developers & AI Agents)
+# Clarity language guide
 
-**Clarity** (`.clarity`) is a statically type-safe, readable-at-a-glance programming language that compiles cleanly to **TypeScript**, **Go**, and **Rust** with zero external runtime dependencies and `#![forbid(unsafe_code)]`.
+## 1. Read a function from top to bottom
 
-Design principles:
-- **Scannable at a glance (Balanced Clarity v3).** Use compact, universally recognized symbols for math, comparisons, types, guards, and arrows (`==`, `!=`, `<`, `<=`, `>`, `>=`, `->`, `=>`, `|`, `T?`, `T[]`, `T ! E`, `+=`, `0..n`) and keep plain English where words read cleaner than symbols (`and`, `or`, `not`, `in`, `not in`, `is empty`, `contains`, `or fail`, `or default`, `record`, `choice`, `base with { ... }`).
-- **Single-token `camelCase` values & `PascalCase` types with native target casing.** Identifiers cannot contain spaces. Write `LineItem`, `OrderError`, `totalCents`, and `lookupOrderText`; Clarity automatically emits `LineItem`/`lookupOrderText` (TypeScript), `LineItem`/`LookupOrderText` (Go), and `LineItem`/`lookup_order_text` (Rust).
-- **Optional mixfix connector slots (`E307`).** Declare `fn applyDiscount(discount: Discount) to (amount: Int)` and call it as `applyDiscount(discount) to (subtotal)`.
-- **Deep pattern matching with exhaustiveness (`E310`) & dead-arm checks (`E311`).** Match nested `Result`, `optional`, `choice`, `record`, `List`, literals, `or`-patterns, and `if` guards with compact `when pat => body` / `else => body` arms across all three targets.
-- **Everything statically checked end-to-end.** `clarity check` runs Clarity's own type, phrase, exhaustiveness, immutability, and single-use safety checks **plus** cached host type checkers (`tsc --strict`, `go build`/`go vet`, `cargo check`), mapping host errors (`E501`) back to `.clarity` source lines.
+Use `public` to export a declaration, `function` to name an operation, and `returns` for its output. Use `camelCase` for values and `PascalCase` for types. Keep one decision per line.
 
----
-
-## 1. Quick Syntax Reference
-
-### Types
-- Primitives: `Int` (`i64`), `Float` (`f64`), `Bool`, `Text` (UTF-8 string), `Void` (void)
-- Containers & errors: `T[]` (list), `Map<K, V>` (`K` must be `Text`, `Int`, or `Bool`), `Set<T>`, `T?` (optional), `T ! E` (fallible result), `Stream<T>`
-- Generics & template strings: `record Page<T> { items: T[] }`, `fn wrap<T>(x: T) -> Page<T>`, `type ApiRoute<V> = text like "/api/{V}/{Int}"`
-- Function types: `fn(A, B) -> C`
-- Text interpolation: `"Order {id} not found"` (use `{{` / `}}` or `\{` / `\}` for literal braces, e.g. `"/orders/{{id}}"`; `$` is an ordinary character)
-
-*(Legacy v1 verbose aliases such as `Whole`, `Decimal`, `Boolean`, `Nothing`, `List of T`, `Map of K to V`, `optional T`, `T or fails with E`, `public`, `to`, `returning`, `check`/`when`/`where`, `mutable`, `set ... to` remain accepted by the parser for backwards compatibility, while Balanced Clarity v2 is the canonical style.)*
-
-### Declarations (`pub` exports across modules)
 ```clarity
-pub record LineItem {
+public record Item {
     title: Text
-    cents: Int
-    quantity: Int
+    price: Integer
+    quantity: Integer
 }
 
-pub type OrderId = Int
-
-pub choice Status = draft | open | paid | void
-
-pub choice Discount {
-    none
-    percentage(percent: Int)
-    fixed(cents: Int)
+public function subtotal(items: List of Item) returns Integer or error Text {
+    require items is not empty otherwise fail with "No items"
+    return from items
+        sum price * quantity
 }
-
-pub fn applyTax(amount: Int) -> Int => amount + (amount * 10) / 100
 ```
 
-### Naming Rules & Calls
-- Identifiers are single tokens (`camelCase` values/functions/fields/variants, `PascalCase` types/records/choices/classes) — spaces inside identifiers are a syntax error (`E110`).
-- Putting inputs inside `(...)` invokes a function: `calculateSubtotal(items)`, `applyDiscount(discount) to (subtotal)`, `createApp()`.
-- Bare identifiers without `(...)` always refer to values or function references: `rawId`, `describeError`.
-- Calling a mixfix function with the wrong connector word (e.g. `applyDiscount(d) using (subtotal)` instead of `to`) fails statically with `E307`.
+- Use `let` for a value and `variable` for a binding that will change. Write `set total to 0`, `increase total by 1` and `append item to items`. A copy such as `item with { quantity: 2 }` leaves the original intact.
+- Use `Integer` for whole units and `Float` for binary floating point. TypeScript uses JavaScript numbers, so keep integer inputs and results within the safe integer range. Go and Rust use signed 64-bit integers.
+- Use `Boolean`, `Text`, `Nothing`, `List of Item`, `Map of Text to Integer`, `optional Item`, `Item or error Text`, and `function(Item) returns Boolean`. Parenthesize nested types, for example `List of (Item or error Text)`.
+- Put expressions inside braces in text, for example `"{item.title} costs {item.price}"`. Double the braces to print them literally.
+- Call a function with `subtotal(items)`. Call a method with `ctx.text("ok", 200)`. A callback can follow the call as `with (item) { ... }`.
+- Use `for each item in items`, `for each key, count in counts`, `for each i from 1 through 5` (includes 5), `from 0 up to 5` (excludes 5), `repeat 3 times`, `while`, `break` and `continue`.
+- Older programs can keep `pub fn`, `->`, `Int`, `Whole`, `Decimal`, `Bool`, `T[]`, `T?`, `T ! E`, `mutable`, `var`, `succeed`, `else` and connector calls. Match any connectors declared by the function.
 
-### Bindings, Mutation & Collections
-- `total = 10` or `orderId: Text = req.params.id` — immutable binding (`E305` on mutation)
-- `var total = 0` — mutable binding, updated with:
-  - `total = 20`
-  - `total += item.cents * item.quantity`, `total -= 10`, `total *= 2`, `total /= 2`
-  - `append item to items`
-  - `counts["coffee"] = 2`, `remove "coffee" from counts`
-- `ignore expr` — explicit discard
-- Record shorthand & immutable copy update:
-  ```clarity
-  baseItem = LineItem { title, cents: 1800, quantity: 1 }
-  updated = baseItem with { quantity: 2 }
-  ```
-- Safe collection operations (never panic):
-  - `items is empty` / `items is not empty` (works on `List`, `Map`, `Text`)
-  - `items.length` -> `Int`
-  - `first of (items)` / `item at (0) in (items)` -> `T?`
-  - `value for ("coffee") in (counts)` -> `V?`
-  - `counts contains "coffee"` -> `Bool`
-  - `keys of (counts)` -> sorted `K[]`
-- Comparisons, membership & arithmetic:
-  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (plus `is empty`, `is not empty`, `contains`, `x in xs`, `x not in xs`, `code in 200..300`, `n in 1..=10`)
-  - State checks: `r is ok`, `r is error`, `opt is some`, `opt is none`
-  - Logic: `and`, `or`, `not` (never `&&`, `||`, `!`)
-  - Arithmetic: `+`, `-`, `*`, `/`, `%`
-- Lambdas:
-  - `(x) => x * 2`, `(x: Int) => x * 2`, `() => 42`, `(x) => { ... }`
-- Loops & conditionals:
-  - Single-line guards: `if items is empty => fail "empty"`, `else => succeed total`
-  - Blocks: `if cond { ... } else if cond2 { ... } else { ... }`
-  - Conditional expressions: `tier = if total >= 3000 { "priority" } else { "standard" }` (or `if urgent => 100 else 500`)
-  - `for item in items { ... }`, `for key, val in map { ... }`
-  - `for i in 0..10 { ... }` (exclusive), `for i in 0..=5 { ... }` (inclusive)
-  - `while cond { ... }`, `break`, `continue`
-
----
-
-## 2. Flat Error Flows (`T ! E` & `T?`)
-
-Clarity has no exceptions or panics. Prefer flat top-to-bottom error clauses:
-
-| Phrase | Meaning |
-|---|---|
-| `succeed v` / `fail e` | Return `ok(v)` / `error(e)` from a fallible function |
-| `expr or fail` | Unwrap `Result`, returning its error (or emitting error & stopping in a `stream fn`) |
-| `expr or fail with err` | Unwrap `optional` or `Result`, failing with `err` on missing/error |
-| `expr or fail via fn` | Unwrap `Result`, converting its error via `fn` and returning it on error |
-| `expr or return fallback` | Unwrap `optional` or `Result`, returning `fallback` immediately on missing/error |
-| `expr or default fallback` | Fallback value for `optional` or `Result` |
-| `expr or error (err)` | Convert `T?` to `T ! E` without returning |
-| `expr then transform with (x) { ... }` / `via fn` | Transform `ok` / `some` value |
-| `expr then try with (x) { ... }` / `via fn` | Chain next fallible action |
-| `expr then change error with (e) { ... }` / `via fn` | Transform error value |
-| `expr then recover with (e) { ... }` / `via fn` | Turn error back into `Result` |
-| `all ok from (list)` | Combine `(T ! E)[]` -> `T[] ! E` |
-
-Built-in helpers: `print(v)`, `text of (v)`, `parse whole from (s)`, `parse decimal from (s)`, `divide (a) by (b)`, `col.length`, `first of (list)`, `item at (i) in (list)`, `value for (k) in (map)`, `keys of (map)`, `all ok from (list)`, `col contains x`.
+### Choose rows from a list
 
 ```clarity
-pub fn lookupOrderText(rawId: Text) -> Text ! OrderError {
-    id = parse whole from (rawId) or fail with OrderError.invalidId(rawId)
-    order = findOrder(id) or fail
-    succeed "order#{order.id}: {order.item} ({order.totalCents} cents)"
-}
+let names = from items
+    where quantity is positive
+    order by price descending
+    take 3
+    select title
+    distinct
 ```
 
----
+Read the clauses in order. A bare field refers to the current record. Each `where` must produce a Boolean. Sorting accepts an Integer, Float or Text field and preserves input order on ties. The default order is ascending. The input stays unchanged.
 
-## 3. Deep Pattern Matching (`match`, `when`, `=>`, `or`, `if`)
+`take` accepts an Integer. A nonpositive limit returns an empty list without running the filters. Without sorting, scanning stops as soon as the limit is reached. Here, removing duplicates comes after taking three rows, so two equal titles can leave fewer than three names. `distinct` keeps the first occurrence of each Text, Boolean or Integer.
 
-`match` supports arbitrarily nested patterns across `Result`, `optional`, `choice`, `record`, `List`, and literals (`Int`, `Float`, `Text`, `Bool`), plus `or`-patterns and `if` guards:
+Use `select Summary { title, price }` to construct a record with just the public fields. End a query with `first` for an optional value, or use `sum price * quantity` for a numeric total. An empty sum is zero. Use a loop for a per-row operation that waits or exits early with an error.
+
+### State numeric rules explicitly
+
+`is positive` and `is negative` both exclude zero. `is between 0 and 100` includes both ends. `clamp reading between -100 and 100` limits a value to the interval. Use a lower bound no greater than the upper bound.
+
+`round raw * 100.0 to nearest` rounds the entire product and returns a Float. For money in whole cents, use `cents plus 21 percent rounded to nearest` or `cents minus discount percent rounded to nearest`. Both operands are Integers. Clarity rounds the final amount once. Ties go toward positive infinity, so 5 plus 10 percent gives 6 and −5 plus 10 percent gives −5. Check the allowed rate explicitly with `require`.
+
+## 2. Handle missing values and errors
+
+```clarity
+let title = items[0]?.title or default "Unknown"
+let amount = subtotal(items) or fail
+```
+
+- List and map reads return optional values. A missing key or index produces `none`. Use `?.` to read a field of an optional record. If the field is already optional, the result stays one level deep.
+- Use `if customer exists { ... }` to narrow an immutable binding or `let customer = findCustomer(id) or return "Unknown"` to exit early. A missing value cannot be read as a record.
+- Declare both outputs with `returns Receipt or error CheckoutError`. Use `return receipt` for success and `fail with declined` for a declared error case. The expected choice supplies the case name. Qualify it with the choice type when a local has the same name.
+- `or fail` propagates a matching error. `or fail using describeError` maps it. `or fail with problem` supplies an error. `if result fails with reason { ... }` exposes the error to the failure branch. An exiting branch leaves the immutable result narrowed to its successful value.
+- Use `parseInteger(text)`, `parseFloat(text)`, `divide(a, b)`, `allOk(results)`, `keysOf(counts)`, `size of items` and `join names with ", "`.
+
+### Cleanup and concurrent work
+
+Run [checkout.clarity](../examples/plain-english/checkout.clarity) to see success, decline, invalid input and a deadline.
+
+```clarity
+let reservation = reserveStock(order) or fail
+always releaseStock(reservation)
+let payment = await chargeCard(order.cents) or fail
+```
+
+Place `always` in the outer function body. It captures the arguments when execution reaches that line. Cleanup calls run once in reverse order when the function exits, including an early return or propagated error. Use a direct Clarity function returning Nothing. Async cleanup requires an async caller. Handle any cleanup errors inside the cleanup function.
+
+```clarity
+let status = checkStatus("sample")
+    retry up to 3 times
+    wait 2 seconds between attempts
+    timeout after 10 seconds
+```
+
+Only declare a `retryable async function` when repeating the same arguments is safe. The compiler checks this declaration and the fallible signature. The author is responsible for making the operation idempotent. Arguments are evaluated once. Three retries allow four attempts. Successful calls stop immediately. Durations use whole seconds or milliseconds.
+
+The deadline covers all attempts and waits. A zero deadline prevents the first call. The caller waits for an in-flight call to finish cleanup and discards a late result. A blocked host call can delay return past the deadline. Set a transport deadline too when calling external services. The error type must be Text (the value is `"timeout"`) or a choice with a unit case named `timeout`.
+
+```clarity
+let customer, orders = together {
+    findCustomer(id)
+    findOrders(id)
+}
+
+let receipts = for each order in orders
+    run up to 3 at once
+    collect checkout(order)
+```
+
+Use direct async calls that produce values. `together` waits for every call and binds each result in source order. The collection form runs batches up to the positive integer limit and returns results in input order. Each failed call keeps its own typed error. TypeScript uses promises, Go uses goroutines and Rust uses scoped threads. Concurrent side effects can occur in any order.
+
+## 3. Deep Pattern Matching (`check`, `when`, `=>`, `or`, `if`)
+
+`check` supports arbitrarily nested patterns across `Result`, `optional`, `choice`, `record`, `List`, and literals (`Integer`, `Float`, `Text`, `Boolean`), plus `or`-patterns and `if` guards:
 
 ```clarity
 // Flat nested Result + Choice matching
-match lookupOrderText(orderId) {
-    when ok(body) => return ask ctx to text(body, 200)
-    when error(invalidId(raw)) => return ask ctx to text("Invalid order id: {raw}", 400)
-    when error(notFound(id)) => return ask ctx to text("Order {id} not found", 404)
+check lookupOrderText(orderId) {
+    when ok(body) => return ctx.text(body, 200)
+    when error(invalidId(raw)) => return ctx.text("Invalid order id: {raw}", 400)
+    when error(notFound(id)) => return ctx.text("Order {id} not found", 404)
 }
 
 // Or-patterns + `if` guards (Maranget exhaustiveness requires unguarded coverage)
-match discount {
-    when none or percentage(0) or fixed(0) => succeed amount
+check discount {
+    when none or percentage(0) or fixed(0) => return amount
     when percentage(percent) if percent < 0 or percent > 100 => {
-        fail BillingError.invalidDiscount("Percentage must be between 0 and 100")
+        fail with BillingError.invalidDiscount("Percentage must be between 0 and 100")
     }
     when percentage(percent) => {
-        saved = (amount * percent) / 100
-        succeed amount - saved
+        let saved = (amount * percent) / 100
+        return amount - saved
     }
     when fixed(cents) if cents < 0 => {
-        fail BillingError.invalidDiscount("Fixed discount cannot be negative")
+        fail with BillingError.invalidDiscount("Fixed discount cannot be negative")
     }
-    when fixed(cents) if cents > amount => succeed 0
-    when fixed(cents) => succeed amount - cents
+    when fixed(cents) if cents > amount => return 0
+    when fixed(cents) => return amount - cents
 }
 
 // Deep Record + List destructuring (`[]` + `[first, then rest]` is exhaustive)
-match items {
+check items {
     when [] => print("No items")
     when [LineItem { title, quantity: 1 }] => print("Single: {title}")
     when [first, then rest] => print("Head: {first.title}, +{rest.length} more")
@@ -155,59 +136,60 @@ match items {
 ```
 
 - Omit payload bindings when unused (`when invalidId => return 400`, `when ok => print("done")`).
-- Use `else => ...` for a catch-all arm.
-- Value-binding match: `firstTitle = match first of (items) { when some(LineItem { title }) => title, when none => "Unknown" }`.
-- Missing nested cases report **`E310`** with the concrete missing witness; dead arms report **`E311`**.
+- Use `otherwise => ...` for a catch-all arm.
+- In `when errorResponse(status, error)`, a Text field binds the name `error`. For a field of type `T or error E`, the pattern `error` matches only failures.
+- For a single optional field, use `let firstTitle = items[0]?.title or default "Unknown"`.
+- **`E310`** shows a case you missed. **`E311`** identifies a branch that can never run.
 
 ---
 
 ## 4. Classes, Receiver Calls, Callbacks & Dependency Injection
 
 - Use `marked with Decorator(...)` on classes, `needs field: Type using Decorator(...)` for injected dependencies, `handling Decorator(...)` on methods, and `param: Type from Decorator(...)` on parameters.
-- Call methods with `ask <receiver> to <method> [then <method>...]` or `tell <receiver> to <method> [then <method>...]`.
+- Use dot calls for methods and chained calls.
 - Attach trailing callback blocks with `with (p1, p2) { ... }` or zero-arg `do { ... }`:
 
 ```clarity
-tell app to get("/orders/:id") with (req, response) {
-    orderId: Text = req.params.id
-    match lookupOrderText(orderId) {
-        when ok(body) => tell response to status(200) then send(body)
+app.get("/orders/:id") with (req, response) {
+    let orderId: Text = req.params.id
+    check lookupOrderText(orderId) {
+        when ok(body) => response.status(200).send(body)
         when error(err) => {
-            tell response to status(statusForError(err)) then send(messageForError(err))
+            response.status(statusForError(err)).send(messageForError(err))
         }
     }
 }
 
-tell app to listen(port) do {
+app.listen(port) do {
     print("Express server listening on http://127.0.0.1:{port}")
 }
 ```
 
 ---
 
-## 5. Lazy Async Streams (`stream fn`, `emit`, `await for`)
+## 5. Lazy Async Streams (`stream function`, `emit`, `await for`)
 
-`stream fn` creates a **cold, pull-for-pull lazy** async stream (`Stream<T>`) across TypeScript (`async function*`), Go (`clarityrt.Stream[T]`), and Rust (`clarity_runtime::Stream<T>`, zero deps, `#![forbid(unsafe_code)]`). Producer code never executes before the first pull or after an early `break`.
+`stream function` creates a **cold, pull-for-pull lazy** async stream (`Stream<T>`) across TypeScript (`async function*`), Go (`clarityrt.Stream[T]`), and Rust (`clarity_runtime::Stream<T>`, zero deps, `#![forbid(unsafe_code)]`). Producer code never executes before the first pull or after an early `break`.
 
 ```clarity
-async fn formatLabel(tag: Text, num: Int) -> Text {
+async function formatLabel(tag: Text, num: Integer) returns Text {
     return "{tag}#{num}"
 }
 
-stream fn orderSteps(orderId: Int) -> Text {
-    header = await formatLabel("order", orderId)
+stream function orderSteps(orderId: Integer) emitting Text {
+    let header = await formatLabel("order", orderId)
     emit "{header}:received"
     emit "{header}:shipped"
 }
 
-async fn main() {
+async function main() {
     await for step in orderSteps(42) {
         print(step)
     }
 }
 ```
 
-Static checks: `E319` (`await` / `await for` outside `async fn` / `stream fn`), `E320` (`emit` outside `stream fn` or inside a lambda), `E321` (`return <value>` or `or return` inside `stream fn`), `E317` (`Stream<T>` is single-use and cannot be iterated twice).
+Static checks: `E319` (`await` / `await for` outside `async function` / `stream function`), `E320` (`emit` outside `stream function` or inside a lambda), `E321` (`return <value>` or `or return` inside `stream function`), `E317` (`Stream<T>` is single-use and cannot be iterated twice).
 
 ---
 
@@ -226,20 +208,20 @@ from rust "tiny_http" as tinyHttp
 For cross-target libraries, declare matching typed bindings and branch inline with `for target`:
 ```clarity
 from rust "std" {
-    method stripPrefix(borrowed prefix: Text) from (borrowed self: Text) -> Text? as "strip_prefix"
+    method stripPrefix(borrowed prefix: Text) from (borrowed self: Text) returns optional Text as "strip_prefix"
 }
 
-fn extractHost(raw: Text) -> Text ! Text {
-    url = parseUrl(raw) or fail
+function extractHost(raw: Text) returns Text or error Text {
+    let url = parseUrl(raw) or fail
     for target {
         on typescript, go {
-            host = hostname(url)
-            if host is empty { fail "URL has no host" }
-            succeed host
+            let host = hostname(url)
+            if host is empty { fail with "URL has no host" }
+            return host
         }
         on rust {
-            host = hostText(url) or fail with "URL has no host"
-            succeed host
+            let host = hostText(url) or fail with "URL has no host"
+            return host
         }
     }
 }
@@ -252,19 +234,19 @@ fn extractHost(raw: Text) -> Text ! Text {
 | Code | Meaning |
 |---|---|
 | `E101` / `E110` | Lexer / parser transfer diagnostics (guides `===`, `&&`, `||`, `!`, `??`, `?`, `let` to Clarity syntax) |
-| `E302` | Invalid Map key type (only `Text`, `Int`, `Bool`) |
-| `E305` | Mutating an immutable binding (declare with `var` and update via `=`, `+=`, `-=`, `*=`, `/=`, `append`, `remove`, `map[k] = v`) |
+| `E302` | Invalid Map key type (only `Text`, `Integer`, `Boolean`) |
+| `E305` | Mutating an immutable binding (declare with `variable` and update via `=`, `+=`, `-=`, `*=`, `/=`, `append`, `remove`, `map[k] = v`) |
 | `E307` | Mismatched mixfix call phrase or invalid/duplicate/missing named argument |
 | `E309` | Invalid pattern or inconsistent bindings across `or`-pattern branches |
-| `E310` | Non-exhaustive `match` (prints the exact missing nested witness) |
-| `E311` | Unreachable `match` arm (already covered by earlier unguarded arms) |
+| `E310` | Non-exhaustive `check` (prints the exact missing nested witness) |
+| `E311` | Unreachable `check` arm (already covered by earlier unguarded arms) |
 | `E312` | Missing `return` on a code path |
-| `E313` | `or fail` used outside a function returning `T ! E` or stream emitting `T ! E` |
-| `E316` | Mutating a captured outer `var` inside a lambda |
+| `E313` | `or fail` used outside a function returning `T or error E` or stream emitting `T or error E` |
+| `E316` | Mutating a captured outer `variable` inside a lambda |
 | `E317` | Reusing a moved single-use external handle or `Stream<T>` |
 | `E318` | Mutating a `List` or `Map` while iterating over it |
-| `E319` | `await` / `await for` outside `async fn` / `stream fn` |
-| `E320` / `E321` | `emit` outside `stream fn`, or returning a value inside `stream fn` |
+| `E319` | `await` / `await for` outside `async function` / `stream function` |
+| `E320` / `E321` | `emit` outside `stream function`, or returning a value inside `stream function` |
 | `E401` / `E402` | Missing target binding / conflicting cross-target binding signature |
 | `E501` | Host type-checker error (`tsc`, `go build`/`go vet`, `cargo check`) mapped back to `.clarity` line |
 
@@ -280,7 +262,7 @@ clarity migrate <path> [--from ts|go|rust|auto] [--out <dir>] [--entry <file>] [
 
 - **Auto-detection (`--from auto`)**: detects TypeScript (`package.json`/`tsconfig.json`), Go (`go.mod`), or Rust (`Cargo.toml`) from manifests or file counts.
 - **Manifest preservation**: extracts project name, version, module/crate/package names, and dependencies from `package.json`, `go.mod`, and `Cargo.toml` into `clarity.toml`.
-- **Idiomatic translation**: converts `camelCase`/`PascalCase`/`snake_case` names to single-token Clarity identifiers (avoiding keyword collisions), interfaces/structs to `record`, discriminated unions/enums to `choice`, `(T, error)` / `Result<T, E>` to `T ! E`, `if err != nil` / `?` to `or fail`, `switch`/`match` to compact `match` arms, and loops/mutations to Balanced Clarity v2.
+- **Idiomatic translation**: converts `camelCase`/`PascalCase`/`snake_case` names to single-token Clarity identifiers (avoiding keyword collisions), interfaces/structs to `record`, discriminated unions/enums to `choice`, `(T, error)` / `Result<T, E>` to `T or error E`, `if err != nil` / `?` to `or fail`, `switch`/`check` to compact `check` arms, and assignments to `let`, `variable` or `set`.
 - **Safe review workflow**: unsupported constructs are preserved as `// TODO(clarity-migrate): ...` comments and listed in `MIGRATION_REPORT.md` (`--report`). Pass `--verify` to run Clarity's static checker on the migrated output immediately.
 
 ---
@@ -307,5 +289,7 @@ clarity diff old.rs new.rs
 git difftool -y -x 'clarity diff'
 ```
 
-- **Semantic Clarity diffs**: `--diff` translates both `before` and `after` versions of every changed `.ts`, `.go`, and `.rs` file into Clarity and produces a unified diff of the Clarity view, filtering out comment/formatting-only noise.
+- `clarity diff` reads native Clarity and translates TypeScript, Go and Rust. It shows one context line by default. Change it with `--context 3`. Use `--full` for uncollapsed changes and original source.
+- For a single recognized integer comparison, the compact view shows outcomes around the boundary. They describe the comparison alone. Native changes to percentage rates, row limits and concurrency limits also get concrete summaries.
+- If the translations are identical, an edit involves TypeScript null or undefined, or translation warnings make the change uncertain, inspect the original lines. Translation is heuristic. The original source remains authoritative.
 - **Output formats**: `text` (auto-colored in terminals, `--no-color` to disable), `markdown` (GitHub PR comment ready), and self-contained `html` (`--out <file>`).

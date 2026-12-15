@@ -1,0 +1,34 @@
+{
+  "name": "@clarity/node",
+  "version": "0.1.0",
+  "description": "Node.js register hooks and CLI runner for executing .clarity files directly without manual transpiling (similar to tsx)",
+  "type": "module",
+  "main": "./register.cjs",
+  "exports": {
+    ".": {
+      "import": "./register.mjs",
+      "require": "./register.cjs"
+    },
+    "./register": {
+      "import": "./register.mjs",
+      "require": "./register.cjs"
+    },
+    "./loader": "./loader.mjs",
+    "./api": "./core.mjs"
+  },
+  "bin": {
+    "clarity-node": "./bin/clarity-node.mjs"
+  },
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "keywords": [
+    "clarity",
+    "node",
+    "register",
+    "loader",
+    "tsx",
+    "esm",
+    "typescript"
+  ]
+}

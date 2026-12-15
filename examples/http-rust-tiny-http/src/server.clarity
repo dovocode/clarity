@@ -1,38 +1,38 @@
 from "./orders" use { lookupOrderText, statusForError, messageForError }
 
 from rust "std" {
-    method stripPrefix(borrowed prefix: Text) from (borrowed self: Text) -> Text? as "strip_prefix"
+    method stripPrefix(borrowed prefix: Text) from (borrowed self: Text) returns optional Text as "strip_prefix"
 }
 
 from rust "tiny_http" as tinyHttp
 
-pub record HttpReply {
-    status: Int
+public record HttpReply {
+    status: Integer
     body: Text
 }
 
-pub fn routeUrl(url: Text) -> HttpReply {
+public function routeUrl(url: Text) returns HttpReply {
     if url == "/health" {
         return HttpReply { status: 200, body: "ok" }
     }
-    rawId = stripPrefix("/orders/") from (url) or return HttpReply { status: 404, body: "Not found" }
-    match lookupOrderText(rawId) {
+    let rawId = stripPrefix("/orders/") from (url) or return HttpReply { status: 404, body: "Not found" }
+    check lookupOrderText(rawId) {
         when ok(body) => return HttpReply { status: 200, body }
         when error(err) => return HttpReply { status: statusForError(err), body: messageForError(err) }
     }
 }
 
-pub fn serveRequests(addr: Text) limit(maxRequests: Int) -> Int ! Text {
-    server = ask tinyHttp.Server to http(addr) or fail
-    print("LISTENING http://{ask server to server_addr()}")
+public function serveRequests(addr: Text) limit(maxRequests: Integer) returns Integer or error Text {
+    let server = tinyHttp.Server.http(addr) or fail
+    print("LISTENING http://{server.server_addr()}")
 
-    var handled = 0
+    variable handled = 0
     while maxRequests == 0 or handled < maxRequests {
-        req = ask server to recv() or fail
-        reply = routeUrl(ask req to url())
-        resp = ask tinyHttp.Response to from_string(reply.body) then with_status_code(reply.status as "u16")
-        ignore ask req to respond(resp) or fail
-        handled += 1
+        let req = server.recv() or fail
+        let reply = routeUrl(req.url())
+        let resp = tinyHttp.Response.from_string(reply.body).with_status_code(reply.status as "u16")
+        ignore req.respond(resp) or fail
+        increase handled by 1
     }
-    succeed handled
+    return handled
 }

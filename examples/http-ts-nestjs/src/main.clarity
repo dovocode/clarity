@@ -1,5 +1,5 @@
 from "./server" use { startServer }
 
-async fn main() {
+async function main() {
     await startServer(3002)
 }

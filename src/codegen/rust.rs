@@ -9,6 +9,59 @@ use crate::codegen::{
 use crate::diagnostics::Span;
 use crate::types::*;
 
+#[derive(Debug, Clone)]
+pub struct InPlaceRustModule {
+    pub mod_ident: String,
+    pub source_path: PathBuf,
+    pub content: String,
+}
+
+pub fn runtime_rs_source() -> &'static str {
+    RUNTIME_RS
+}
+
+/// Emits every Clarity module in `program` as a crate submodule suitable for inclusion via
+/// `clarity-build` (`build.rs` + `$OUT_DIR`), plus any local native `.rs` root modules.
+pub fn generate_in_place_modules(
+    program: &CheckedProgram,
+    skip_main: bool,
+) -> (Vec<InPlaceRustModule>, Vec<(String, PathBuf)>) {
+    let local_rust_sigs = collect_local_rust_fn_sigs(&program.local_native_files);
+    let mut modules = Vec::with_capacity(program.modules.len());
+    for (idx, module) in program.modules.iter().enumerate() {
+        let is_entry = idx == program.entry_module_index;
+        let mut emitter = RustModuleEmitter {
+            program,
+            module,
+            is_entry,
+            in_place: true,
+            skip_main,
+            local_rust_sigs: &local_rust_sigs,
+            use_counts: HashMap::new(),
+            loop_depth: 0,
+            tmp_counter: 0,
+            let_match_slot: None,
+            out: String::new(),
+            line_spans: BTreeMap::new(),
+        };
+        emitter.emit_module();
+        modules.push(InPlaceRustModule {
+            mod_ident: rs_ident(&module.name),
+            source_path: module.source_path.clone(),
+            content: emitter.out,
+        });
+    }
+    let mut native_mods = Vec::new();
+    for native in &program.local_native_files {
+        if native.target == Target::Rust
+            && let Some(mod_ident) = &native.rust_root_mod
+        {
+            native_mods.push((mod_ident.clone(), native.source_path.clone()));
+        }
+    }
+    (modules, native_mods)
+}
+
 pub fn generate(program: &CheckedProgram) -> GeneratedProject {
     let mut files = Vec::new();
     files.push(GeneratedFile::plain(
@@ -19,6 +72,28 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
         PathBuf::from("src/clarity_runtime.rs"),
         RUNTIME_RS.to_string(),
     ));
+    if program.has_wasm_modules() {
+        files.push(GeneratedFile::plain(
+            PathBuf::from("src/clarity_wasm.rs"),
+            crate::wasm_bridge::runtime_rs_wasm_source().to_string(),
+        ));
+    }
+    if program.has_native_bridges() {
+        files.push(GeneratedFile::plain(
+            PathBuf::from("src/clarity_native_bridge.rs"),
+            crate::native_bridge::runtime_rs_native_bridge_source().to_string(),
+        ));
+    }
+
+    let local_rust_sigs = collect_local_rust_fn_sigs(&program.local_native_files);
+    for native in &program.local_native_files {
+        if native.target == Target::Rust {
+            files.push(GeneratedFile::plain(
+                native.staged_path.clone(),
+                native.content.clone(),
+            ));
+        }
+    }
 
     for (idx, module) in program.modules.iter().enumerate() {
         let is_entry = idx == program.entry_module_index;
@@ -33,6 +108,9 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             program,
             module,
             is_entry,
+            in_place: false,
+            skip_main: false,
+            local_rust_sigs: &local_rust_sigs,
             use_counts: HashMap::new(),
             loop_depth: 0,
             tmp_counter: 0,
@@ -56,12 +134,20 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
 
 fn emit_cargo_toml(program: &CheckedProgram) -> String {
     let mut deps: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    if program.has_wasm_modules() {
+        deps.entry("wasmi".to_string())
+            .or_insert_with(|| ("2".to_string(), Vec::new()));
+        deps.entry("serde".to_string())
+            .or_insert_with(|| ("1".to_string(), vec!["derive".to_string()]));
+        deps.entry("serde_json".to_string())
+            .or_insert_with(|| ("1".to_string(), Vec::new()));
+    }
     for (name, spec) in &program.config.rust_dependencies {
         deps.insert(name.clone(), (spec.version.clone(), spec.features.clone()));
     }
     for module in &program.modules {
         for pkg in &module.external_packages {
-            if pkg.target == Target::Rust && pkg.package != "std" {
+            if pkg.target == Target::Rust && !pkg.is_local_native && pkg.package != "std" {
                 if let Some(ver) = &pkg.version {
                     let entry = deps
                         .entry(pkg.package.clone())
@@ -256,6 +342,9 @@ struct RustModuleEmitter<'a> {
     program: &'a CheckedProgram,
     module: &'a CheckedModule,
     is_entry: bool,
+    in_place: bool,
+    skip_main: bool,
+    local_rust_sigs: &'a HashMap<(String, String), LocalRustFnSig>,
     /// Remaining read count per local variable in the current function for last-use move optimization.
     use_counts: HashMap<String, usize>,
     loop_depth: usize,
@@ -308,15 +397,43 @@ impl<'a> RustModuleEmitter<'a> {
     }
 
     fn emit_module(&mut self) {
-        if self.is_entry {
+        if let Some(canonical) = &self.module.node_builtin {
+            self.out
+                .push_str(&crate::node_compat::emit_rs_node_builtin(canonical));
+            return;
+        }
+        if let Some(wasm) = &self.module.wasm_artifact {
+            self.out
+                .push_str(&crate::wasm_bridge::emit_rs_wasm_module(wasm));
+            return;
+        }
+        if let Some(native) = &self.module.native_bridge {
+            self.out
+                .push_str(&crate::native_bridge::emit_rs_native_bridge_module(native));
+            return;
+        }
+        if self.is_entry && !self.in_place {
             self.out.push_str("#![forbid(unsafe_code)]\n");
             self.out.push_str(
                 "#![allow(unused_variables, unused_parens, dead_code, unused_imports, unused_mut, non_camel_case_types, clippy::all)]\n\n",
             );
             self.out.push_str("pub mod clarity_runtime;\n");
+            if self.program.has_wasm_modules() {
+                self.out.push_str("pub mod clarity_wasm;\n");
+            }
+            if self.program.has_native_bridges() {
+                self.out.push_str("pub mod clarity_native_bridge;\n");
+            }
             for (idx, m) in self.program.modules.iter().enumerate() {
                 if idx != self.program.entry_module_index {
                     self.out.push_str(&format!("pub mod {};\n", rs_ident(&m.name)));
+                }
+            }
+            for native in &self.program.local_native_files {
+                if native.target == Target::Rust
+                    && let Some(mod_ident) = &native.rust_root_mod
+                {
+                    self.out.push_str(&format!("pub mod {};\n", mod_ident));
                 }
             }
             self.out.push('\n');
@@ -414,9 +531,12 @@ impl<'a> RustModuleEmitter<'a> {
 
         // Functions
         for func in &self.module.functions {
+            if self.skip_main && func.name == "main" {
+                continue;
+            }
             self.out.push('\n');
             self.mark_span(func.span);
-            let vis = if func.public && !(self.is_entry && func.name == "main") {
+            let vis = if func.public && !(self.is_entry && !self.in_place && func.name == "main") {
                 "pub "
             } else {
                 ""
@@ -500,7 +620,14 @@ impl<'a> RustModuleEmitter<'a> {
 
             let raw_call = match binding.kind {
                 ExternalCallableKind::Function | ExternalCallableKind::Constructor => {
-                    format!("{}({})", binding.target_symbol, arg_names.join(", "))
+                    let sym = if binding.package.starts_with("crate::")
+                        && !binding.target_symbol.contains("::")
+                    {
+                        format!("{}::{}", binding.package, binding.target_symbol)
+                    } else {
+                        binding.target_symbol.clone()
+                    };
+                    format!("{}({})", sym, arg_names.join(", "))
                 }
                 ExternalCallableKind::Method => {
                     let idx = binding.self_param_index.min(arg_names.len().saturating_sub(1));
@@ -589,7 +716,13 @@ impl<'a> RustModuleEmitter<'a> {
                     .program
                     .external_type_def(*module_id, name)
                     .and_then(|d| d.target_types.get(&Target::Rust))
-                    .map(|spec| spec.target_type.clone())
+                    .map(|spec| {
+                        if spec.package.starts_with("crate::") && !spec.target_type.contains("::") {
+                            format!("{}::{}", spec.package, spec.target_type)
+                        } else {
+                            spec.target_type.clone()
+                        }
+                    })
                     .unwrap_or_else(|| rs_ident(name));
                 if type_args.is_empty() {
                     base
@@ -623,6 +756,36 @@ impl<'a> RustModuleEmitter<'a> {
             let m = &self.program.modules[module_id];
             format!("crate::{}::{}", rs_ident(&m.name), rs_ident(name))
         }
+    }
+
+    // Capture arguments once, in source order, before registering cleanup or starting tasks.
+    fn prepare_task(
+        &mut self,
+        call: &CheckedExpr,
+        prelude: &mut Vec<String>,
+        repeat: bool,
+    ) -> String {
+        let CheckedExprKind::Call {
+            callee: CallTarget::ModuleFunc { module_id, name },
+            args,
+        } = &call.kind
+        else {
+            unreachable!()
+        };
+        let mut values = vec![];
+        for a in args {
+            let tmp = self.fresh_tmp("arg");
+            let value = self.emit_expr(a);
+
+            prelude.push(format!("let {tmp} = {value};"));
+            values.push(if repeat {
+                format!("{tmp}.clone()")
+            } else {
+                tmp
+            });
+        }
+        let function = self.qualified_func_path(*module_id, name);
+        format!("{function}({})", values.join(", "))
     }
 
     fn emit_stmts(&mut self, stmts: &[CheckedStmt], indent: usize) {
@@ -928,6 +1091,34 @@ impl<'a> RustModuleEmitter<'a> {
             CheckedStmtKind::Skip => {
                 self.out.push_str(&format!("{}continue;\n", pad));
             }
+            CheckedStmtKind::Always(call) => {
+                let mut prelude = vec![];
+                let action = self.prepare_task(call, &mut prelude, false);
+                let guard = self.fresh_tmp("cleanup");
+                self.out.push_str(&format!("{pad}{} let {guard} = {{ struct Cleanup<F:FnOnce()>(Option<F>); impl<F:FnOnce()> Drop for Cleanup<F> {{ fn drop(&mut self) {{ if let Some(cleanup)=self.0.take() {{cleanup()}} }} }} Cleanup(Some(move || {{ {action}; }})) }};\n",prelude.join(" ")));
+            }
+            CheckedStmtKind::Together(tasks) => {
+                let mut pre = vec![];
+                let mut workers = vec![];
+                let mut names = vec![];
+                let mut values = vec![];
+                for (n, c) in tasks {
+                    let action = self.prepare_task(c, &mut pre, false);
+                    let handle = self.fresh_tmp("job");
+                    names.push(rs_ident(n));
+                    workers.push(format!("let {handle}=__scope.spawn(move || {action});"));
+                    values.push(format!(
+                        "{handle}.join().unwrap_or_else(|e| std::panic::resume_unwind(e))"
+                    ));
+                }
+                self.out.push_str(&format!(
+                    "{pad}{} let ({})=std::thread::scope(|__scope| {{ {} ({}) }});\n",
+                    pre.join(" "),
+                    names.join(", "),
+                    workers.join(" "),
+                    values.join(", ")
+                ));
+            }
             CheckedStmtKind::Discard(e) => {
                 let val = self.emit_expr(e);
                 self.out.push_str(&format!("{}let _ = {};\n", pad, val));
@@ -1217,6 +1408,9 @@ impl<'a> RustModuleEmitter<'a> {
             }
             CheckedExprKind::LocalVar(name) => {
                 let r = rs_ident(name);
+                if name == crate::ast::QUERY_ROW {
+                    return r;
+                }
                 let remaining = self
                     .use_counts
                     .get_mut(name)
@@ -1266,7 +1460,11 @@ impl<'a> RustModuleEmitter<'a> {
                 is_namespace,
                 ..
             } => {
-                let crate_ident = package.replace('-', "_");
+                let crate_ident = if package.starts_with("crate::") {
+                    package.clone()
+                } else {
+                    package.replace('-', "_")
+                };
                 if *is_namespace {
                     crate_ident
                 } else {
@@ -1288,9 +1486,24 @@ impl<'a> RustModuleEmitter<'a> {
             }
             CheckedExprKind::HostCall { callee, args, .. } => {
                 let c = self.emit_expr(callee);
-                let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                let local_sig = resolve_local_rust_callee_sig(callee, self.local_rust_sigs);
+                let ra: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let rendered = self.emit_expr(a);
+                        if let Some(sig) = local_sig
+                            && let Some(param_ty) = sig.param_types.get(i)
+                        {
+                            adapt_rust_local_arg(&rendered, &a.ty, param_ty)
+                        } else {
+                            rendered
+                        }
+                    })
+                    .collect();
                 let call = format!("{}({})", c, ra.join(", "));
-                if expr.ty == Type::Text {
+                let returns_borrowed_str = local_sig.is_some_and(|s| s.returns_borrowed_str);
+                if expr.ty == Type::Text || returns_borrowed_str {
                     format!("ClarityIntoText::into_clarity_text({})", call)
                 } else if matches!(&expr.ty, Type::Optional(inner) if **inner == Type::Text) {
                     format!("({}).map(ClarityIntoText::into_clarity_text)", call)
@@ -1633,6 +1846,221 @@ impl<'a> RustModuleEmitter<'a> {
                 let k = self.emit_expr(key);
                 format!("crate::clarity_runtime::value_at(&({}), &({}))", m, k)
             }
+            CheckedExprKind::Between {
+                value,
+                low,
+                high,
+                negated,
+            } => {
+                let v = self.emit_expr(value);
+                let l = self.emit_expr(low);
+                let h = self.emit_expr(high);
+                if *negated {
+                    format!("({{ let __b = {}; (__b < ({})) || (__b > ({})) }})", v, l, h)
+                } else {
+                    format!("({{ let __b = {}; (__b >= ({})) && (__b <= ({})) }})", v, l, h)
+                }
+            }
+            CheckedExprKind::Retry { call, policy } => {
+                let mut pre = vec![];
+                let action = self.prepare_task(call, &mut pre, policy.retries > 0);
+                let args = pre.join(" ");
+                let start=policy.timeout.as_ref().map(|(n,_)|format!("let __end=std::time::Instant::now()+std::time::Duration::from_millis({n});")).unwrap_or_default();
+                let deadline = policy
+                    .timeout
+                    .as_ref()
+                    .map(|(_, failure)| {
+                        format!(
+                            "if std::time::Instant::now() >= __end {{break 'attempts {}}}",
+                            self.emit_expr(failure)
+                        )
+                    })
+                    .unwrap_or_default();
+                if policy.retries == 0 {
+                    return format!(
+                        "({{ {args} {start} 'attempts: {{ {deadline} let __result={action}; {deadline} __result }} }})"
+                    );
+                }
+                let delay = format!("std::time::Duration::from_millis({})", policy.wait_ms);
+                let wait = match (policy.wait_ms, &policy.timeout) {
+                    (0, _) => String::new(),
+                    (_, Some(_)) => format!(
+                        "std::thread::sleep({delay}.min(__end.saturating_duration_since(std::time::Instant::now())));"
+                    ),
+                    _ => format!("std::thread::sleep({delay});"),
+                };
+                let retries = policy.retries;
+                format!(
+                    "({{
+                    {args} {start}
+                    let mut __attempt=0;
+                    'attempts: loop {{
+                        {deadline}
+                        let __result={action};
+                        {deadline}
+                        if __result.is_ok() || __attempt >= {retries} {{break __result}}
+                        __attempt+=1;
+                        {wait}
+                    }}
+                }})"
+                )
+            }
+            CheckedExprKind::Batch {
+                list,
+                item,
+                call,
+                limit,
+            } => {
+                let source = self.emit_expr(list);
+                let v = rs_ident(item);
+                self.loop_depth += 1;
+                let mut pre = vec![];
+                let action = self.prepare_task(call, &mut pre, false);
+                self.loop_depth -= 1;
+                let args = pre.join(" ");
+                format!("({{
+                    let mut __out=Vec::new();
+                    for __chunk in ({source}).chunks({limit}) {{
+                        std::thread::scope(|__scope| {{
+                            let mut __jobs=Vec::new();
+                            for {v} in __chunk.iter().cloned() {{
+                                {args}
+                                __jobs.push(__scope.spawn(move || {action}));
+                            }}
+                            for __job in __jobs {{
+                                __out.push(__job.join().unwrap_or_else(|e|std::panic::resume_unwind(e)));
+                            }}
+                        }});
+                    }}
+                    __out
+                }})")
+            }
+            CheckedExprKind::Rows {
+                list,
+                filters,
+                order,
+                take,
+            } => {
+                let src = self.emit_expr(list);
+                let limit = take
+                    .as_ref()
+                    .map(|t| format!("({}).max(0) as usize", self.emit_expr(t)))
+                    .unwrap_or_else(|| "usize::MAX".into());
+                let v = rs_ident(crate::ast::QUERY_ROW);
+                let mut iter = format!("({src}).into_iter()");
+                self.loop_depth += 1;
+                for f in filters {
+                    iter.push_str(&format!(
+                        ".filter(|__row| {{ let {v}=__row; {} }})",
+                        self.emit_expr(f)
+                    ));
+                }
+                self.loop_depth -= 1;
+                if let Some((field, desc)) = order {
+                    let k = rs_ident(field);
+                    let (a, b) = if *desc { ("b", "a") } else { ("a", "b") };
+                    format!(
+                        "({{
+                            let __iter = {iter};
+                            let __limit = {limit};
+                            if __limit == 0 {{
+                                Vec::new()
+                            }} else {{
+                                let mut __rows = __iter.collect::<Vec<_>>();
+                                __rows.sort_by(|a,b| {a}.{k}.partial_cmp(&{b}.{k}).unwrap_or(std::cmp::Ordering::Equal));
+                                __rows.truncate(__limit);
+                                __rows
+                            }}
+                        }})"
+                    )
+                } else {
+                    format!("({iter}.take({limit}).collect::<Vec<_>>())")
+                }
+            }
+            CheckedExprKind::Distinct(list) => format!(
+                "({{let mut __seen=std::collections::HashSet::new(); ({}).into_iter().filter(|v| __seen.insert(v.clone())).collect::<Vec<_>>()}})",
+                self.emit_expr(list)
+            ),
+            CheckedExprKind::OptionalField {
+                target,
+                field,
+                flatten,
+            } => {
+                let op = if *flatten { "and_then" } else { "map" };
+                format!(
+                    "({}).{op}(|v| v.{})",
+                    self.emit_expr(target),
+                    rs_ident(field)
+                )
+            }
+            CheckedExprKind::Clamp { value, low, high } => format!(
+                "({}).max({}).min({})",
+                self.emit_expr(value),
+                self.emit_expr(low),
+                self.emit_expr(high)
+            ),
+            CheckedExprKind::Round(value) => format!(
+                "({{let x={}; let base=x.floor(); if x-base>=0.5 {{base+1.0}} else {{base}}}})",
+                self.emit_expr(value)
+            ),
+            CheckedExprKind::Percent {
+                value,
+                rate,
+                subtract,
+            } => {
+                let op = if *subtract { "-" } else { "+" };
+                format!(
+                    "(((({}) as i128 * (100_i128 {op} ({}) as i128) + 50).div_euclid(100)) as i64)",
+                    self.emit_expr(value),
+                    self.emit_expr(rate)
+                )
+            }
+            CheckedExprKind::LastOf(list) => {
+                let l = self.emit_expr(list);
+                format!("(({}).last().cloned())", l)
+            }
+            CheckedExprKind::FilterList {
+                item_var,
+                list,
+                predicate,
+                ..
+            } => {
+                let l = self.emit_expr(list);
+                let v = rs_ident(item_var);
+                self.loop_depth += 1;
+                let p = self.emit_expr(predicate);
+                self.loop_depth -= 1;
+                format!(
+                    "(({}).into_iter().filter(|__item| {{ let {} = __item.clone(); {} }}).collect::<Vec<_>>())",
+                    l, v, p
+                )
+            }
+            CheckedExprKind::MapList {
+                item_var,
+                list,
+                transform,
+                ..
+            } => {
+                let l = self.emit_expr(list);
+                let v = rs_ident(item_var);
+                self.loop_depth += 1;
+                let tr = self.emit_expr(transform);
+                self.loop_depth -= 1;
+                format!(
+                    "(({}).into_iter().map(|{}| {{ {} }}).collect::<Vec<_>>())",
+                    l, v, tr
+                )
+            }
+            CheckedExprKind::SumOf { list, is_float } => {
+                let l = self.emit_expr(list);
+                let rty = if *is_float { "f64" } else { "i64" };
+                format!("(({}).into_iter().sum::<{}>())", l, rty)
+            }
+            CheckedExprKind::JoinText { list, sep } => {
+                let l = self.emit_expr(list);
+                let s = self.emit_expr(sep);
+                format!("(({}).join(&({})))", l, s)
+            }
             CheckedExprKind::IfExpr {
                 condition,
                 then_expr,
@@ -1643,6 +2071,33 @@ impl<'a> RustModuleEmitter<'a> {
                 let e = self.emit_expr(else_expr);
                 format!("(if {} {{ {} }} else {{ {} }})", c, t, e)
             }
+            CheckedExprKind::IfNarrow {
+                subject,
+                binding,
+                is_result,
+                guard,
+                then_expr,
+                else_expr,
+            } => {
+                let s = self.emit_expr(subject);
+                let b = rs_ident(binding);
+                let t = self.emit_expr(then_expr);
+                let e = self.emit_expr(else_expr);
+                let pat = if *is_result {
+                    format!("Ok({})", b)
+                } else {
+                    format!("Some({})", b)
+                };
+                if let Some(g) = guard {
+                    let gs = self.emit_expr(g);
+                    format!(
+                        "(match {} {{ {} if ({}) => {{ {} }}, _ => {{ {} }} }})",
+                        s, pat, gs, t, e
+                    )
+                } else {
+                    format!("(match {} {{ {} => {{ {} }}, _ => {{ {} }} }})", s, pat, t, e)
+                }
+            }
         }
     }
 }
@@ -1652,10 +2107,16 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
         match &stmt.kind {
             CheckedStmtKind::Let { value, .. }
             | CheckedStmtKind::Set { value, .. }
+            | CheckedStmtKind::Always(value)
             | CheckedStmtKind::Discard(value)
             | CheckedStmtKind::Expr(value) => count_var_uses_in_expr(value, counts),
             CheckedStmtKind::LetMatch { match_stmt, .. } => {
                 count_var_uses_in_stmts(std::slice::from_ref(match_stmt.as_ref()), counts);
+            }
+            CheckedStmtKind::Together(tasks) => {
+                for (_, e) in tasks {
+                    count_var_uses_in_expr(e, counts);
+                }
             }
             CheckedStmtKind::LetOrReturn { expr, fallback, .. } => {
                 count_var_uses_in_expr(expr, counts);
@@ -1854,6 +2315,74 @@ fn count_var_uses_in_expr(expr: &CheckedExpr, counts: &mut HashMap<String, usize
             count_var_uses_in_expr(then_expr, counts);
             count_var_uses_in_expr(else_expr, counts);
         }
+
+        CheckedExprKind::Retry { call, .. } => count_var_uses_in_expr(call, counts),
+        CheckedExprKind::Batch { list, call, .. } => {
+            count_var_uses_in_expr(list, counts);
+            count_var_uses_in_expr(call, counts);
+        }
+        CheckedExprKind::Rows {
+            list,
+            filters,
+            take,
+            ..
+        } => {
+            count_var_uses_in_expr(list, counts);
+            for f in filters {
+                count_var_uses_in_expr(f, counts);
+            }
+            if let Some(t) = take {
+                count_var_uses_in_expr(t, counts);
+            }
+        }
+        CheckedExprKind::Distinct(e)
+        | CheckedExprKind::Round(e)
+        | CheckedExprKind::OptionalField { target: e, .. } => count_var_uses_in_expr(e, counts),
+        CheckedExprKind::Percent { value, rate, .. } => {
+            count_var_uses_in_expr(value, counts);
+            count_var_uses_in_expr(rate, counts);
+        }
+        CheckedExprKind::Clamp { value, low, high }
+        | CheckedExprKind::Between {
+            value, low, high, ..
+        } => {
+            count_var_uses_in_expr(value, counts);
+            count_var_uses_in_expr(low, counts);
+            count_var_uses_in_expr(high, counts);
+        }
+        CheckedExprKind::LastOf(list) | CheckedExprKind::SumOf { list, .. } => {
+            count_var_uses_in_expr(list, counts);
+        }
+        CheckedExprKind::FilterList {
+            list, predicate, ..
+        } => {
+            count_var_uses_in_expr(list, counts);
+            count_var_uses_in_expr(predicate, counts);
+        }
+        CheckedExprKind::MapList {
+            list, transform, ..
+        } => {
+            count_var_uses_in_expr(list, counts);
+            count_var_uses_in_expr(transform, counts);
+        }
+        CheckedExprKind::JoinText { list, sep } => {
+            count_var_uses_in_expr(list, counts);
+            count_var_uses_in_expr(sep, counts);
+        }
+        CheckedExprKind::IfNarrow {
+            subject,
+            guard,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            count_var_uses_in_expr(subject, counts);
+            if let Some(g) = guard {
+                count_var_uses_in_expr(g, counts);
+            }
+            count_var_uses_in_expr(then_expr, counts);
+            count_var_uses_in_expr(else_expr, counts);
+        }
         CheckedExprKind::IntLit(_)
         | CheckedExprKind::DecimalLit(_)
         | CheckedExprKind::BoolLit(_)
@@ -1885,6 +2414,9 @@ fn format_rs_type_params(params: &[String]) -> String {
 }
 
 fn rs_ident(name: &str) -> String {
+    if name == crate::ast::QUERY_ROW {
+        return "__query_row".into();
+    }
     let snake = to_snake_case(name);
     match snake.as_str() {
         "self" | "Self" | "super" | "crate" => format!("c_{}", snake),
@@ -1896,4 +2428,268 @@ fn rs_ident(name: &str) -> String {
         | "unsized" | "virtual" | "yield" | "gen" => format!("r#{}", snake),
         _ => snake,
     }
+}
+
+#[derive(Debug, Clone)]
+struct LocalRustFnSig {
+    param_types: Vec<String>,
+    returns_borrowed_str: bool,
+}
+
+fn collect_local_rust_fn_sigs(
+    native_files: &[crate::project::LocalNativeFile],
+) -> HashMap<(String, String), LocalRustFnSig> {
+    let mut out = HashMap::new();
+    for nf in native_files {
+        if nf.target != Target::Rust {
+            continue;
+        }
+        let Some(mod_ident) = &nf.rust_root_mod else {
+            continue;
+        };
+        let pkg_key = format!("crate::{}", mod_ident);
+        parse_top_level_rust_pub_fns(&nf.content, &pkg_key, &mut out);
+    }
+    out
+}
+
+fn parse_top_level_rust_pub_fns(
+    source: &str,
+    pkg_key: &str,
+    out: &mut HashMap<(String, String), LocalRustFnSig>,
+) {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+            && source[i..].starts_with("pub")
+            && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                let mut d = 1usize;
+                j += 1;
+                while j < bytes.len() && d > 0 {
+                    if bytes[j] == b'(' {
+                        d += 1;
+                    } else if bytes[j] == b')' {
+                        d -= 1;
+                    }
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if source[j..].starts_with("async")
+                && bytes.get(j + 5).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                j += 5;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if source[j..].starts_with("fn")
+                && bytes.get(j + 2).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                j += 2;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let name_start = j;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let fn_name = &source[name_start..j];
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'<') {
+                    let mut ad = 1usize;
+                    j += 1;
+                    while j < bytes.len() && ad > 0 {
+                        if bytes[j] == b'<' {
+                            ad += 1;
+                        } else if bytes[j] == b'>' {
+                            ad -= 1;
+                        }
+                        j += 1;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                }
+                if !fn_name.is_empty() && bytes.get(j) == Some(&b'(') {
+                    let params_start = j + 1;
+                    let mut pd = 1usize;
+                    j += 1;
+                    while j < bytes.len() && pd > 0 {
+                        if bytes[j] == b'(' {
+                            pd += 1;
+                        } else if bytes[j] == b')' {
+                            pd -= 1;
+                        }
+                        j += 1;
+                    }
+                    if pd == 0 {
+                        let params_raw = &source[params_start..j - 1];
+                        let param_types = split_rust_param_types(params_raw);
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let mut returns_borrowed_str = false;
+                        if source[j..].starts_with("->") {
+                            let ret_start = j + 2;
+                            let mut rk = ret_start;
+                            while rk < bytes.len() && bytes[rk] != b'{' && bytes[rk] != b';' {
+                                rk += 1;
+                            }
+                            let ret_ty = source[ret_start..rk].trim();
+                            if ret_ty == "&str"
+                                || (ret_ty.starts_with("&'") && ret_ty.ends_with(" str"))
+                            {
+                                returns_borrowed_str = true;
+                            }
+                        }
+                        out.insert(
+                            (pkg_key.to_string(), fn_name.to_string()),
+                            LocalRustFnSig {
+                                param_types,
+                                returns_borrowed_str,
+                            },
+                        );
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn split_rust_param_types(params_raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in params_raw.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&params_raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < params_raw.len() {
+        parts.push(&params_raw[start..]);
+    }
+    let mut tys = Vec::new();
+    for p in parts {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((_, ty)) = p.split_once(':') {
+            tys.push(ty.trim().to_string());
+        }
+    }
+    tys
+}
+
+fn resolve_local_rust_callee_sig<'a>(
+    callee: &CheckedExpr,
+    sigs: &'a HashMap<(String, String), LocalRustFnSig>,
+) -> Option<&'a LocalRustFnSig> {
+    match &callee.kind {
+        CheckedExprKind::HostSymbol {
+            package,
+            original_name: Some(sym),
+            is_namespace: false,
+            ..
+        } if package.starts_with("crate::") => sigs.get(&(package.clone(), sym.clone())),
+        CheckedExprKind::HostMember {
+            target_expr,
+            member,
+            ..
+        } => {
+            if let CheckedExprKind::HostSymbol {
+                package,
+                is_namespace: true,
+                ..
+            } = &target_expr.kind
+                && package.starts_with("crate::")
+            {
+                sigs.get(&(package.clone(), member.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn adapt_rust_local_arg(rendered: &str, arg_ty: &Type, param_ty: &str) -> String {
+    let pt = param_ty.trim();
+    if pt.starts_with("&mut ") {
+        return format!("&mut ({})", rendered);
+    }
+    if pt.starts_with('&') {
+        return format!("&({})", rendered);
+    }
+    if *arg_ty == Type::Whole
+        && matches!(
+            pt,
+            "i8" | "i16" | "i32" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        )
+    {
+        return format!("(({}) as {})", rendered, pt);
+    }
+    if *arg_ty == Type::Decimal && pt == "f32" {
+        return format!("(({}) as f32)", rendered);
+    }
+    rendered.to_string()
 }

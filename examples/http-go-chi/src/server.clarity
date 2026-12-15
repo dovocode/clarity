@@ -4,24 +4,24 @@ from go "net/http" as http
 from go "io" as io
 from go "github.com/go-chi/chi/v5" as chi
 
-pub fn createRouter() {
-    router = ask chi to NewRouter()
+public function createRouter() {
+    let router = chi.NewRouter()
 
-    tell router to Get("/health") with (w, _req) {
-        tell w to WriteHeader(200)
-        ignore ask io to WriteString(w, "ok")
+    router.Get("/health") with (w, _req) {
+        w.WriteHeader(200)
+        ignore io.WriteString(w, "ok")
     }
 
-    tell router to Get("/orders/{{id}}") with (w, req) {
-        rawId = ask chi to URLParam(req, "id")
-        match lookupOrderText(rawId) {
+    router.Get("/orders/{{id}}") with (w, req) {
+        let rawId = chi.URLParam(req, "id")
+        check lookupOrderText(rawId) {
             when ok(body) => {
-                tell w to WriteHeader(200)
-                ignore ask io to WriteString(w, body)
+                w.WriteHeader(200)
+                ignore io.WriteString(w, body)
             }
             when error(err) => {
-                tell w to WriteHeader(statusForError(err))
-                ignore ask io to WriteString(w, messageForError(err))
+                w.WriteHeader(statusForError(err))
+                ignore io.WriteString(w, messageForError(err))
             }
         }
     }
@@ -29,8 +29,8 @@ pub fn createRouter() {
     return router
 }
 
-pub fn startServer(addr: Text) -> Void ! Text {
-    router = createRouter()
+public function startServer(addr: Text) returns Nothing or error Text {
+    let router = createRouter()
     print("Go chi server listening on http://{addr}")
-    return ask http to ListenAndServe(addr, router)
+    return http.ListenAndServe(addr, router)
 }

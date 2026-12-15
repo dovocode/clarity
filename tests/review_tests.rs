@@ -84,10 +84,10 @@ pub fn is_adult(age: i64) -> bool {
         },
     );
     assert!(text.contains("pricing.ts (typescript -> Clarity)"));
-    assert!(text.contains("pub fn applyTax(amount: Int) -> Int"));
-    assert!(text.contains("pub fn double(n: Int) -> Int"));
-    assert!(text.contains("pub fn isAdult(age: Int) -> Bool"));
-    assert!(text.contains("age >= 18"));
+    assert!(text.contains("public function applyTax(amount: Integer) returns Integer"));
+    assert!(text.contains("public function double(n: Integer) returns Integer"));
+    assert!(text.contains("public function isAdult(age: Integer) returns Boolean"));
+    assert!(text.contains("age is at least 18"));
 
     // Markdown
     let md = render_reviews(
@@ -171,8 +171,8 @@ export function applyDiscount(amount: number, percent: number): number {
     assert_eq!(logic_diff.removed_lines, 1);
 
     let rendered = render_diff_reviews(&[logic_diff], &ReviewOptions::default());
-    assert!(rendered.contains("-     if percent <= 0 => return amount"), "got:\n{}", rendered);
-    assert!(rendered.contains("+     if percent <= 0 or percent > 100 => return amount"), "got:\n{}", rendered);
+    assert!(rendered.contains("-     if percent is at most 0 {"), "got:\n{}", rendered);
+    assert!(rendered.contains("+     if percent is at most 0 or percent is above 100 {"), "got:\n{}", rendered);
 }
 
 #[test]
@@ -230,8 +230,8 @@ fn git_diff_review_works_for_working_tree_staged_and_commit_range_via_cli() {
 
     let md = fs::read_to_string(&md_out).unwrap();
     assert!(md.contains("```diff"));
-    assert!(md.contains("-    tax = (amount * 10) / 100"));
-    assert!(md.contains("+    tax = (amount * 15) / 100"));
+    assert!(md.contains("-    let tax = (amount * 10) / 100"));
+    assert!(md.contains("+    let tax = (amount * 15) / 100"));
 
     // 3. Commit and verify commit-range diff (`HEAD~1..HEAD`) in HTML
     git(&repo, &["commit", "-m", "Update tax to 15%"]);
@@ -318,6 +318,7 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
     run_args(&[
         "diff".to_string(),
         old_rs.to_string_lossy().to_string(),
+        "--context".into(), "3".into(),
         new_rs.to_string_lossy().to_string(),
         "--format".to_string(),
         "markdown".to_string(),
@@ -328,17 +329,17 @@ pub fn validate(n: i64, status: Option<i64>) -> Result<Vec<i64>, String> {
 
     let md = fs::read_to_string(&diff_out).unwrap();
     assert!(md.contains("// macro checkPositive"));
-    assert!(md.contains("-//         assert ($x > 0) with (\"must be positive\")"));
-    assert!(md.contains("+//         assert ($x >= 1) with (\"must be at least one\")"));
+    assert!(md.contains("-//         assert ($x is above 0) with (\"must be positive\")"), "got:\n{}", md);
+    assert!(md.contains("+//         assert ($x is at least 1) with (\"must be at least one\")"), "got:\n{}", md);
     assert!(md.contains("expand checkPositive (n)"));
-    assert!(md.contains("-    assert (n == 5)"));
-    assert!(md.contains("+    assert (n == 10)"));
+    assert!(md.contains("-    assert (n is 5)"));
+    assert!(md.contains("+    assert (n is 10)"));
     assert!(md.contains("hasValue = status is some"), "got:\n{}", md);
-    assert!(md.contains("@@ -") && md.contains("pub fn validate"), "hunk header should include enclosing decl:\n{}", md);
-    assert!(md.contains("-    if not hasValue => fail \"missing status for {n}\""), "got:\n{}", md);
-    assert!(md.contains("+    if not hasValue => fail \"handle missing status\""), "got:\n{}", md);
-    assert!(md.contains("-    items = repeat (0) times (3)"));
-    assert!(md.contains("+    items = repeat (1) times (3)"));
+    assert!(md.contains("@@ -") && md.contains("public function validate"), "hunk header should include enclosing decl:\n{}", md);
+    assert!(md.contains("-        fail with \"missing status for {n}\""), "got:\n{}", md);
+    assert!(md.contains("+        fail with \"handle missing status\""), "got:\n{}", md);
+    assert!(md.contains("-    let items = repeat (0) times (3)"));
+    assert!(md.contains("+    let items = repeat (1) times (3)"));
 }
 
 #[test]
@@ -401,17 +402,81 @@ export const COLUMNS = [
         DiffKind::Modified,
         2,
     );
-    assert!(
-        moved_diff.moved_lines > 0,
-        "reordered column object with 1-field edit should fold moved lines"
+    // Moved block with an edit (gamma: false -> true) MUST stay visible in full — never folded!
+    assert_eq!(
+        moved_diff.moved_lines, 0,
+        "edited moved blocks must be shown in full instead of folding away context"
+    );
+    assert_eq!(
+        moved_diff.added_lines, moved_diff.full_added_lines,
+        "edited moved block should preserve all added lines"
+    );
+
+    // Pure verbatim unchanged move (gamma moved without edits) SHOULD still fold cleanly!
+    let after_verbatim_move = before_cols
+        .replace("defaultVisible: false", "defaultVisible: true");
+    let before_verbatim_move = r#"
+export const COLUMNS = [
+    {
+        key: "alpha",
+        label: "ALPHA",
+        defaultVisible: true,
+        cell: (r: Row) => r.alpha,
+        exportValue: (r: Row) => r.alpha,
+    },
+    {
+        key: "beta",
+        label: "BETA",
+        defaultVisible: true,
+        cell: (r: Row) => r.beta,
+        exportValue: (r: Row) => r.beta,
+    },
+    {
+        key: "gamma",
+        label: "GAMMA",
+        defaultVisible: true,
+        cell: (r: Row) => r.gamma,
+        exportValue: (r: Row) => r.gamma,
+    },
+];
+"#;
+    let _ = after_verbatim_move;
+    let after_verbatim = r#"
+export const COLUMNS = [
+    {
+        key: "gamma",
+        label: "GAMMA",
+        defaultVisible: true,
+        cell: (r: Row) => r.gamma,
+        exportValue: (r: Row) => r.gamma,
+    },
+    {
+        key: "alpha",
+        label: "ALPHA",
+        defaultVisible: true,
+        cell: (r: Row) => r.alpha,
+        exportValue: (r: Row) => r.alpha,
+    },
+    {
+        key: "beta",
+        label: "BETA",
+        defaultVisible: true,
+        cell: (r: Row) => r.beta,
+        exportValue: (r: Row) => r.beta,
+    },
+];
+"#;
+    let verbatim_move_diff = diff_clarity_sources(
+        "src/constants/columns.tsx",
+        SourceLanguage::TypeScript,
+        before_verbatim_move,
+        after_verbatim,
+        DiffKind::Modified,
+        2,
     );
     assert!(
-        moved_diff.added_lines + moved_diff.removed_lines < moved_diff.full_added_lines + moved_diff.full_removed_lines,
-        "folded diff ({} + {}) should be smaller than full diff ({} + {})",
-        moved_diff.added_lines,
-        moved_diff.removed_lines,
-        moved_diff.full_added_lines,
-        moved_diff.full_removed_lines
+        verbatim_move_diff.moved_lines > 0,
+        "100% verbatim unchanged relocated block should fold cleanly"
     );
 
     let deleted_src = r#"
@@ -440,9 +505,15 @@ export function formatLegacy(items: LegacyItem[]): string {
         DiffKind::Deleted,
         2,
     );
-    assert!(deleted_diff.deleted_summary.is_some(), "deleted file should have a semantic summary");
-    assert_eq!(deleted_diff.removed_lines, 0, "default deleted view summarizes instead of dumping red lines");
-    assert!(deleted_diff.full_removed_lines >= 12, "full_hunks preserves all deleted lines");
+    // Deleted files MUST show all removed code in full while keeping a plain-English summary!
+    assert!(deleted_diff.deleted_summary.is_none(), "deleted file must not hide code behind a summary hunk");
+    assert_eq!(deleted_diff.removed_lines, deleted_diff.full_removed_lines, "deleted file must show every removed line");
+    assert!(deleted_diff.full_removed_lines >= 12, "deleted file preserves all deleted lines");
+    assert!(
+        deleted_diff.explanation.summary.contains("Deleted entire file"),
+        "deleted file still explains what was removed: {}",
+        deleted_diff.explanation.summary
+    );
 
     let test_diff = diff_clarity_sources(
         "src/constants/columns.test.ts",
@@ -454,18 +525,21 @@ export function formatLegacy(items: LegacyItem[]): string {
     );
 
     let all_md = render_diff_reviews(
-        &[moved_diff.clone(), test_diff.clone(), deleted_diff.clone()],
+        &[verbatim_move_diff.clone(), test_diff.clone(), deleted_diff.clone()],
         &ReviewOptions {
             format: ReviewFormat::Markdown,
             ..Default::default()
         },
     );
-    assert!(all_md.contains("| Group | File | Status | Changed Symbols |"), "got:\n{}", all_md);
+    assert!(all_md.contains("| Group | File | Status | What Changed |"), "got:\n{}", all_md);
+    assert!(all_md.contains("Reordered 1 block in COLUMNS (~5 lines moved)."), "got:\n{}", all_md);
+    assert!(all_md.contains("Updated test (\"old\" -> \"new\")"), "got:\n{}", all_md);
     assert!(all_md.contains("moved"), "got:\n{}", all_md);
-    assert!(all_md.contains("Deleted file"), "got:\n{}", all_md);
+    assert!(all_md.contains("Deleted entire file"), "got:\n{}", all_md);
+    assert!(all_md.contains("-public record LegacyItem"), "deleted file diff must render full removed code:\n{}", all_md);
 
     let prod_only_txt = render_diff_reviews(
-        &[moved_diff.clone(), test_diff.clone(), deleted_diff.clone()],
+        &[verbatim_move_diff.clone(), test_diff.clone(), deleted_diff.clone()],
         &ReviewOptions {
             format: ReviewFormat::Text,
             prod_only: true,
@@ -482,10 +556,10 @@ export function formatLegacy(items: LegacyItem[]): string {
             ..Default::default()
         },
     );
-    assert!(full_txt.contains("- pub record LegacyItem"), "--full must show raw deleted lines:\n{}", full_txt);
+    assert!(full_txt.contains("- public record LegacyItem"), "--full must show raw deleted lines:\n{}", full_txt);
 
     let html = render_diff_reviews(
-        &[moved_diff, test_diff, deleted_diff],
+        &[verbatim_move_diff, test_diff, deleted_diff],
         &ReviewOptions {
             format: ReviewFormat::Html,
             ..Default::default()
@@ -494,6 +568,555 @@ export function formatLegacy(items: LegacyItem[]): string {
     assert!(html.contains("digest-card"), "HTML should include at-a-glance digest");
     assert!(html.contains("toggle-prod-only"), "HTML should include Prod only chip");
     assert!(html.contains("toggle-hide-deleted"), "HTML should include Hide deleted chip");
-    assert!(html.contains("note-row"), "HTML should render moved/deleted note rows");
+    assert!(html.contains("note-row"), "HTML should render verbatim moved note rows");
 }
 
+#[test]
+fn accurate_symbols_enclosing_headers_interleaved_moves_and_prod_only_deleted_specs() {
+    // 1. Class field + method body edit + private helper added in the same hunk
+    let jwt_before = r#"
+export class JwtService {
+    constructor(private readonly http: HttpService) {}
+
+    getToken(): Observable<ITokenResponse> {
+        return this.http.post();
+    }
+}
+"#;
+    let jwt_after = r#"
+export class JwtService {
+    constructor(private readonly http: HttpService) {}
+
+    private cachedToken: { token: ITokenResponse; refreshAt: number } | undefined;
+
+    getToken(): Observable<ITokenResponse> {
+        if (this.cachedToken && Date.now() < this.cachedToken.refreshAt) {
+            return of(this.cachedToken.token);
+        }
+        return this.requestToken();
+    }
+
+    private requestToken(): Observable<ITokenResponse> {
+        return this.http.post();
+    }
+}
+"#;
+    let jwt_diff = diff_clarity_sources(
+        "services/billing/jwt.service.ts",
+        SourceLanguage::TypeScript,
+        jwt_before,
+        jwt_after,
+        DiffKind::Modified,
+        3,
+    );
+    assert!(
+        jwt_diff.changed_symbols.contains(&"+cachedToken".to_string())
+            && jwt_diff.changed_symbols.contains(&"~getToken".to_string())
+            && jwt_diff.changed_symbols.contains(&"+requestToken".to_string()),
+        "jwt changed symbols should include +cachedToken, ~getToken, +requestToken, got: {:?}",
+        jwt_diff.changed_symbols
+    );
+
+    // 2. Deleted symbol tagged `-` (not `~`) and top-level const kept exact
+    let mapper_before = r#"
+const INVOICE_STATUS_MAP: Record<string, string> = {
+    DRAFT: "draft",
+    OPEN: "issued",
+};
+
+export function mapInvoice(status: string): string {
+    return INVOICE_STATUS_MAP[status] ?? "issued";
+}
+"#;
+    let mapper_after = r#"
+const BILLING_STATE_BY_TRIDENS_STATUS: Record<string, string> = {
+    DRAFT: "draft",
+    OPEN: "open",
+};
+
+export function mapInvoice(status: string): string {
+    return BILLING_STATE_BY_TRIDENS_STATUS[status] ?? "open";
+}
+"#;
+    let mapper_diff = diff_clarity_sources(
+        "services/billing/tridens.mapper.ts",
+        SourceLanguage::TypeScript,
+        mapper_before,
+        mapper_after,
+        DiffKind::Modified,
+        3,
+    );
+    assert!(
+        mapper_diff.changed_symbols.contains(&"-INVOICE_STATUS_MAP".to_string()),
+        "deleted constant must be tagged `-`, got: {:?}",
+        mapper_diff.changed_symbols
+    );
+    assert!(
+        mapper_diff.changed_symbols.contains(&"+BILLING_STATE_BY_TRIDENS_STATUS".to_string()),
+        "added constant must be tagged `+`, got: {:?}",
+        mapper_diff.changed_symbols
+    );
+
+    // 3. Single-line helper `blank` above `TRANSACTION_COLUMNS` must not leak into hunk headers
+    //    or symbols; interleaved moved `tax` & `discount` sharing `defaultVisible: true` must both fold!
+    let cols_before = r#"
+function blank(value?: string): string {
+    return value ?? "";
+}
+
+export const TRANSACTION_COLUMNS = [
+    {
+        key: "discount",
+        labelKey: "DISCOUNT",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => formatAmount(cdr.discount),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.discount),
+    },
+    {
+        key: "discountRate",
+        labelKey: "DISCOUNT_PERCENT",
+        defaultVisible: false,
+        cell: (cdr: Cdr) => blank(cdr.discountRate),
+        exportValue: (cdr: Cdr) => blank(cdr.discountRate),
+    },
+    {
+        key: "tax",
+        labelKey: "TAX",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => dash(cdr.tax ? formatAmount(cdr.tax) : undefined),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.tax),
+    },
+    {
+        key: "taxRate",
+        labelKey: "VAT_PERCENT",
+        defaultVisible: false,
+        cell: (cdr: Cdr) => blank(cdr.taxRate),
+        exportValue: (cdr: Cdr) => blank(cdr.taxRate),
+    },
+    {
+        key: "total",
+        labelKey: "TOTAL",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => formatAmount(cdr.total),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.total),
+    },
+];
+"#;
+    let cols_after = r#"
+function blank(value?: string): string {
+    return value ?? "";
+}
+
+export const TRANSACTION_COLUMNS = [
+    {
+        key: "discountRate",
+        labelKey: "DISCOUNT_PERCENT",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => blank(cdr.discountRate),
+        exportValue: (cdr: Cdr) => blank(cdr.discountRate),
+    },
+    {
+        key: "discount",
+        labelKey: "DISCOUNT",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => formatAmount(cdr.discount),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.discount),
+    },
+    {
+        key: "taxRate",
+        labelKey: "VAT_PERCENT",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => blank(cdr.taxRate),
+        exportValue: (cdr: Cdr) => blank(cdr.taxRate),
+    },
+    {
+        key: "tax",
+        labelKey: "TAX",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => dash(cdr.tax ? formatAmount(cdr.tax) : undefined),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.tax),
+    },
+    {
+        key: "total",
+        labelKey: "TOTAL",
+        defaultVisible: true,
+        cell: (cdr: Cdr) => formatAmount(cdr.total),
+        exportValue: (cdr: Cdr) => formatAmount(cdr.total),
+    },
+];
+"#;
+    let cols_diff = diff_clarity_sources(
+        "apps/portal/src/constants/transactionColumns.tsx",
+        SourceLanguage::TypeScript,
+        cols_before,
+        cols_after,
+        DiffKind::Modified,
+        2,
+    );
+    assert_eq!(
+        cols_diff.changed_symbols,
+        vec!["~TRANSACTION_COLUMNS".to_string()],
+        "enclosing constant symbol must be ~TRANSACTION_COLUMNS, never ~blank"
+    );
+    let cols_md = render_diff_reviews(
+        &[cols_diff.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Markdown,
+            ..Default::default()
+        },
+    );
+    assert!(
+        cols_md.contains("@@ ") && cols_md.contains("public constant TRANSACTION_COLUMNS"),
+        "hunk headers must point to TRANSACTION_COLUMNS:\n{}",
+        cols_md
+    );
+    assert!(
+        !cols_md.contains("@@ -") || !cols_md.contains("function blank"),
+        "hunk headers must not leak closed function blank:\n{}",
+        cols_md
+    );
+    assert!(
+        cols_md.contains("moved here: key: \"discount\"") && cols_md.contains("moved here: key: \"tax\""),
+        "both interleaved moved blocks (discount and tax) must fold cleanly:\n{}",
+        cols_md
+    );
+    assert_eq!(
+        (cols_diff.added_lines, cols_diff.removed_lines),
+        (2, 2),
+        "only the 2 defaultVisible edits should remain after folding both moved blocks:\n{}",
+        cols_md
+    );
+
+    // 4. Deleted spec omitted by `--prod-only`, and deleted/emptied headers never show `+0 / -0`
+    let mut big_deleted = String::new();
+    for idx in 0..25 {
+        big_deleted.push_str(&format!("export function helper{}(): number {{ return {}; }}\n", idx, idx));
+    }
+    let deleted_spec = diff_clarity_sources(
+        "services/tridens/tridens.repository.spec.ts",
+        SourceLanguage::TypeScript,
+        &big_deleted,
+        "",
+        DiffKind::Deleted,
+        2,
+    );
+    let deleted_prod = diff_clarity_sources(
+        "services/tridens/tridens.repository.ts",
+        SourceLanguage::TypeScript,
+        &big_deleted,
+        "",
+        DiffKind::Deleted,
+        2,
+    );
+    let emptied_prod = diff_clarity_sources(
+        "services/tridens/payment-sync.service.ts",
+        SourceLanguage::TypeScript,
+        &big_deleted,
+        "export function helper0(): number { return 0; }\n",
+        DiffKind::Modified,
+        2,
+    );
+
+    let prod_md = render_diff_reviews(
+        &[jwt_diff, deleted_spec.clone(), deleted_prod.clone(), emptied_prod.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Markdown,
+            prod_only: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !prod_md.contains("tridens.repository.spec.ts"),
+        "--prod-only must omit deleted spec files:\n{}",
+        prod_md
+    );
+    let expected_del_hdr = format!(
+        "tridens.repository.ts` (deleted, typescript -> Clarity, `+0` / `-{}`)",
+        deleted_prod.full_removed_lines
+    );
+    assert!(
+        prod_md.contains(&expected_del_hdr),
+        "deleted file section header must show full removed count instead of hiding lines:\n{}",
+        prod_md
+    );
+    assert!(
+        prod_md.contains(&format!(
+            "Removed almost all code from this file ({} lines removed:",
+            emptied_prod.full_removed_lines
+        )),
+        "emptied file explanation must summarize removed code while showing full diff:\n{}",
+        prod_md
+    );
+    assert!(
+        prod_md.contains("-public function helper1() returns Integer"),
+        "emptied/deleted files must render full removed code lines:\n{}",
+        prod_md
+    );
+    assert!(
+        !prod_md.contains("`+0` / `-0`"),
+        "deleted/emptied files must never print +0 / -0:\n{}",
+        prod_md
+    );
+
+    let all_html = render_diff_reviews(
+        &[deleted_spec, deleted_prod.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Html,
+            ..Default::default()
+        },
+    );
+    assert!(
+        all_html.contains("data-cat=\"deleted\" data-test=\"true\""),
+        "HTML must tag deleted test files with data-test=true so Prod only hides them"
+    );
+    assert!(
+        all_html.contains(&format!("-{}</span>", deleted_prod.full_removed_lines)),
+        "HTML deleted file header/sidebar must display removed count instead of -0"
+    );
+}
+
+#[test]
+fn generates_junior_friendly_reviewer_summaries_highlights_mirrored_notes_and_html_guide() {
+    // 1. Choice/enum variant diff
+    let types_before = "export type InvoiceStatus = 'draft' | 'issued' | 'paid' | 'overdue' | 'void';\n";
+    let types_after = "export type InvoiceStatus = 'issued' | 'due' | 'paid' | 'void';\n";
+    let types_diff = diff_clarity_sources(
+        "apps/portal/src/services/types.ts",
+        SourceLanguage::TypeScript,
+        types_before,
+        types_after,
+        DiffKind::Modified,
+        2,
+    );
+    assert!(
+        types_diff
+            .explanation
+            .summary
+            .contains("Updated InvoiceStatus options: removed draft, overdue; added due"),
+        "choice change should explain removed/added options in plain English:\n{}",
+        types_diff.explanation.summary
+    );
+
+    // 2. Controller adding HTTP endpoints
+    let ctrl_before = r#"
+@Controller('payment')
+export class PaymentController {
+    constructor(private readonly svc: PaymentService) {}
+}
+"#;
+    let ctrl_after = r#"
+@Controller('payment')
+export class PaymentController {
+    constructor(private readonly svc: PaymentService) {}
+
+    @Get('sync-issues')
+    async listSyncIssues() {
+        return this.svc.listSyncIssues();
+    }
+
+    @Post(':paymentId/retry')
+    async retryPayment(@Param('paymentId', ParseIntPipe) paymentId: number) {
+        return this.svc.retryPayment(paymentId);
+    }
+}
+"#;
+    let ctrl_diff = diff_clarity_sources(
+        "services/billing-service/src/modules/payment.controller.ts",
+        SourceLanguage::TypeScript,
+        ctrl_before,
+        ctrl_after,
+        DiffKind::Modified,
+        2,
+    );
+    assert!(
+        ctrl_diff.explanation.impact_tags.contains(&"API"),
+        "controller with new routes should carry API impact tag"
+    );
+    assert!(
+        ctrl_diff
+            .explanation
+            .summary
+            .contains("Added 2 HTTP endpoints: GET sync-issues (listSyncIssues), POST :paymentId/retry (retryPayment)"),
+        "controller summary should list HTTP verbs, paths, and handlers:\n{}",
+        ctrl_diff.explanation.summary
+    );
+
+    // 3. Mirrored identical diff across two services
+    let jwt_before = r#"
+export class JwtService {
+    getToken(): string {
+        return this.fetch();
+    }
+}
+"#;
+    let jwt_after = r#"
+export class JwtService {
+    private cachedToken?: string;
+
+    getToken(): string {
+        if (this.cachedToken) {
+            return this.cachedToken;
+        }
+        return this.requestToken();
+    }
+
+    private requestToken(): string {
+        return this.fetch();
+    }
+}
+"#;
+    let jwt_a = diff_clarity_sources(
+        "services/billing-service/src/jwt.service.ts",
+        SourceLanguage::TypeScript,
+        jwt_before,
+        jwt_after,
+        DiffKind::Modified,
+        2,
+    );
+    let jwt_b = diff_clarity_sources(
+        "services/tridens-integration/src/jwt.service.ts",
+        SourceLanguage::TypeScript,
+        jwt_before,
+        jwt_after,
+        DiffKind::Modified,
+        2,
+    );
+    assert!(
+        jwt_a.explanation.summary.contains("Added private field cachedToken to JwtService"),
+        "private field wording should be natural:\n{}",
+        jwt_a.explanation.summary
+    );
+    assert!(
+        jwt_a.explanation.summary.contains("added early-return guard"),
+        "behavior cue should call out early-return guard:\n{}",
+        jwt_a.explanation.summary
+    );
+
+    let md = render_diff_reviews(
+        &[types_diff.clone(), ctrl_diff.clone(), jwt_a.clone(), jwt_b.clone()],
+        &ReviewOptions {
+            format: ReviewFormat::Markdown,
+            ..Default::default()
+        },
+    );
+    assert!(md.contains("### Summary for Reviewers"), "got:\n{}", md);
+    assert!(md.contains("- **New API endpoints:** payment.controller.ts: GET sync-issues (listSyncIssues), POST :paymentId/retry (retryPayment)"), "got:\n{}", md);
+    assert!(md.contains("- **Type option changes:** InvoiceStatus in types.ts (-draft, -overdue, +due)"), "got:\n{}", md);
+    assert!(md.contains("- **Mirrored changes:** tridens-integration/…/jwt.service.ts matches billing-service/…/jwt.service.ts"), "got:\n{}", md);
+    assert!(md.contains("> **What changed:** Identical change to `services/billing-service/src/jwt.service.ts`."), "got:\n{}", md);
+    assert!(md.contains("Plain-English Clarity:"), "Markdown should include compact Clarity legend:\n{}", md);
+
+    let html = render_diff_reviews(
+        &[types_diff, ctrl_diff, jwt_a, jwt_b],
+        &ReviewOptions {
+            format: ReviewFormat::Html,
+            ..Default::default()
+        },
+    );
+    assert!(html.contains("Summary for Reviewers"), "HTML should include reviewer summary card");
+    assert!(html.contains("id=\"clarity-guide\""), "HTML should include collapsible Clarity guide");
+    assert!(html.contains("id=\"toggle-guide\""), "HTML toolbar should include ? Guide button");
+    assert!(html.contains("class=\"file-summary\""), "HTML file cards should include What changed banner");
+    assert!(html.contains("impact-api"), "HTML should render API impact tag");
+    assert!(html.contains("impact-mirrored"), "HTML should render Mirrored impact tag");
+    assert!(html.contains("mirror-jump"), "HTML should include jump button on mirrored files");
+    assert!(html.contains("In public class PaymentController"), "HTML hunk banners should use human-readable labels");
+}
+
+
+#[test]
+fn show_source_when_translation_loses_changes_and_explain_boundaries() {
+    for format in [
+        ReviewFormat::Text,
+        ReviewFormat::Markdown,
+        ReviewFormat::Html,
+    ] {
+        let render = |a, b| {
+            render_diff_reviews(
+                &[diff_clarity_sources(
+                    "test.ts",
+                    SourceLanguage::TypeScript,
+                    a,
+                    b,
+                    DiffKind::Modified,
+                    1,
+                )],
+                &ReviewOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+        };
+        let lost = render(
+            "export function response() { return { discount: null }; }",
+            "export function response() { return { discount: undefined }; }",
+        );
+        assert!(
+            !lost.contains("no logic change")
+                && lost.contains("discount: null")
+                && lost.contains("discount: undefined")
+        );
+        let boundary = render(
+            "export function slow(ms: number) { return ms > 200; }",
+            "export function slow(ms: number) { return ms >= 200; }",
+        );
+        assert!(
+            boundary.contains("199")
+                && boundary.contains("200")
+                && boundary.contains("201")
+                && boundary.contains("false → true"),
+            "{boundary}"
+        );
+    }
+}
+
+#[test]
+fn review_native_clarity_and_keep_original_for_ambiguous_edits() {
+    let dir = temp_dir("native");
+    let before = dir.join("before.clarity");
+    let after = dir.join("after.clarity");
+    let code = "function gross(cents: Integer) returns Integer {\n    return cents plus 19 percent rounded to nearest\n}";
+    fs::write(&before, code).unwrap();
+    fs::write(&after, code.replace("19 percent", "21 percent")).unwrap();
+    let diff = clarity::review::review_file_pair(&before, &after, None, 1).unwrap();
+    let out = render_diff_reviews(&[diff], &ReviewOptions::default());
+    assert!(out.contains("1190") && out.contains("1210"), "{out}");
+    let review = |a, b| {
+        render_diff_reviews(
+            &[diff_clarity_sources(
+                "test.ts",
+                SourceLanguage::TypeScript,
+                a,
+                b,
+                DiffKind::Modified,
+                1,
+            )],
+            &ReviewOptions::default(),
+        )
+    };
+    let threshold = review(
+        "const slow = (e: Event) => !e.ok && e.ms > 200;",
+        "const slow = (e: Event) => !e.ok && e.ms >= 300;",
+    );
+    assert!(
+        threshold.contains("e.ms is above 200")
+            && threshold.contains("e.ms is at least 300")
+            && threshold.contains("299 (true → false)"),
+        "{threshold}"
+    );
+    let mixed = review(
+        "const a = null;\nconst b = 1;",
+        "const a = undefined;\nconst b = 2;",
+    );
+    assert!(
+        mixed.contains("- const a = null;")
+            && mixed.contains("+ const a = undefined;")
+            && mixed.contains("b = 2"),
+        "{mixed}"
+    );
+    let compound = review(
+        "function high() { return base + fee > 200; }",
+        "function high() { return base + fee >= 200; }",
+    );
+    assert!(!compound.contains("false → true"), "{compound}");
+}

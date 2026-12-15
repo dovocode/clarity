@@ -28,6 +28,10 @@ pub struct GoInspector {
     cache: HashMap<(String, String), Option<GoCallableSig>>,
     /// Map of module@version pairs needed for third-party inspection workspace.
     modules: Vec<(String, String)>,
+    /// Go module name for local `.go` files staged into the inspection workspace.
+    local_module: Option<String>,
+    /// Local `.go` files `(staged_rel_path, content)` to stage for `go doc` inspection.
+    local_files: Vec<(PathBuf, String)>,
     workspace_dir: Option<PathBuf>,
 }
 
@@ -43,14 +47,35 @@ impl GoInspector {
         }
     }
 
+    pub fn register_local_module(&mut self, module_name: String) {
+        if self.local_module.as_deref() != Some(module_name.as_str()) {
+            self.local_module = Some(module_name);
+            self.workspace_dir = None;
+        }
+    }
+
+    pub fn register_local_file(&mut self, staged_path: PathBuf, content: String) {
+        self.local_files.push((staged_path, content));
+        self.workspace_dir = None;
+    }
+
     fn ensure_workspace(&mut self) -> Option<PathBuf> {
-        if self.modules.is_empty() {
+        if self.modules.is_empty() && self.local_files.is_empty() {
             return None;
         }
         if let Some(dir) = &self.workspace_dir {
             return Some(dir.clone());
         }
+        let mod_name = if self.local_files.is_empty() {
+            "clarityinspect"
+        } else {
+            self.local_module.as_deref().unwrap_or("clarityinspect")
+        };
         let mut key = String::new();
+        if !self.local_files.is_empty() {
+            key.push_str(mod_name);
+            key.push('|');
+        }
         let mut sorted = self.modules.clone();
         sorted.sort();
         for (m, v) in &sorted {
@@ -59,48 +84,75 @@ impl GoInspector {
             key.push_str(v);
             key.push(';');
         }
+        for (p, content) in &self.local_files {
+            key.push_str(&p.to_string_lossy());
+            key.push('=');
+            key.push_str(content);
+            key.push(';');
+        }
         let hash = fnv1a_hex(&key);
         let dir = std::env::temp_dir()
             .join("clarity_go_inspect")
             .join(hash);
         let _ = fs::create_dir_all(&dir);
 
-        let mut go_mod = String::from("module clarityinspect\n\ngo 1.24\n\nrequire (\n");
-        for (m, v) in &sorted {
-            go_mod.push_str(&format!("\t{} {}\n", m, v));
+        let mut go_mod = format!("module {}\n\ngo 1.24\n", mod_name);
+        if !sorted.is_empty() {
+            go_mod.push_str("\nrequire (\n");
+            for (m, v) in &sorted {
+                go_mod.push_str(&format!("\t{} {}\n", m, v));
+            }
+            go_mod.push_str(")\n");
         }
-        go_mod.push_str(")\n");
 
-        // Write a tiny tools.go importing each module so `go mod tidy` fetches go.sum once.
-        let mut tools_go = String::from("package clarityinspect\n\nimport (\n");
-        for (m, _) in &sorted {
-            tools_go.push_str(&format!("\t_ \"{}\"\n", m));
+        for (rel_path, content) in &self.local_files {
+            let full = dir.join(rel_path);
+            if let Some(parent) = full.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(full, content);
         }
-        tools_go.push_str(")\n");
 
-        let mod_path = dir.join("go.mod");
-        let sum_path = dir.join("go.sum");
-        if !sum_path.exists() {
-            let _ = fs::write(&mod_path, &go_mod);
-            let _ = fs::write(dir.join("tools.go"), &tools_go);
-            let _ = Command::new("go")
-                .args(["mod", "tidy"])
-                .current_dir(&dir)
-                .output();
+        if !sorted.is_empty() {
+            let sum_path = dir.join("go.sum");
+            if !sum_path.exists() {
+                let _ = fs::write(dir.join("go.mod"), &go_mod);
+                let mut tools_go = String::from("package clarityinspecttools\n\nimport (\n");
+                for (m, _) in &sorted {
+                    tools_go.push_str(&format!("\t_ \"{}\"\n", m));
+                }
+                tools_go.push_str(")\n");
+                // Avoid leading `_` directory name because Go tooling ignores `_`-prefixed dirs.
+                let tools_dir = dir.join("clarityinspecttools");
+                let _ = fs::create_dir_all(&tools_dir);
+                let _ = fs::write(tools_dir.join("tools.go"), &tools_go);
+                let _ = Command::new("go")
+                    .args(["mod", "tidy"])
+                    .current_dir(&dir)
+                    .output();
+            }
+        } else {
+            let _ = fs::write(dir.join("go.mod"), &go_mod);
         }
         self.workspace_dir = Some(dir.clone());
         Some(dir)
     }
 
     /// Inspects a package-level function or type method using `go doc`.
-    /// `pkg` is e.g. `"net/http"` or `"github.com/go-chi/chi/v5"`.
+    /// `pkg` is e.g. `"net/http"`, `"github.com/go-chi/chi/v5"`, `"example.com/app/pricing"`,
+    /// or `""` for local root `package main`.
     /// `symbol` is e.g. `"NewServeMux"` or `"ServeMux.HandleFunc"` or `"ResponseWriter.WriteHeader"`.
     pub fn lookup_callable(&mut self, pkg: &str, symbol: &str) -> Option<GoCallableSig> {
         let key = (pkg.to_string(), symbol.to_string());
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
-        let query = format!("{}.{}", pkg, symbol);
+        let effective_pkg = if pkg.is_empty() {
+            self.local_module.as_deref().unwrap_or("clarityinspect")
+        } else {
+            pkg
+        };
+        let query = format!("{}.{}", effective_pkg, symbol);
         let mut cmd = Command::new("go");
         cmd.args(["doc", &query]);
         if let Some(ws) = self.ensure_workspace() {

@@ -219,11 +219,11 @@ func main() {
     assert_eq!(result.skipped_files.len(), 1);
 
     let main_clarity = &result.files[0].content;
-    assert!(main_clarity.contains("pub record LineItem"), "got:\n{}", main_clarity);
-    assert!(main_clarity.contains("-> Int ! Text"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("public record LineItem"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("returns Integer or error Text"), "got:\n{}", main_clarity);
     assert!(main_clarity.contains("subtotal = calculateSubtotal(items) or fail"), "got:\n{}", main_clarity);
-    assert!(main_clarity.contains("fail \"order has no items\""), "got:\n{}", main_clarity);
-    assert!(main_clarity.contains("succeed total"), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("fail with \"order has no items\""), "got:\n{}", main_clarity);
+    assert!(main_clarity.contains("return total"), "got:\n{}", main_clarity);
 
     result.write_to_dir(&out_dir, true).unwrap();
 
@@ -445,15 +445,15 @@ pub fn summarize(opt: Option<i64>, pairs: Vec<(usize, String)>) -> String {
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("pub const maxItems: Int = 100"), "got:\n{}", code);
-    assert!(code.contains("-> Mode?"), "got:\n{}", code);
+    assert!(code.contains("public constant maxItems: Integer = 100"), "got:\n{}", code);
+    assert!(code.contains("returns optional Mode"), "got:\n{}", code);
     assert!(code.contains("some(Mode.fast)"), "got:\n{}", code);
-    assert!(code.contains("pairs: (Int, Text)[]"), "got:\n{}", code);
+    assert!(code.contains("pairs: List of (Integer, Text)"), "got:\n{}", code);
     assert!(code.contains("\"hello // not a comment {{braces}}\""), "got:\n{}", code);
     assert!(code.contains("count = opt or default 0"), "got:\n{}", code);
     assert!(code.contains("match opt {"), "got:\n{}", code);
-    assert!(code.contains("when some(v) => return "), "got:\n{}", code);
-    assert!(code.contains("when none => return "), "got:\n{}", code);
+    assert!(code.contains("when some(v) {\n            return "), "got:\n{}", code);
+    assert!(code.contains("when none {\n            return "), "got:\n{}", code);
 }
 
 #[test]
@@ -485,16 +485,16 @@ function helperCheck(flag: boolean): boolean {
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("var cache = {}"), "got:\n{}", code);
-    assert!(code.contains("cache[\"a\"] = 1"), "got:\n{}", code);
+    assert!(code.contains("variable cache = {}"), "got:\n{}", code);
+    assert!(code.contains("set cache[\"a\"] to 1"), "got:\n{}", code);
     assert!(code.contains("hit = value for (\"a\") in (cache)"), "got:\n{}", code);
     assert!(code.contains("hasA = cache contains \"a\""), "got:\n{}", code);
     assert!(code.contains("remove \"a\" from cache"), "got:\n{}", code);
     assert!(code.contains("user?.profile?.name or default \"anon\""), "got:\n{}", code);
     assert!(!code.contains("or fail .profile"), "optional chaining should not become 'or fail':\n{}", code);
-    assert!(code.contains("items is not empty and other.length < 5"), "got:\n{}", code);
+    assert!(code.contains("items is not empty and other.length is below 5"), "got:\n{}", code);
     assert!(code.contains("return helperCheck(hasA)"), "got:\n{}", code);
-    assert!(code.contains("catch (err) => print(err)"), "got:\n{}", code);
+    assert!(code.contains("catch (err) {\n        print(err)\n    }"), "got:\n{}", code);
 }
 
 #[test]
@@ -527,8 +527,7 @@ func ProcessOrder(id int64, name string) (string, error) {
     assert!(code.contains("items = []"), "got:\n{}", code);
     assert!(code.contains("counts = {}"), "got:\n{}", code);
     assert!(code.contains("err = ValidateID(id)"), "got:\n{}", code);
-    assert!(code.contains("if err != none => fail \"invalid order {id}: {name}\""), "got:\n{}", code);
-    assert!(code.contains("fail \"invalid order {id}: {name}\""), "got:\n{}", code);
+    assert!(code.contains("if err is not none {\n        fail with \"invalid order {id}: {name}\"\n    }"), "got:\n{}", code);
     assert!(code.contains("label = \"order#{id}:{name}\""), "got:\n{}", code);
 }
 
@@ -585,23 +584,23 @@ pub fn process_batch(
     );
 
     let code = &rs.clarity_code;
-    assert!(code.contains("bonus = if sum > 5 { 10 } else { 0 }"), "if-else expr must be compact 1-line and not let-else:\n{}", code);
-    assert!(code.contains("pub record UserId {\n    value: Text\n}"), "got:\n{}", code);
-    assert!(code.contains("pub record Marker {}"), "got:\n{}", code);
-    assert!(code.contains("// pub interface Repository"), "got:\n{}", code);
+    assert!(code.contains("bonus = if sum is above 5 then 10 otherwise 0"), "if-else expr must be plain-English 1-line and not let-else:\n{}", code);
+    assert!(code.contains("public record UserId {\n    value: Text\n}"), "got:\n{}", code);
+    assert!(code.contains("public record Marker {}"), "got:\n{}", code);
+    assert!(code.contains("// public interface Repository"), "got:\n{}", code);
     assert!(code.contains("// implement Repository for Marker"), "got:\n{}", code);
-    assert!(code.contains("var cache = {}"), "got:\n{}", code);
-    assert!(code.contains("cache[id] = \"ok\""), "got:\n{}", code);
+    assert!(code.contains("variable cache = {}"), "got:\n{}", code);
+    assert!(code.contains("set cache[id] to \"ok\""), "got:\n{}", code);
     assert!(code.contains("val = match input {"), "got:\n{}", code);
-    assert!(code.contains("when some(val) => val"), "got:\n{}", code);
-    assert!(code.contains("fail \"missing input for {pair.1}\""), "got:\n{}", code);
+    assert!(code.contains("when some(val) { val }"), "got:\n{}", code);
+    assert!(code.contains("fail with \"missing input for {pair.1}\""), "got:\n{}", code);
     assert!(code.contains("(count, label) = pair"), "got:\n{}", code);
-    assert!(code.contains("var acc = []"), "got:\n{}", code);
-    assert!(code.contains("double = (n: Int) => n * 2"), "got:\n{}", code);
-    assert!(code.contains("for k, v in items"), "got:\n{}", code);
-    assert!(code.contains("match k { when \"vip\" or \"admin\" => true, else => false }"), "got:\n{}", code);
+    assert!(code.contains("variable acc = []"), "got:\n{}", code);
+    assert!(code.contains("double = with (n: Integer) returns n * 2"), "got:\n{}", code);
+    assert!(code.contains("for each k, v in items"), "got:\n{}", code);
+    assert!(code.contains("match k { when \"vip\" or \"admin\" { true } otherwise { false } }"), "got:\n{}", code);
     assert!(code.contains("while true {\n        match iter.next() {"), "got:\n{}", code);
-    assert!(code.contains("when (0..=10, _) => succeed sum"), "got:\n{}", code);
+    assert!(code.contains("when (0..=10, _) {\n            return sum\n        }"), "got:\n{}", code);
     assert!(!code.contains("variant("), "tuple pattern should not become variant():\n{}", code);
 }
 
@@ -646,18 +645,18 @@ export async function processUsers(
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("pub const maxRetries: Int = 3"), "got:\n{}", code);
-    assert!(code.contains("pub fn double(x: Text)"), "got:\n{}", code);
-    assert!(code.contains("scores: (Text, Int)[]"), "got:\n{}", code);
-    assert!(code.contains("tags: Set<Text>"), "got:\n{}", code);
+    assert!(code.contains("public constant MAX_RETRIES: Integer = 3"), "got:\n{}", code);
+    assert!(code.contains("public function double(x: Text)"), "got:\n{}", code);
+    assert!(code.contains("scores: List of (Text, Integer)"), "got:\n{}", code);
+    assert!(code.contains("tags: Set of Text"), "got:\n{}", code);
     assert!(code.contains("{ role or default \"member\" } ="), "got:\n{}", code);
     assert!(code.contains("[first, second] = [1, 2]"), "got:\n{}", code);
-    assert!(code.contains("if scores is empty => return []"), "got:\n{}", code);
-    assert!(code.contains("scores.map((entry) => entry[1] * 2)"), "got:\n{}", code);
+    assert!(code.contains("if scores is empty {\n        return []\n    }"), "got:\n{}", code);
+    assert!(code.contains("scores.map with (entry) returns entry[1] * 2"), "got:\n{}", code);
     assert!(!code.contains("= is above"), "arrow function => must not become '= is above':\n{}", code);
     assert!(code.contains("wait for all (["), "got:\n{}", code);
     assert!(code.contains("keys of (all)"), "got:\n{}", code);
-    assert!(code.contains("when \"admin\" or \"owner\" => return doubled"), "got:\n{}", code);
+    assert!(code.contains("when \"admin\" or \"owner\" {\n                return doubled\n            }"), "got:\n{}", code);
     assert!(code.contains("finally {"), "got:\n{}", code);
 }
 
@@ -718,26 +717,26 @@ func Dispatch(ch chan string, done <-chan bool, lookup map[string]int64, anyVal 
     );
 
     let code = &go.clarity_code;
-    assert!(code.contains("pub const statePending: State = 0"), "got:\n{}", code);
-    assert!(code.contains("pub const stateRunning: State = 1"), "got:\n{}", code);
-    assert!(code.contains("pub const stateDone: State = 2"), "got:\n{}", code);
-    assert!(code.contains("// pub interface JobRunner"), "got:\n{}", code);
-    assert!(code.contains("x: Int\n    y: Int"), "got:\n{}", code);
+    assert!(code.contains("public constant statePending: State = 0"), "got:\n{}", code);
+    assert!(code.contains("public constant stateRunning: State = 1"), "got:\n{}", code);
+    assert!(code.contains("public constant stateDone: State = 2"), "got:\n{}", code);
+    assert!(code.contains("// public interface JobRunner"), "got:\n{}", code);
+    assert!(code.contains("x: Integer\n    y: Integer"), "got:\n{}", code);
     assert!(code.contains("// embeds baseModel"), "got:\n{}", code);
-    assert!(code.contains("ch: Channel<Text>"), "got:\n{}", code);
-    assert!(code.contains("done: Channel<Bool>"), "got:\n{}", code);
+    assert!(code.contains("ch: Channel of Text"), "got:\n{}", code);
+    assert!(code.contains("done: Channel of Boolean"), "got:\n{}", code);
     assert!(code.contains("anyVal: Any"), "got:\n{}", code);
-    assert!(code.contains("-> Int ! Text"), "got:\n{}", code);
+    assert!(code.contains("returns Integer or error Text"), "got:\n{}", code);
     assert!(code.contains("(val, okVal) = value for (\"primary\") in (lookup)"), "got:\n{}", code);
     assert!(code.contains("send \"missing\" to ch"), "got:\n{}", code);
     assert!(code.contains("scores = { \"a\": 1, \"b\": 2 }"), "got:\n{}", code);
     assert!(code.contains("print(\"val={val} scores={scores}\")"), "got:\n{}", code);
-    assert!(code.contains("if val > 10 {"), "got:\n{}", code);
+    assert!(code.contains("if val is above 10 {"), "got:\n{}", code);
     assert!(code.contains("match type of (anyVal) {"), "got:\n{}", code);
-    assert!(code.contains("when Text as v => print(v)"), "got:\n{}", code);
+    assert!(code.contains("when Text as v {\n            print(v)\n        }"), "got:\n{}", code);
     assert!(code.contains("wait for first {"), "got:\n{}", code);
-    assert!(code.contains("when msg from ch => print(msg)"), "got:\n{}", code);
-    assert!(code.contains("when receive from done => succeed 0"), "got:\n{}", code);
+    assert!(code.contains("when msg from ch {\n            print(msg)\n        }"), "got:\n{}", code);
+    assert!(code.contains("when receive from done {\n            return 0\n        }"), "got:\n{}", code);
 }
 
 #[test]
@@ -780,10 +779,11 @@ describe("TokenService", () => {
 
     let code = &ts.clarity_code;
     assert!(code.contains("from \"./configs/job.config\" use { jobConfig }"), "got:\n{}", code);
-    assert!(code.contains("pub use { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
-    assert!(code.contains("pub const statusSchema = z"), "got:\n{}", code);
-    assert!(code.contains("pub fn toCustomerInvoices<T>(invoices: T[])"), "got:\n{}", code);
-    assert!(code.contains("needs config: ConfigType"), "got:\n{}", code);
+    assert!(code.contains("public use { RequestConfig } from \"./retry.js\""), "got:\n{}", code);
+    assert!(code.contains("public constant statusSchema = z"), "got:\n{}", code);
+    assert!(code.contains("public function toCustomerInvoices for any (T (extending { billingState: Text, dueAt: optional Text }))(invoices: List of T) returns List of (Omit of (T, \"billingState\") and { status: Text })"), "got:\n{}", code);
+    assert!(code.contains("marked with Injectable()\npublic class TokenService"), "got:\n{}", code);
+    assert!(code.contains("needs config: ConfigType using Inject(jobConfig.KEY)"), "got:\n{}", code);
     assert!(code.contains("suite \"TokenService\" {"), "got:\n{}", code);
     assert!(code.contains("before each {"), "got:\n{}", code);
     assert!(code.contains("async test \"reuses cached tokens\" {"), "got:\n{}", code);
@@ -828,14 +828,14 @@ export default function StatusBadge({ status, count }: { status: Status; count: 
 
     assert_eq!(res.files.len(), 1, "expected 1 migrated tsx file, skipped: {:?}", res.skipped_files);
     let clarity = &res.files[0].content;
-    assert!(clarity.contains("pub choice Status"), "got:\n{}", clarity);
+    assert!(clarity.contains("public choice Status"), "got:\n{}", clarity);
     assert!(clarity.contains("<span className={"), "got:\n{}", clarity);
-    assert!(clarity.contains("status == \"due\""), "got:\n{}", clarity);
+    assert!(clarity.contains("status is \"due\""), "got:\n{}", clarity);
     assert!(clarity.contains("<>"), "got:\n{}", clarity);
     assert!(clarity.contains("</>"), "got:\n{}", clarity);
     assert!(clarity.contains("</span>"), "got:\n{}", clarity);
     assert!(!clarity.contains("is below span"), "got:\n{}", clarity);
-    assert!(clarity.contains("if count > 0"), "got:\n{}", clarity);
+    assert!(clarity.contains("if count is above 0 then"), "got:\n{}", clarity);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -863,11 +863,15 @@ export function fetchToken(): Observable<TokenResponse> {
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("pub type ApiRoute<V> = text like \"/api/{V}/{Int}\""), "got:\n{}", code);
-    assert!(code.contains("pub record Page<T> {"), "got:\n{}", code);
-    assert!(code.contains("pub fn wrap<T>(item: T) -> Page<T> => Page { items: [item], total: 1 }"), "got:\n{}", code);
-    assert!(code.contains("-> Observable<TokenResponse> {"), "got:\n{}", code);
-    assert!(code.contains("return requestToken().pipe(tap((token) => {\n        this.cachedToken = { token, refreshAt: Date.now() + (token.expiresIn - 60) * 1000 }\n    }))"), "got:\n{}", code);
+    assert!(code.contains("public type ApiRoute of (V (extending Text)) = text like \"/api/{V}/{Integer}\""), "got:\n{}", code);
+    assert!(code.contains("public record Page of T {"), "got:\n{}", code);
+    assert!(code.contains("public function wrap for any T(item: T) returns Page of T {\n    return Page { items: [item], total: 1 }\n}"), "got:\n{}", code);
+    assert!(code.contains("returns Observable of TokenResponse {"), "got:\n{}", code);
+    assert!(
+        code.contains("return requestToken().pipe(\n        tap with (token) {\n            set this.cachedToken to {\n                token: token,\n                refreshAt: Date.now() + (token.expires_in - 60) * 1000,\n            }\n        },\n    )"),
+        "got:\n{}",
+        code
+    );
     assert!(!code.contains(";"), "got:\n{}", code);
 }
 
@@ -909,15 +913,15 @@ export async function nextStep(
     );
 
     let code = &ts.clarity_code;
-    assert!(code.contains("pub const statuses = [\"pending\", \"failed\", \"synced\"]"), "got:\n{}", code);
-    assert!(code.contains("pub type Status = item of statuses"), "got:\n{}", code);
-    assert!(code.contains("pub type Terminal = Extract<Status, \"failed\" or \"synced\">"), "got:\n{}", code);
-    assert!(code.contains("cell: (row) => row.id"), "got:\n{}", code);
-    assert!(code.contains("names: Map<Text, Text>"), "got:\n{}", code);
-    assert!(code.contains("({ billingState, ...rest }) =>"), "got:\n{}", code);
-    assert!(code.contains("if billingState == \"draft\""), "got:\n{}", code);
+    assert!(code.contains("public constant STATUSES = [\"pending\", \"failed\", \"synced\"] as constant"), "got:\n{}", code);
+    assert!(code.contains("public type Status = item of STATUSES"), "got:\n{}", code);
+    assert!(code.contains("public type Terminal = Extract of (Status, \"failed\" or \"synced\")"), "got:\n{}", code);
+    assert!(code.contains("cell: with (row) returns row.id"), "got:\n{}", code);
+    assert!(code.contains("names: Map of Text to Text"), "got:\n{}", code);
+    assert!(code.contains("with ({ billingState, ...rest }) returns"), "got:\n{}", code);
+    assert!(code.contains("if billingState is \"draft\" then"), "got:\n{}", code);
     assert!(code.contains("loadItems(await fetchAll(names))"), "got:\n{}", code);
-    assert!(code.contains("when \"failed\" => return if loaded { \"retry\" } else { \"wait\" }"), "got:\n{}", code);
+    assert!(code.contains("when \"failed\" {\n            return if loaded then \"retry\" otherwise \"wait\"\n        }"), "got:\n{}", code);
 }
 
 #[test]
@@ -949,22 +953,22 @@ describe("AuthService", () => {
 
     let code = &ts.clarity_code;
     assert!(
-        code.contains("from \"./constants\" use { defaultVisibleColumns, ITokenResponse }"),
-        "SCREAMING_SNAKE_CASE constant should import as value name:\n{}",
+        code.contains("from \"./constants\" use { DEFAULT_VISIBLE_COLUMNS, ITokenResponse }"),
+        "SCREAMING_SNAKE_CASE constant should preserve exact constant name:\n{}",
         code
     );
     assert!(
-        code.contains("field cachedToken: { token: ITokenResponse, refreshAt: Int }?"),
-        "class field with inline object type must not be dropped:\n{}",
+        code.contains("private field cachedToken: optional { token: ITokenResponse, refreshAt: Integer }"),
+        "private class field with inline object type must preserve visibility:\n{}",
         code
     );
     assert!(
-        code.contains("var businessCentralRepository: Mocked<BusinessCentralRepository>"),
+        code.contains("variable businessCentralRepository: Mocked of BusinessCentralRepository"),
         "uninitialized typed let must not turn <T> into comparisons:\n{}",
         code
     );
     assert!(
-        code.contains("return if query.status { invoices.filter((inv) => inv == query.status) } else { invoices }"),
+        code.contains("return if query.status then invoices.filter with (inv) returns inv is query.status otherwise invoices"),
         "multiline TS ternary must stay intact and never emit 'or fail':\n{}",
         code
     );
@@ -975,7 +979,7 @@ describe("AuthService", () => {
         code
     );
     assert!(
-        code.contains("expect(defaultVisibleColumns) not to equal []"),
+        code.contains("expect(DEFAULT_VISIBLE_COLUMNS) not to equal []"),
         "negated expect matcher should read cleanly:\n{}",
         code
     );
@@ -1021,17 +1025,17 @@ pub fn admit_request(
 "#,
     );
     let rcode = &rs.clarity_code;
-    assert!(rcode.contains("expiresAt: Int"), "got:\n{}", rcode);
-    assert!(rcode.contains("probesInFlight: Int"), "got:\n{}", rcode);
+    assert!(rcode.contains("expiresAt: Integer"), "got:\n{}", rcode);
+    assert!(rcode.contains("probesInFlight: Integer"), "got:\n{}", rcode);
     assert!(rcode.contains("fromProvider: Text"), "got:\n{}", rcode);
-    assert!(rcode.contains("if state is open => fail \"open\""), "matches! should become 'is':\n{}", rcode);
-    assert!(rcode.contains("filter((x) => *x > 1)"), "inline closure should translate:\n{}", rcode);
+    assert!(rcode.contains("if state is open {\n        fail with \"open\"\n    }"), "matches! should become 'is':\n{}", rcode);
+    assert!(rcode.contains("filter with (x) returns *x is above 1") || rcode.contains("filter with (x) returns * x is above 1"), "inline closure should translate:\n{}", rcode);
     assert!(rcode.contains("(fetch_probe() or fail).parse() or fail") || rcode.contains("(fetchProbe() or fail).parse() or fail"), "chained ? should parenthesize:\n{}", rcode);
     assert!(rcode.contains("config with { expiresAt: nowMs + probe }"), "struct update should become 'with':\n{}", rcode);
-    assert!(rcode.contains("when halfOpen => ok(updated)"), "wildcard struct variant should be compact:\n{}", rcode);
-    assert!(rcode.contains("else => {}"), "empty wildcard arm should collapse:\n{}", rcode);
-    assert!(rcode.contains("pub fn admitRequest(\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
-    assert!(rcode.contains("succeed Config { expiresAt: nowMs, probesInFlight: active.length as i64, fromProvider: tenant }"), "compact 3-field struct literal should stay 1-line:\n{}", rcode);
+    assert!(rcode.contains("when halfOpen {\n            ok(updated)\n        }"), "wildcard struct variant should use explicit block:\n{}", rcode);
+    assert!(rcode.contains("otherwise {}"), "empty wildcard arm should collapse:\n{}", rcode);
+    assert!(rcode.contains("public function admitRequest(\n    tenant: Text,"), "long 5-param signature should wrap:\n{}", rcode);
+    assert!(rcode.contains("return Config { expiresAt: nowMs, probesInFlight: active.length as i64, fromProvider: tenant }"), "compact 3-field struct literal should stay 1-line:\n{}", rcode);
 
     let go = migrate_source(
         SourceLanguage::Go,
@@ -1054,10 +1058,10 @@ func Renew(lease Lease, nowSec int64, weight int64, reclaimed []string, active [
 "#,
     );
     let gcode = &go.clarity_code;
-    assert!(gcode.contains("if reclaimed is empty and active.length >= 4 {"), "got:\n{}", gcode);
+    assert!(gcode.contains("if reclaimed is empty and active.length is at least 4 {"), "got:\n{}", gcode);
     assert!(gcode.contains("base = 500 + (weight / 500) * 150"), "arithmetic spacing:\n{}", gcode);
-    assert!(gcode.contains("double = (n: Int) => n * 2"), "Go func closure:\n{}", gcode);
-    assert!(gcode.contains("lease with { expiresAt: nowSec + 30, renewals: lease.renewals + 1 }"), "Go struct copy-update folding:\n{}", gcode);
+    assert!(gcode.contains("double = with (n: Integer) returns n * 2"), "Go func closure:\n{}", gcode);
+    assert!(gcode.contains("let updated = lease with {\n        expiresAt: nowSec + 30,\n        renewals: lease.renewals + 1,\n    }"), "Go struct copy-update folding:\n{}", gcode);
 }
 
 #[test]
@@ -1120,19 +1124,347 @@ export function testHelper(rows: Payment[], criteria: Record<string, unknown>, m
 "#,
     );
     let code = &ts.clarity_code;
-    assert!(code.contains("pub use { Logger as TridensLogger, TridensClientOptions } from \"./client/tridens-client.js\""), "clean multi-line re-export:\n{}", code);
-    assert!(code.contains("pub choice PaymentSyncStep = import | wait | done | reviewLegacy"), "inline tag-only choice without waitVal:\n{}", code);
-    assert!(code.contains("pub type SyncStepOutcome = PaymentSyncResult.syncStatus or \"waiting\""), "indexed access type preserves dot:\n{}", code);
-    assert!(code.contains("fn errorMessage(err: Any) -> Text => if err is Error { err.message } else { String(err) }"), "instanceof ternary + arrow fn:\n{}", code);
-    assert!(code.contains("if status in [\"synced\", \"needs-review\"] => return true"), "repeated == folds to in [...] + guard arrow:\n{}", code);
-    assert!(code.contains("return status not in blocked"), "!xs.includes(k) folds to k not in xs:\n{}", code);
-    assert!(code.contains("async fn listIssues() handling Get('issues') => this.service.listIssues()"), "compact arrow controller method:\n{}", code);
-    assert!(code.contains("async fn retryPayment(paymentId: Int, requestBody: RetryDto) handling Post(':paymentId/retry')"), "NestJS param decorators stripped:\n{}", code);
-    assert!(code.contains("vi.fn<AxiosAdapter>((config) => Promise.reject(new Error(config.url)))"), "generic call + multiline expr arrow:\n{}", code);
-    assert!(code.contains("first = () => rows[0]"), "TS non-null assertion stripped instead of 'not':\n{}", code);
+    assert!(code.contains("public use { Logger as TridensLogger, TridensClientOptions } from \"./client/tridens-client.js\""), "clean multi-line re-export:\n{}", code);
+    assert!(code.contains("public choice PaymentSyncStep {\n    import\n    wait\n    done\n    reviewLegacy\n}"), "multi-line choice without waitVal:\n{}", code);
+    assert!(code.contains("public type SyncStepOutcome = PaymentSyncResult.syncStatus or \"waiting\""), "indexed access type preserves dot:\n{}", code);
+    assert!(code.contains("function errorMessage(err: Any) returns Text {\n    return if err is Error then err.message otherwise String(err)\n}"), "instanceof ternary in plain English:\n{}", code);
+    assert!(code.contains("if status is in [\"synced\", \"needs-review\"] {\n        return true\n    }"), "repeated == folds to is in [...] with explicit block:\n{}", code);
+    assert!(code.contains("return status is not in blocked"), "!xs.includes(k) folds to k is not in xs:\n{}", code);
+    assert!(code.contains("handling Get('issues')\n    public async function listIssues() {\n        return this.service.listIssues()\n    }"), "controller method with decorator above:\n{}", code);
+    assert!(code.contains("handling Post(':paymentId/retry')\n    public async function retryPayment(\n        paymentId: Integer (from Param('paymentId', ParseIntPipe)),\n        requestBody: RetryDto (from Body()),\n    )"), "NestJS param decorators preserved in plain English:\n{}", code);
+    assert!(code.contains("vi.fn<AxiosAdapter> with (config) returns Promise.reject(new Error(config.url))"), "generic call + multiline expr arrow:\n{}", code);
+    assert!(code.contains("first = with () returns rows[0]"), "TS non-null assertion stripped instead of 'not':\n{}", code);
     assert!(code.contains("svc = module.get(PaymentService)"), "DI module.get preserved:\n{}", code);
-    assert!(code.contains("if expected.type == \"isNull\" => return actual == none"), "arrow body translated + .type preserved + duplicate none collapsed:\n{}", code);
+    assert!(code.contains("if expected.type is \"isNull\" {\n            return actual is none\n        }"), "arrow body translated + .type preserved + duplicate none collapsed:\n{}", code);
+}
+
+#[test]
+fn preserves_ts_wire_names_constants_visibility_qualified_types_chained_indents_and_call_ternaries() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export const invoiceStatusSchema = z
+    .enum(["issued", "due", "paid", "void"])
+    .describe("invoice status");
+
+export type InvoiceStatus = z.infer<typeof invoiceStatusSchema>;
+export type RenderSlot = React.ReactNode;
+
+const BILLING_STATE_BY_TRIDENS_STATUS: Record<string, string> = {
+    DRAFT: "draft",
+    OPEN: "open",
+};
+
+export interface MspTokenResponse {
+    access_token: string;
+    expires_in: number;
+}
+
+export class JwtService {
+    private cachedToken: { token: MspTokenResponse; refreshAt: number } | undefined;
+
+    getToken(dto: { payment_status: string; tax?: number }) {
+        const label = dash(dto.tax ? formatAmount(dto.tax) : undefined);
+        const mapped = BILLING_STATE_BY_TRIDENS_STATUS[dto.payment_status.toUpperCase()];
+        return this.requestToken(label, mapped);
+    }
+
+    private requestToken(label: string, state: string): number {
+        return this.cachedToken ? this.cachedToken.token.expires_in : 0;
+    }
+}
+"#,
+    );
+    let code = &ts.clarity_code;
+    assert!(
+        code.contains("public constant invoiceStatusSchema = z\n    .enum([\"issued\", \"due\", \"paid\", \"void\"])\n    .describe(\"invoice status\")"),
+        "chained calls must keep 4-space continuation indentation:\n{}",
+        code
+    );
+    assert!(
+        code.contains("public type InvoiceStatus = z.infer of (type of invoiceStatusSchema)"),
+        "qualified generic types must not become Zinfer:\n{}",
+        code
+    );
+    assert!(
+        code.contains("public type RenderSlot = React.ReactNode"),
+        "qualified non-generic types must preserve namespace dot:\n{}",
+        code
+    );
+    assert!(
+        code.contains("constant BILLING_STATE_BY_TRIDENS_STATUS: Map of Text to Text = { DRAFT: \"draft\", OPEN: \"open\" }"),
+        "SCREAMING_SNAKE_CASE constants and uppercase lookup keys must stay intact:\n{}",
+        code
+    );
+    assert!(
+        code.contains("access_token: Text") && code.contains("expires_in: Integer"),
+        "wire snake_case interface fields must not be camelCased:\n{}",
+        code
+    );
+    assert!(
+        code.contains("private field cachedToken: optional { token: MspTokenResponse, refreshAt: Integer }"),
+        "private class field visibility must be preserved:\n{}",
+        code
+    );
+    assert!(
+        code.contains("private function requestToken("),
+        "private class method visibility must be preserved:\n{}",
+        code
+    );
+    assert!(
+        code.contains("this.cachedToken.token.expires_in"),
+        "wire property access token.expires_in must not be renamed:\n{}",
+        code
+    );
+    assert!(
+        code.contains("dto.payment_status.toUpperCase()"),
+        "wire property access dto.payment_status must not be renamed:\n{}",
+        code
+    );
+    assert!(
+        code.contains("label = dash(if dto.tax then formatAmount(dto.tax) otherwise none)"),
+        "ternary nested inside function call must translate to plain-English if/then/else:\n{}",
+        code
+    );
+
+    let iface_and_cast = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export interface BasePort {
+    readonly endpoint: string;
+}
+
+export interface TridensPort extends BasePort {
+    listInvoices(query: InvoiceQuery): Promise<ProviderInvoice[]>;
+    listInvoicesForScope(scope: TridensCdrScope): Promise<ProviderInvoice[]>;
+}
+
+@Injectable()
+export class JwtService extends BaseAuth implements AuthPort {
+    private inFlightTokenRequest: Promise<ITokenResponse> | null = null;
+
+    constructor(
+        @Inject(jwtConfig.KEY)
+        private readonly config: ConfigType<typeof jwtConfig>,
+        private readonly retries: number = 3,
+    ) {
+        this.baseUrl = this.config.baseUrl;
+    }
+
+    public getConfig(): Readonly<AuthConfig> {
+        return this.config satisfies AuthConfig;
+    }
+}
+
+export function shouldRetry(err: AxiosError): boolean {
+    const requestRetry = (err.config as RetryableRequestConfig | undefined)?.tridensRetry;
+    return requestRetry?.retryOn429 ?? false;
+}
+"#,
+    );
+    let ic = &iface_and_cast.clarity_code;
+    assert!(
+        ic.contains("readonly endpoint: Text"),
+        "interface readonly field modifier must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("public record TridensPort extending BasePort {"),
+        "interface extends clause must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("async function listInvoices(query: InvoiceQuery) returns List of ProviderInvoice"),
+        "TS interface method signatures must translate cleanly instead of mangling params:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("async function listInvoicesForScope(scope: TridensCdrScope) returns List of ProviderInvoice"),
+        "TS interface method signatures must preserve parameter names:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("marked with Injectable()\npublic class JwtService extending BaseAuth implementing AuthPort {"),
+        "class decorator, extends, and implements must all be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("private field inFlightTokenRequest: optional Promise of ITokenResponse = none"),
+        "Promise type on fields must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("needs config: ConfigType of (type of jwtConfig) using Inject(jwtConfig.KEY)"),
+        "constructor @Inject decorator must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("needs retries: Integer (default 3)"),
+        "constructor default value must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("on create {\n        set this.baseUrl to this.config.baseUrl\n    }"),
+        "constructor body must be preserved inside `on create`:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("returns Readonly of AuthConfig") && ic.contains("this.config satisfying AuthConfig"),
+        "Readonly<T> and satisfies must be preserved:\n{}",
+        ic
+    );
+    assert!(
+        ic.contains("let requestRetry = get tridensRetry (or none)\n        from err.config as optional RetryableRequestConfig"),
+        "parenthesized TS type cast + optional member access must use goal-first Option A:\n{}",
+        ic
+    );
+}
+
+#[test]
+fn formats_trailing_callbacks_and_multiline_pipes_across_ts_go_and_rust() {
+    let ts = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+export function fetchData(items: number[], ms: number) {
+    const stream = this.requestToken().pipe(
+        tap((token) => {
+            this.cachedToken = { token, refreshAt: Date.now() + (token.expires_in - 60) * 1000 };
+        }),
+        map((response) => response.data),
+    );
+    const chained = items.filter((x) => x > 0).map((x) => x * 2);
+    const count = items.filter((x) => x > 0).length;
+    const delayed = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            resolve(true);
+        }, ms);
+        return timer;
+    });
+    const reviewed = this.resolveReview(id, count, (payment) => ({
+        syncStatus: "pending",
+        claimCount: payment.claimCount ?? 0,
+    }));
+    it.each([1, 2])("handles %d", (n) => {
+        expect(n).toBe(n);
+    });
+    return { stream, chained, count, delayed, reviewed };
+}
+"#,
+    );
+    let tcode = &ts.clarity_code;
+    assert!(
+        tcode.contains("this.requestToken().pipe(\n        tap with (token) {\n            set this.cachedToken to {\n                token: token,\n                refreshAt: Date.now() + (token.expires_in - 60) * 1000,\n            }\n        },\n        map with (response) returns response.data,\n    )"),
+        "multi-step TS pipe must break onto one step per line with trailing with:\n{}",
+        tcode
+    );
+    assert!(
+        tcode.contains("let chained = items.filter(with (x) returns x is above 0).map with (x) returns x * 2"),
+        "intermediate returns callback in chain must keep parens to preserve precedence:\n{}",
+        tcode
+    );
+    assert!(
+        tcode.contains("let count = items.filter(with (x) returns x is above 0).length"),
+        "returns callback before .length must keep parens:\n{}",
+        tcode
+    );
+    assert!(
+        tcode.contains("let delayed = new Promise with (resolve) {\n        let timer = setTimeout(with () {\n            resolve(true)\n        }, ms)"),
+        "new Promise uses trailing with while setTimeout keeps parens for trailing ms arg:\n{}",
+        tcode
+    );
+    assert!(
+        tcode.contains("let reviewed = this.resolveReview(id, count) with (payment) returns ({"),
+        "short prefix args pull trailing callback outside parens:\n{}",
+        tcode
+    );
+    assert!(
+        tcode.contains("it.each([1, 2])(\n        \"handles %d\",\n        with (n) {\n            expect(n) to be n\n        },\n    )"),
+        "curried call ending in ')' keeps multi-line parens instead of misattaching trailing with:\n{}",
+        tcode
+    );
+
+    let go = migrate_source(
+        SourceLanguage::Go,
+        r#"package pipeline
+
+func Run(items []int64, events Stream) {
+    slices.SortFunc(items, func(a int64, b int64) int64 { return a - b })
+    events.Pipe(
+        tap(func(token Token) {
+            save(token)
+        }),
+        mapFn(func(res Response) Data { return res.Data }),
+    )
+}
+"#,
+    );
+    let gcode = &go.clarity_code;
+    assert!(
+        gcode.contains("slices.sortFunc(items) with (a: Integer, b: Integer) returns a - b"),
+        "Go trailing callback with prefix arg:\n{}",
+        gcode
+    );
+    assert!(
+        gcode.contains("events.pipe(\n        tap with (token: Token) {\n            save(token)\n        },\n        mapFn with (res: Response) returns res.data,\n    )"),
+        "Go multi-step pipe with trailing callbacks:\n{}",
+        gcode
+    );
+
+    let rs = migrate_source(
+        SourceLanguage::Rust,
+        r#"
+pub fn run(nums: Vec<i64>, events: Stream) {
+    let doubled = nums.iter().filter(|x| *x > 1).map(|x| x * 2).collect();
+    let total = nums.iter().fold(0, |acc, x| acc + x);
+    events.pipe(
+        tap(|token| {
+            save(token);
+        }),
+        map(|res| res.data),
+    );
+}
+"#,
+    );
+    let rcode = &rs.clarity_code;
+    assert!(
+        rcode.contains("let doubled = nums.filter(with (x) returns * x is above 1).map with (x) returns x * 2")
+            || rcode.contains("let doubled = nums.filter(with (x) returns *x is above 1).map with (x) returns x * 2"),
+        "Rust chained closure keeps parens on intermediate step and uses trailing with on final step:\n{}",
+        rcode
+    );
+    assert!(
+        rcode.contains("let total = nums.fold(0) with (acc, x) returns acc + x"),
+        "Rust fold with prefix arg uses trailing with:\n{}",
+        rcode
+    );
+    assert!(
+        rcode.contains("events.pipe(\n        tap with (token) {\n            save(token)\n        },\n        map with (res) returns res.data,\n    )"),
+        "Rust multi-step pipe with trailing callbacks:\n{}",
+        rcode
+    );
 }
 
 
 
+
+#[test]
+fn preserves_the_scope_of_a_deferred_collection_update() {
+    let result = migrate_source(
+        SourceLanguage::TypeScript,
+        r#"
+function reserve(ctx: StageContext, deps: Deps) {
+    ctx.defer(() => {
+        deps.releaseLog.push("unlock");
+    });
+    return true;
+}
+"#,
+    );
+    assert!(
+        result.clarity_code.contains(
+            "ctx.defer with () {\n        deps.releaseLog.push(\"unlock\")\n    }\n    return true"
+        ),
+        "{}",
+        result.clarity_code
+    );
+}

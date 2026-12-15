@@ -4,11 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::migrate::MigratedSource;
 use crate::migrate::common::{
-    find_matching_delim, find_plain_assignment, find_top_level, format_action_decl,
-    format_action_signature, format_assignment_stmt, format_choice_decl, format_compact_if_expr,
-    format_if_branch_chain, format_list_type, format_match_arm, format_optional_type,
-    format_record_literal, indent_lines, line_number_at, rewrite_rust_common_expr,
-    simplify_clarity_idioms, split_block_statements, split_top_level, strip_c_style_comments,
+    find_call_open_paren, find_matching_delim, find_plain_assignment, find_top_level,
+    format_action_decl, format_action_signature, format_assignment_stmt, format_call_with_args,
+    format_choice_decl, format_compact_if_expr, format_compound_assignment_stmt,
+    format_generic_type_usage, format_if_branch_chain, format_list_type, format_match_arm,
+    format_optional_type, format_record_literal, indent_lines, line_number_at,
+    rewrite_rust_common_expr, simplify_clarity_idioms, split_block_statements, split_top_level,
+    strip_c_style_comments,
 };
 use crate::migrate::naming::{
     to_clarity_action_name, to_clarity_type_name, to_clarity_value_name, to_clarity_variant_name,
@@ -23,6 +25,7 @@ struct RustMigrator {
     ident_map: HashMap<String, String>,
     known_records: HashSet<String>,
     known_enums: HashSet<String>,
+    declared_mods: HashSet<String>,
 }
 
 pub fn migrate_rust_source(source: &str) -> MigratedSource {
@@ -36,6 +39,7 @@ pub fn migrate_rust_source(source: &str) -> MigratedSource {
         ident_map: HashMap::new(),
         known_records: HashSet::new(),
         known_enums: HashSet::new(),
+        declared_mods: HashSet::new(),
     };
     m.migrate_all();
     MigratedSource {
@@ -100,6 +104,12 @@ impl RustMigrator {
                 let semi = after_pub.find(';').unwrap_or(usize::MAX);
                 let brace = after_pub.find('{').unwrap_or(usize::MAX);
                 if semi < brace {
+                    let mod_name = after_pub["mod".len()..semi].trim();
+                    if !mod_name.is_empty()
+                        && mod_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        self.declared_mods.insert(mod_name.to_string());
+                    }
                     pos += pub_len + semi + 1;
                     continue;
                 }
@@ -112,7 +122,7 @@ impl RustMigrator {
                     if !self.out.is_empty() && !self.out.ends_with("\n\n") {
                         self.out.push('\n');
                     }
-                    let vis = if is_public { "pub " } else { "" };
+                    let vis = if is_public { "public " } else { "" };
                     self.out.push_str(&format!(
                         "// {}module {} {{\n",
                         vis,
@@ -257,10 +267,19 @@ impl RustMigrator {
         }
 
         // Local crate/super import: `use crate::pricing::{LineItem, calculate_subtotal}` or `use crate::codegen`
+        // Local module import: `use crate::foo::bar;`, `use super::...`, `use self::...`,
+        // or `use helper::bar;` when `mod helper;` was declared in this file.
+        let declared_local = rest
+            .split("::")
+            .next()
+            .map(str::trim)
+            .filter(|head| self.declared_mods.contains(*head))
+            .map(|_| rest);
         if let Some(local) = rest
             .strip_prefix("crate::")
             .or_else(|| rest.strip_prefix("super::"))
             .or_else(|| rest.strip_prefix("self::"))
+            .or(declared_local)
         {
             if let Some((mod_path, syms_raw)) = local.rsplit_once("::") {
                 let rel_path = format!("./{}", mod_path.replace("::", "/"));
@@ -311,9 +330,38 @@ impl RustMigrator {
             return;
         }
 
-        // External crate import: `use slug::slugify;` -> `from rust "slug" as slug`
+        // External crate import: `use other_crate::calc_tax;` or `use other_crate::{a, b};`
         let crate_name = rest.split("::").next().unwrap_or(rest).trim();
-        if !crate_name.is_empty() && crate_name != "std" {
+        if !crate_name.is_empty() && !matches!(crate_name, "std" | "core" | "alloc") {
+            if let Some((_, syms_raw)) = rest.split_once("::")
+                && !syms_raw.contains("::")
+            {
+                let syms_inner = syms_raw.trim().trim_start_matches('{').trim_end_matches('}');
+                let mut names = Vec::new();
+                for item in syms_inner.split(',') {
+                    let item = item.trim();
+                    if item.is_empty() || item == "*" {
+                        continue;
+                    }
+                    let orig = item.split(" as ").next().unwrap_or(item).trim();
+                    let alias = item.split(" as ").nth(1).map(str::trim).unwrap_or(orig);
+                    let cname = if orig.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        to_clarity_type_name(orig)
+                    } else {
+                        to_clarity_value_name(orig)
+                    };
+                    self.ident_map.insert(alias.to_string(), cname.clone());
+                    names.push(cname);
+                }
+                if !names.is_empty() {
+                    self.out.push_str(&format!(
+                        "from rust \"{}\" use {{ {} }}\n",
+                        crate_name,
+                        names.join(", ")
+                    ));
+                    return;
+                }
+            }
             let alias = to_clarity_value_name(crate_name);
             self.ident_map.insert(crate_name.to_string(), alias.clone());
             self.out
@@ -341,7 +389,7 @@ impl RustMigrator {
             if !self.out.is_empty() && !self.out.ends_with("\n\n") {
                 self.out.push('\n');
             }
-            let vis = if is_public { "pub " } else { "" };
+            let vis = if is_public { "public " } else { "" };
             self.out
                 .push_str(&format!("{}record {} {{}}\n\n", vis, clarity_name));
             return Some(kw_offset + semi + 1);
@@ -361,7 +409,7 @@ impl RustMigrator {
             if !self.out.is_empty() && !self.out.ends_with("\n\n") {
                 self.out.push('\n');
             }
-            let vis = if is_public { "pub " } else { "" };
+            let vis = if is_public { "public " } else { "" };
             self.out
                 .push_str(&format!("{}record {} {{\n", vis, clarity_name));
             let elems: Vec<&str> = split_top_level(&after_kw[lp + 1..rp], ',', true)
@@ -405,7 +453,7 @@ impl RustMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         self.out
             .push_str(&format!("{}record {} {{\n", vis, clarity_name));
         for field in split_top_level(&rest[lb + 1..rb], ',', true) {
@@ -442,7 +490,7 @@ impl RustMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         let mut variants: Vec<(String, Vec<(String, String)>)> = Vec::new();
 
         for variant in split_top_level(&rest[lb + 1..rb], ',', true) {
@@ -509,7 +557,7 @@ impl RustMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         self.out.push_str(&format!(
             "{}type {} = {}\n\n",
             vis,
@@ -535,13 +583,13 @@ impl RustMigrator {
         let cname = to_clarity_value_name(raw_name);
         self.ident_map.insert(raw_name.to_string(), cname.clone());
         let val = self.translate_expr(rhs.trim(), &self.ident_map);
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         if let Some(ty) = ty_opt {
             self.out
-                .push_str(&format!("{}const {}: {} = {}\n\n", vis, cname, ty, val));
+                .push_str(&format!("{}constant {}: {} = {}\n\n", vis, cname, ty, val));
         } else {
             self.out
-                .push_str(&format!("{}const {} = {}\n\n", vis, cname, val));
+                .push_str(&format!("{}constant {} = {}\n\n", vis, cname, val));
         }
     }
 
@@ -563,7 +611,7 @@ impl RustMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         self.out
             .push_str(&format!("// {}interface {} {{\n", vis, clarity_name));
 
@@ -628,15 +676,15 @@ impl RustMigrator {
                         let ret_clause = ret_raw
                             .map(|r| {
                                 let m = map_rust_type(r, &pmap);
-                                if m == "Void" {
+                                if m == "Nothing" {
                                     String::new()
                                 } else {
-                                    format!(" -> {}", m)
+                                    format!(" returns {}", m)
                                 }
                             })
                             .unwrap_or_default();
                         self.out.push_str(&format!(
-                            "//     {}fn {}({}){}\n",
+                            "//     {}function {}({}){}\n",
                             async_kw,
                             mname,
                             plist.join(", "),
@@ -657,6 +705,7 @@ impl RustMigrator {
                         ident_map: self.ident_map.clone(),
                         known_records: self.known_records.clone(),
                         known_enums: self.known_enums.clone(),
+                        declared_mods: self.declared_mods.clone(),
                     };
                     sub.emit_fn(&mrest[..=mrb], false, Some(&clarity_name), line);
                     for l in sub.out.lines() {
@@ -818,11 +867,11 @@ impl RustMigrator {
         let (ret_clause, is_fallible, has_return_value) = match ret_raw {
             Some(r) => {
                 let mapped = map_rust_type(r, &local_map);
-                let fallible = mapped.contains(" ! ");
-                if mapped == "Void" {
+                let fallible = mapped.contains(" or error ") || mapped.contains(" ! ");
+                if mapped == "Nothing" {
                     (String::new(), false, false)
                 } else {
-                    (format!(" -> {}", mapped), fallible, true)
+                    (format!(" returns {}", mapped), fallible, true)
                 }
             }
             None => (String::new(), false, false),
@@ -831,10 +880,10 @@ impl RustMigrator {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
         }
-        let vis = if is_public { "pub " } else { "" };
+        let vis = if is_public { "public " } else { "" };
         let async_kw = if is_async { "async " } else { "" };
         let sig = format_action_signature(
-            &format!("{}{}fn ", vis, async_kw),
+            &format!("{}{}function ", vis, async_kw),
             &clarity_name,
             "",
             &params,
@@ -897,7 +946,7 @@ impl RustMigrator {
                             let fallback_pat = if pat.starts_with("some(") || pat == "some" {
                                 "none"
                             } else {
-                                "else"
+                                "otherwise"
                             };
                             let else_body = self.translate_block(
                                 &after_else[elb + 1..erb],
@@ -913,19 +962,19 @@ impl RustMigrator {
                             };
                             if bound_vals.len() == 1 {
                                 let b = &bound_vals[0];
-                                out.push_str(&format!("{} = match {} {{\n", b, scrutinee));
-                                out.push_str(&format!("    when {} => {}\n", pat, b));
+                                out.push_str(&format!("let {} = match {} {{\n", b, scrutinee));
+                                out.push_str(&format!("    when {} {{ {} }}\n", pat, b));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             } else if bound_vals.len() > 1 {
                                 let tup = format!("({})", bound_vals.join(", "));
-                                out.push_str(&format!("{} = match {} {{\n", tup, scrutinee));
-                                out.push_str(&format!("    when {} => {}\n", pat, tup));
+                                out.push_str(&format!("let {} = match {} {{\n", tup, scrutinee));
+                                out.push_str(&format!("    when {} {{ {} }}\n", pat, tup));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             } else {
                                 out.push_str(&format!("match {} {{\n", scrutinee));
-                                out.push_str(&format!("    when {} => {{}}\n", pat));
+                                out.push_str(&format!("    when {} {{}}\n", pat));
                                 out.push_str(&format_match_arm(fallback_pat, None, &else_body));
                                 out.push_str("}\n");
                             }
@@ -975,15 +1024,15 @@ impl RustMigrator {
                                 local_map.insert(raw_v.to_string(), cv.clone());
                             }
                             if m {
-                                vars.push(format!("var {}", cv));
+                                vars.push(format!("variable {}", cv));
                             } else {
                                 vars.push(cv);
                             }
                         }
                         if let Some(ty) = ty_ann {
-                            out.push_str(&format!("({}): {} = {}\n", vars.join(", "), ty, expr));
+                            out.push_str(&format!("let ({}): {} = {}\n", vars.join(", "), ty, expr));
                         } else {
-                            out.push_str(&format!("({}) = {}\n", vars.join(", "), expr));
+                            out.push_str(&format!("let ({}) = {}\n", vars.join(", "), expr));
                         }
                         continue;
                     }
@@ -1012,7 +1061,7 @@ impl RustMigrator {
                             }
                             fields.push(cv);
                         }
-                        out.push_str(&format!("{} {{ {} }} = {}\n", clarity_ty, fields.join(", "), expr));
+                        out.push_str(&format!("let {} {{ {} }} = {}\n", clarity_ty, fields.join(", "), expr));
                         continue;
                     }
 
@@ -1023,7 +1072,7 @@ impl RustMigrator {
                     };
                     let cvar = to_clarity_value_name(raw_var);
                     local_map.insert(raw_var.to_string(), cvar.clone());
-                    let mut_kw = if is_mut { "var " } else { "" };
+                    let mut_kw = if is_mut { "variable " } else { "let " };
                     if let Some(ty) = ty_ann {
                         out.push_str(&format!("{}{}: {} = {}\n", mut_kw, cvar, ty, expr));
                     } else {
@@ -1044,7 +1093,7 @@ impl RustMigrator {
                     };
                     let cvar = to_clarity_value_name(raw_var);
                     local_map.insert(raw_var.to_string(), cvar.clone());
-                    let mut_kw = if is_mut { "var " } else { "" };
+                    let mut_kw = if is_mut { "variable " } else { "let " };
                     if let Some(ty) = ty_ann {
                         out.push_str(&format!("{}{}: {} = none\n", mut_kw, cvar, ty));
                     } else {
@@ -1175,7 +1224,7 @@ impl RustMigrator {
                 continue;
             }
 
-            // `map.insert(k, v)` -> `map[k] = v`
+            // `map.insert(k, v)` -> `set map[k] to v`
             if let Some((lhs, rhs)) = s.split_once(".insert(")
                 && let Some(inner) = rhs.strip_suffix(')')
                 && is_simple_receiver(lhs)
@@ -1185,7 +1234,7 @@ impl RustMigrator {
                     let target = self.translate_expr(lhs.trim(), local_map);
                     let k = self.translate_expr(args[0].trim(), local_map);
                     let v = self.translate_expr(args[1].trim(), local_map);
-                    out.push_str(&format!("{}[{}] = {}\n", target, k, v));
+                    out.push_str(&format!("set {}[{}] to {}\n", target, k, v));
                     continue;
                 }
             }
@@ -1205,25 +1254,29 @@ impl RustMigrator {
             if let Some((lhs, rhs)) = s.split_once("+=") {
                 let target = self.translate_expr(lhs.trim(), local_map);
                 let val = self.translate_expr(rhs.trim(), local_map);
-                out.push_str(&format!("{} += {}\n", target, val));
+                out.push_str(&format_compound_assignment_stmt(&target, "+=", &val));
+                out.push('\n');
                 continue;
             }
             if let Some((lhs, rhs)) = s.split_once("-=") {
                 let target = self.translate_expr(lhs.trim(), local_map);
                 let val = self.translate_expr(rhs.trim(), local_map);
-                out.push_str(&format!("{} -= {}\n", target, val));
+                out.push_str(&format_compound_assignment_stmt(&target, "-=", &val));
+                out.push('\n');
                 continue;
             }
             if let Some((lhs, rhs)) = s.split_once("*=") {
                 let target = self.translate_expr(lhs.trim(), local_map);
                 let val = self.translate_expr(rhs.trim(), local_map);
-                out.push_str(&format!("{} *= {}\n", target, val));
+                out.push_str(&format_compound_assignment_stmt(&target, "*=", &val));
+                out.push('\n');
                 continue;
             }
             if let Some((lhs, rhs)) = s.split_once("/=") {
                 let target = self.translate_expr(lhs.trim(), local_map);
                 let val = self.translate_expr(rhs.trim(), local_map);
-                out.push_str(&format!("{} /= {}\n", target, val));
+                out.push_str(&format_compound_assignment_stmt(&target, "/=", &val));
+                out.push('\n');
                 continue;
             }
 
@@ -1261,10 +1314,10 @@ impl RustMigrator {
         let s = raw.trim();
         if is_fallible {
             if let Some(inner) = s.strip_prefix("Ok(").and_then(|r| r.strip_suffix(')')) {
-                return format!("succeed {}\n", self.translate_expr(inner, local_map));
+                return format!("return {}\n", self.translate_expr(inner, local_map));
             }
             if let Some(inner) = s.strip_prefix("Err(").and_then(|r| r.strip_suffix(')')) {
-                return format!("fail {}\n", self.translate_expr(inner, local_map));
+                return format!("fail with {}\n", self.translate_expr(inner, local_map));
             }
         }
         format!("return {}\n", self.translate_expr(s, local_map))
@@ -1296,16 +1349,16 @@ impl RustMigrator {
         let fallback = if pat.starts_with("some(") || pat == "some" {
             "none"
         } else {
-            "else"
+            "otherwise"
         };
 
         let mut out = String::from("while true {\n");
         out.push_str(&format!("    match {} {{\n", scrutinee));
         out.push_str(&indent_lines(&format_match_arm(&pat, None, &body), 4));
-        if fallback == "else" {
-            out.push_str("        else => break\n");
+        if fallback == "otherwise" {
+            out.push_str("        otherwise {\n            break\n        }\n");
         } else {
-            out.push_str(&format!("        when {} => break\n", fallback));
+            out.push_str(&format!("        when {} {{\n            break\n        }}\n", fallback));
         }
         out.push_str("    }\n}\n");
         Some(out)
@@ -1354,7 +1407,7 @@ impl RustMigrator {
         {
             "none"
         } else {
-            "else"
+            "otherwise"
         };
 
         let mut out = format!("match {} {{\n", scrutinee);
@@ -1396,10 +1449,10 @@ impl RustMigrator {
                 );
                 out.push_str(&format_match_arm(fallback_arm_pat, None, &else_body));
             }
-        } else if fallback_arm_pat == "else" {
-            out.push_str("    else => {}\n");
+        } else if fallback_arm_pat == "otherwise" {
+            out.push_str("    otherwise {}\n");
         } else {
-            out.push_str(&format!("    when {} => {{}}\n", fallback_arm_pat));
+            out.push_str(&format!("    when {} {{}}\n", fallback_arm_pat));
         }
         out.push_str("}\n");
         Some(out)
@@ -1502,14 +1555,14 @@ impl RustMigrator {
         let iter_trim = iter_raw.trim();
         let loop_hdr = if let Some((start, end)) = iter_trim.split_once("..=") {
             format!(
-                "for {} in {}..={}",
+                "for each {} in {}..={}",
                 cvar,
                 self.translate_expr(start, local_map),
                 self.translate_expr(end, local_map)
             )
         } else if let Some((start, end)) = iter_trim.split_once("..") {
             format!(
-                "for {} in {}..{}",
+                "for each {} in {}..{}",
                 cvar,
                 self.translate_expr(start, local_map),
                 self.translate_expr(end, local_map)
@@ -1521,7 +1574,7 @@ impl RustMigrator {
                 .unwrap_or(iter_trim)
                 .trim_start_matches('&');
             format!(
-                "for {} in {}",
+                "for each {} in {}",
                 cvar,
                 self.translate_expr(clean_iter, local_map)
             )
@@ -1595,6 +1648,19 @@ impl RustMigrator {
     }
 
     fn translate_expr(&self, raw: &str, local_map: &HashMap<String, String>) -> String {
+        self.translate_expr_impl(raw, local_map, true)
+    }
+
+    fn translate_sub_expr(&self, raw: &str, local_map: &HashMap<String, String>) -> String {
+        self.translate_expr_impl(raw, local_map, false)
+    }
+
+    fn translate_expr_impl(
+        &self,
+        raw: &str,
+        local_map: &HashMap<String, String>,
+        allow_open_trailing: bool,
+    ) -> String {
         let mut s = raw.trim().trim_end_matches(';').trim();
         if s.is_empty() {
             return String::new();
@@ -1608,7 +1674,7 @@ impl RustMigrator {
         // Strip `.to_string()`, `.to_owned()`, `.clone()`, `.into()`
         for suffix in [".to_string()", ".to_owned()", ".clone()", ".into()"] {
             if let Some(stripped) = s.strip_suffix(suffix) {
-                return self.translate_expr(stripped, local_map);
+                return self.translate_expr_impl(stripped, local_map, allow_open_trailing);
             }
         }
 
@@ -1899,6 +1965,36 @@ impl RustMigrator {
             }
         }
 
+        // Standalone Rust closure `|x| expr` / `move |x| { ... }`
+        if (s.starts_with('|') || s.starts_with("move |"))
+            && let Some(translated) = self.try_translate_rust_closure(s, local_map)
+        {
+            return translated;
+        }
+
+        // Calls containing inline Rust closures (`xs.iter().filter(|x| *x > 1).collect()`,
+        // `stream.pipe(tap(|token| { ... }), map(|r| r.data))`, `xs.fold(0, |a, b| a + b)`)
+        let call_candidate = s.strip_suffix(".collect()").unwrap_or(s).trim();
+        if call_candidate.contains('|')
+            && call_candidate.ends_with(')')
+            && let Some(lp) = find_call_open_paren(call_candidate)
+        {
+            let callee_raw = call_candidate[..lp].trim();
+            let args_inner = &call_candidate[lp + 1..call_candidate.len() - 1];
+            if !callee_raw.is_empty() && !callee_raw.ends_with('|') && !callee_raw.ends_with("=>") {
+                let callee = self.translate_sub_expr(callee_raw, local_map);
+                let args: Vec<String> = split_rust_call_args(args_inner)
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| self.translate_expr(a, local_map))
+                    .collect();
+                if args.iter().any(|a| a.contains("with (")) {
+                    return format_call_with_args(&callee, &args, allow_open_trailing);
+                }
+            }
+        }
+
         // Rewrite inline nested macros (`matches!(...)`, `format!(...)`, `vec![...]`)
         // and Rust closures before falling back to common expression rewriting.
         let pre = self.rewrite_inline_macros_and_closures(s, local_map);
@@ -1921,6 +2017,9 @@ impl RustMigrator {
             return None;
         }
         let body_raw = after_first[close_bar + 1..].trim();
+        if body_raw.is_empty() {
+            return None;
+        }
         let mut closure_map = local_map.clone();
         let mut params = Vec::new();
         for p in split_top_level(params_raw, ',', true) {
@@ -1944,13 +2043,59 @@ impl RustMigrator {
                 params.push(cname);
             }
         }
-        let inner_body = if body_raw.starts_with('{') && body_raw.ends_with('}') {
-            body_raw[1..body_raw.len() - 1].trim()
-        } else {
-            body_raw
-        };
-        let translated_body = self.translate_expr(inner_body, &closure_map);
-        Some(format!("({}) => {}", params.join(", "), translated_body))
+        let header = format!("with ({})", params.join(", "));
+        if body_raw.starts_with('{') && body_raw.ends_with('}') {
+            let inner_body = body_raw[1..body_raw.len() - 1].trim();
+            if inner_body.is_empty() {
+                return Some(format!("{} {{}}", header));
+            }
+            if inner_body.contains('\n') || inner_body.contains(';') {
+                let stmts = split_block_statements(inner_body);
+                let mut rendered = Vec::new();
+                for st in stmts {
+                    let st = st.trim().trim_end_matches(';').trim();
+                    if st.is_empty() {
+                        continue;
+                    }
+                    if let Some(ret) = st.strip_prefix("return ") {
+                        rendered.push(format!(
+                            "return {}",
+                            self.translate_expr(ret.trim(), &closure_map)
+                        ));
+                    } else if let Some(after_let) = st.strip_prefix("let ") {
+                        let (is_mut, rest_let) = if let Some(m) = after_let.strip_prefix("mut ") {
+                            (true, m.trim())
+                        } else {
+                            (false, after_let.trim())
+                        };
+                        if let Some(eq) = find_plain_assignment(rest_let) {
+                            let raw_var = rest_let[..eq].trim();
+                            let cvar = to_clarity_value_name(raw_var);
+                            closure_map.insert(raw_var.to_string(), cvar.clone());
+                            let rhs = self.translate_expr(rest_let[eq + 1..].trim(), &closure_map);
+                            if is_mut {
+                                rendered.push(format!("variable {} = {}", cvar, rhs));
+                            } else {
+                                rendered.push(format!("let {} = {}", cvar, rhs));
+                            }
+                        } else {
+                            rendered.push(self.translate_expr(st, &closure_map));
+                        }
+                    } else if let Some(eq) = find_plain_assignment(st) {
+                        let lhs = self.translate_expr(st[..eq].trim(), &closure_map);
+                        let rhs = self.translate_expr(st[eq + 1..].trim(), &closure_map);
+                        rendered.push(format_assignment_stmt(&lhs, &rhs));
+                    } else {
+                        rendered.push(self.translate_expr(st, &closure_map));
+                    }
+                }
+                return Some(format!("{} {{\n{}\n}}", header, rendered.join("\n")));
+            }
+            let translated_body = self.translate_expr(inner_body, &closure_map);
+            return Some(format!("{} returns {}", header, translated_body));
+        }
+        let translated_body = self.translate_expr(body_raw, &closure_map);
+        Some(format!("{} returns {}", header, translated_body))
     }
 
     fn rewrite_inline_macros_and_closures(
@@ -2204,9 +2349,9 @@ impl RustMigrator {
                     if args.len() > 2 {
                         let msg =
                             translate_rust_format_args(&args[2..].join(", "), local_map, self);
-                        Some(format!("assert ({} == {}) with ({})", lhs, rhs, msg))
+                        Some(format!("assert ({} is {}) with ({})", lhs, rhs, msg))
                     } else {
-                        Some(format!("assert ({} == {})", lhs, rhs))
+                        Some(format!("assert ({} is {})", lhs, rhs))
                     }
                 } else {
                     Some(format!("assert ({})", self.translate_expr(inner, local_map)))
@@ -2217,7 +2362,7 @@ impl RustMigrator {
                 if args.len() >= 2 {
                     let lhs = self.translate_expr(args[0].trim(), local_map);
                     let rhs = self.translate_expr(args[1].trim(), local_map);
-                    Some(format!("assert ({} != {})", lhs, rhs))
+                    Some(format!("assert ({} is not {})", lhs, rhs))
                 } else {
                     Some(format!("assert ({})", self.translate_expr(inner, local_map)))
                 }
@@ -2240,7 +2385,7 @@ impl RustMigrator {
                         Some(format!("{} is {}", scrutinee, pat))
                     } else {
                         Some(format!(
-                            "match {} {{ when {} => true, else => false }}",
+                            "match {} {{ when {} {{ true }} otherwise {{ false }} }}",
                             scrutinee, pat
                         ))
                     }
@@ -2254,7 +2399,7 @@ impl RustMigrator {
                 } else {
                     translate_rust_format_args(inner, local_map, self)
                 };
-                Some(format!("fail {}", msg))
+                Some(format!("fail with {}", msg))
             }
             "todo" => {
                 let msg = if inner.is_empty() {
@@ -2262,7 +2407,7 @@ impl RustMigrator {
                 } else {
                     translate_rust_format_args(inner, local_map, self)
                 };
-                Some(format!("fail {}", msg))
+                Some(format!("fail with {}", msg))
             }
             "unimplemented" => {
                 let msg = if inner.is_empty() {
@@ -2270,7 +2415,7 @@ impl RustMigrator {
                 } else {
                     translate_rust_format_args(inner, local_map, self)
                 };
-                Some(format!("fail {}", msg))
+                Some(format!("fail with {}", msg))
             }
             "unreachable" => {
                 let msg = if inner.is_empty() {
@@ -2278,7 +2423,7 @@ impl RustMigrator {
                 } else {
                     translate_rust_format_args(inner, local_map, self)
                 };
-                Some(format!("fail {}", msg))
+                Some(format!("fail with {}", msg))
             }
             "dbg" => Some(format!("print({})", self.translate_expr(inner, local_map))),
             "env" | "option_env" => Some(format!(
@@ -2317,7 +2462,7 @@ impl RustMigrator {
     }
 }
 
-/// Scans `<ident_or_path>! <(|[|{>` at the start of `s`, returning
+/// Scans `<ident_or_path>! <(|[|{>` at the start of `s`, returns
 /// `(path_end, open_delim_pos, open_ch, close_ch)`.
 fn scan_macro_call_header(s: &str) -> Option<(usize, usize, u8, u8)> {
     let bytes = s.as_bytes();
@@ -2391,6 +2536,67 @@ fn is_simple_receiver(s: &str) -> bool {
         && !t.contains('-')
         && !t.contains('*')
         && !t.contains('/')
+}
+
+/// Splits Rust call arguments on top-level commas without splitting commas inside
+/// closure parameter lists (`|acc, x| acc + x` or `move |a, b| ...`).
+fn split_rust_call_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_brace = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut in_closure_params = false;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            b'|' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                if in_closure_params {
+                    in_closure_params = false;
+                } else {
+                    let prefix = s[start..i].trim();
+                    if prefix.is_empty() || prefix == "move" {
+                        in_closure_params = true;
+                    }
+                }
+            }
+            b',' if depth_paren == 0
+                && depth_brace == 0
+                && depth_bracket == 0
+                && !in_closure_params =>
+            {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
 }
 
 fn strip_rust_chain_noise(s: &str) -> String {
@@ -2470,7 +2676,7 @@ fn translate_single_rust_pattern(
     let p = p.trim();
     if p == "_" {
         return if is_top_level {
-            "else".to_string()
+            "otherwise".to_string()
         } else {
             "_".to_string()
         };
@@ -2802,13 +3008,13 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
             let ret_part = fn_t[rp + 1..].trim();
             if let Some(ret) = ret_part.strip_prefix("->") {
                 return format!(
-                    "fn({}) -> {}",
+                    "function({}) returns {}",
                     params.join(", "),
                     map_rust_type(ret.trim(), ident_map)
                 );
             }
             let _ = after;
-            return format!("fn({})", params.join(", "));
+            return format!("function({})", params.join(", "));
         }
     }
 
@@ -2816,7 +3022,7 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         return format_list_type(&map_rust_type(inner, ident_map));
     }
     if let Some(inner) = unwrap_angle(t, "HashSet").or_else(|| unwrap_angle(t, "BTreeSet")) {
-        return format!("Set<{}>", map_rust_type(inner, ident_map));
+        return format_generic_type_usage("Set", &[map_rust_type(inner, ident_map)]);
     }
     if let Some(inner) = unwrap_angle(t, "Option") {
         return format_optional_type(&map_rust_type(inner, ident_map));
@@ -2828,20 +3034,20 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
         let parts = split_top_level(inner, ',', true);
         if parts.len() == 2 {
             return format!(
-                "{} ! {}",
+                "{} or error {}",
                 map_rust_type(parts[0], ident_map),
                 map_rust_type(parts[1], ident_map)
             );
         }
         if parts.len() == 1 {
-            return format!("{} ! Error", map_rust_type(parts[0], ident_map));
+            return format!("{} or error Error", map_rust_type(parts[0], ident_map));
         }
     }
     if let Some(inner) = unwrap_angle(t, "HashMap").or_else(|| unwrap_angle(t, "BTreeMap")) {
         let parts = split_top_level(inner, ',', true);
         if parts.len() == 2 {
             return format!(
-                "Map<{}, {}>",
+                "Map of {} to {}",
                 map_rust_type(parts[0], ident_map),
                 map_rust_type(parts[1], ident_map)
             );
@@ -2861,11 +3067,11 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
 
     match t {
         "String" | "str" => "Text".to_string(),
-        "bool" => "Bool".to_string(),
+        "bool" => "Boolean".to_string(),
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
-        | "u128" | "usize" => "Int".to_string(),
+        | "u128" | "usize" => "Integer".to_string(),
         "f32" | "f64" => "Float".to_string(),
-        "()" => "Void".to_string(),
+        "()" => "Nothing".to_string(),
         other => {
             if let Some(mapped) = ident_map.get(other) {
                 mapped.clone()
@@ -2885,11 +3091,7 @@ pub fn map_rust_type(raw: &str, ident_map: &HashMap<String, String>) -> String {
                     .filter(|a| !a.is_empty() && !a.starts_with('\''))
                     .map(|a| map_rust_type(a, ident_map))
                     .collect();
-                if args.is_empty() {
-                    base
-                } else {
-                    format!("{}<{}>", base, args.join(", "))
-                }
+                format_generic_type_usage(&base, &args)
             } else {
                 let base = other.split('<').next().unwrap_or(other).trim();
                 to_clarity_type_name(base)

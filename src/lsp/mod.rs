@@ -637,6 +637,22 @@ impl LspServer {
                     }
                 }
             }
+            // Jump to local native `.ts`/`.go`/`.rs` files imported via `from "./helper.ts" ...`
+            if let Some(ref loaded) = analysis.loaded
+                && let Some(lm) = loaded.modules.iter().find(|m| m.path == path)
+            {
+                for ext in &module.externals {
+                    if offset >= ext.span.start
+                        && offset <= ext.span.end
+                        && let Some(resolved) = lm.resolved_native_imports.get(&ext.package)
+                    {
+                        return Some(make_location(
+                            &path_to_uri(&resolved.source_path),
+                            (0, 0, 0, 0),
+                        ));
+                    }
+                }
+            }
         }
 
         // 2. Match symbol under cursor (supports multi-word spaced names!)
@@ -888,8 +904,8 @@ impl LspServer {
 
         // 3. Built-in types
         for (ty, doc) in [
-            ("Whole", "64-bit signed integer (i64 / int64 / number)"),
-            ("Decimal", "64-bit floating-point number (f64 / float64 / number)"),
+            ("Integer", "64-bit signed integer (i64 / int64 / number)"),
+            ("Float", "64-bit floating-point number (f64 / float64 / number)"),
             ("Text", "UTF-8 string"),
             ("Boolean", "true or false"),
             ("Nothing", "Void / unit type"),
@@ -909,13 +925,13 @@ impl LspServer {
             ("record", "Define a product record type"),
             ("choice", "Define a sum / tagged union type"),
             ("class", "Define a class with methods & DI"),
-            ("to", "Declare a Clarity action"),
-            ("async to", "Declare an async action"),
-            ("stream to", "Declare a lazy async stream action"),
-            ("returning", "Specify action return type"),
+            ("function", "Declare a function"),
+            ("async function", "Declare an async action"),
+            ("stream function", "Declare a lazy async stream action"),
+            ("returns", "Specify action return type"),
             ("emitting", "Specify stream element type"),
-            ("or fails with", "Fallible Result return type"),
-            ("succeed with", "Return ok(value) from a fallible action"),
+            ("or error", "Fallible Result return type"),
+            ("return", "Return ok(value) from a fallible action"),
             ("fail with", "Return error(err) from a fallible action"),
             ("throw", "Throw an exception (backwards compatibility; prefer 'fail with')"),
             ("for any", "Declare generic type parameters on an action"),
@@ -926,8 +942,41 @@ impl LspServer {
             ("or return", "Return fallback early on none/error"),
             ("check", "Exhaustive pattern match block"),
             ("when", "Pattern match arm"),
-            ("when anything else", "Catch-all pattern arm"),
-            ("mutable", "Declare a mutable local binding"),
+            ("otherwise", "Catch-all pattern arm"),
+            ("variable", "Declare a mutable local binding"),
+            ("let", "Bind an immutable value"),
+            (
+                "require",
+                "Check a condition and specify what happens otherwise",
+            ),
+            ("where", "Keep rows that match a Boolean condition"),
+            (
+                "order by",
+                "Sort by a record field, ascending or descending",
+            ),
+            ("take", "Keep at most this many rows"),
+            ("select", "Choose the value for each row"),
+            ("distinct", "Keep the first occurrence of each value"),
+            ("sum", "Add a numeric expression across rows"),
+            ("always", "Run cleanup on function exit, in reverse order"),
+            (
+                "together",
+                "Start independent async calls and wait for all results",
+            ),
+            ("run up to", "Limit concurrent calls in a collection"),
+            (
+                "retryable async function",
+                "Declare an async operation safe to repeat",
+            ),
+            (
+                "retry up to",
+                "Retry a failed operation a limited number of times",
+            ),
+            ("timeout after", "Set a deadline for all attempts"),
+            ("clamp", "Limit a number to a range"),
+            ("round", "Round a Float to nearest"),
+            ("is positive", "Greater than zero"),
+            ("is negative", "Less than zero"),
             ("for each", "Loop over list, map, or range"),
             ("wait for", "Await an async action"),
             ("wait for each", "Consume a lazy async stream"),
@@ -941,7 +990,7 @@ impl LspServer {
             ("first of", "Optional first element of a list"),
             ("value for", "Optional map lookup: value for (k) in (map)"),
             ("keys of", "Sorted list of map keys"),
-            ("parse whole from", "Parse Text into Whole or fails with Text"),
+            ("parseInteger", "Parse Text into Integer or error Text"),
             ("all ok from", "Collect List of Result into Result of List"),
             ("print", "Write value to standard output"),
         ] {
@@ -1102,7 +1151,7 @@ impl LspServer {
                             | "Float"
                             | "Bool"
                             | "Void"
-                            | "Whole"
+                            | "Integer" | "Whole"
                             | "Decimal"
                             | "Text"
                             | "Boolean"
@@ -1126,7 +1175,7 @@ impl LspServer {
                             | "to"
                             | "from"
                             | "use"
-                            | "returning"
+                            | "returns" | "variable" | "require" | "always" | "together" | "retryable" | "retry" | "timeout" | "distinct" | "select" | "order" | "take" | "sum" | "returning"
                             | "emitting"
                             | "with"
                             | "where"
@@ -1217,7 +1266,13 @@ fn collect_project_symbols(
             file: FileId(0),
             path: active_path.to_path_buf(),
             module: module.clone(),
+            is_transpiled_source: false,
+            transpile_meta: None,
+            wasm_artifact: None,
+            native_bridge: None,
+            node_builtin: None,
             resolved_imports: HashMap::new(),
+            resolved_native_imports: HashMap::new(),
         };
         index_module_symbols(&dummy_lm, active_sf, active_uri, &mut symbols);
     }
@@ -1333,7 +1388,7 @@ fn index_module_symbols(
             let mname = display_ident(&method.name);
             let async_kw = if method.is_async { "async " } else { "" };
             doc.push_str(&format!(
-                "    {}to {} returning {}\n",
+                "    {}function {} returns {}\n",
                 async_kw,
                 mname,
                 format_type_expr(&method.return_type)
@@ -1344,7 +1399,7 @@ fn index_module_symbols(
                 kind: SymbolKind::Method,
                 detail: format!("method of {}", name),
                 hover_doc: format!(
-                    "```clarity\n{}to {} returning {}\n```",
+                    "```clarity\n{}function {} returns {}\n```",
                     async_kw,
                     mname,
                     format_type_expr(&method.return_type)
@@ -1512,6 +1567,13 @@ fn find_checked_local_type(stmts: &[crate::types::CheckedStmt], name: &str) -> O
     use crate::types::CheckedStmtKind;
     for stmt in stmts {
         match &stmt.kind {
+            CheckedStmtKind::Together(tasks) => {
+                if let Some((_, call)) = tasks.iter().find(|(n, _)| n == name)
+                    && let crate::types::Type::Future(inner) = &call.ty
+                {
+                    return Some(inner.to_string());
+                }
+            }
             CheckedStmtKind::Let { name: n, ty, .. }
             | CheckedStmtKind::LetMatch { name: n, ty, .. }
             | CheckedStmtKind::LetOrReturn { name: n, ty, .. }
@@ -1592,6 +1654,9 @@ fn collect_block_locals(block: &Block, out: &mut Vec<(String, bool, Option<Strin
 
 fn collect_stmt_locals(stmt: &Stmt, out: &mut Vec<(String, bool, Option<String>)>) {
     match &stmt.kind {
+        StmtKind::Together(tasks) => {
+            out.extend(tasks.iter().map(|(name, _)| (name.clone(), false, None)))
+        }
         StmtKind::Let {
             name, mutable, ty, ..
         }
@@ -1631,8 +1696,8 @@ fn collect_stmt_locals(stmt: &Stmt, out: &mut Vec<(String, bool, Option<String>)
 
 fn builtin_hover_doc(word: &str) -> Option<&'static str> {
     match word {
-        "Whole" => Some("**`Whole`** — 64-bit signed integer (`i64` in Rust, `int64` in Go, `number` in TypeScript)."),
-        "Decimal" => Some("**`Decimal`** — 64-bit floating-point number (`f64` in Rust, `float64` in Go, `number` in TypeScript)."),
+        "Integer" | "Whole" => Some("**`Integer`** — 64-bit signed integer (`i64` in Rust, `int64` in Go, `number` in TypeScript)."),
+        "Float" | "Decimal" => Some("**`Float`** — 64-bit floating-point number (`f64` in Rust, `float64` in Go, `number` in TypeScript)."),
         "Text" => Some("**`Text`** — UTF-8 string (`String` in Rust, `string` in Go & TypeScript). Supports `{expr}` interpolation."),
         "Boolean" => Some("**`Boolean`** — Logical `true` or `false`."),
         "Nothing" => Some("**`Nothing`** — Unit / void return type."),
@@ -1641,11 +1706,11 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "Stream" => Some("**`Stream of T`** — Cold, lazy pull-for-pull async stream created with `stream to ... emitting T` and consumed with `wait for each`."),
         "optional" => Some("**`optional T`** — Either `some(value)` or `none`. Unwrap with `or default`, `or fail with`, `or return`, or `check`."),
         "check" => Some("**`check <expr> { when ... }`** — Exhaustive pattern matching (`E310`) with dead-arm detection (`E311`), nested patterns, `or`-patterns, and `where` guards."),
-        "succeed" => Some("**`succeed with <value>`** — Return a successful `ok(value)` result from a fallible `... or fails with ...` action."),
-        "fail" => Some("**`fail with <error>`** — Return an `error(err)` result from a fallible `... or fails with ...` action."),
-        "throw" => Some("**`throw <value>`** — Throw an exception (emits `throw` in TypeScript, `panic` in Go/Rust). Undesired in idiomatic Clarity, but supported for backwards compatibility; prefer `fail with` and `... or fails with ...`."),
+        "succeed" => Some("**`succeed with <value>`** — Return a successful `ok(value)` result from a fallible `... or error ...` action."),
+        "fail" => Some("**`fail with <error>`** — Return an `error(err)` result from a fallible `... or error ...` action."),
+        "throw" => Some("**`throw <value>`** — Throw an exception (emits `throw` in TypeScript, `panic` in Go/Rust). Undesired in idiomatic Clarity, but supported for backwards compatibility; prefer `fail with` and `... or error ...`."),
         "like" => Some("**`text like \"/api/{Version}/{Whole}\"`** — Template literal type. Emits a native template literal type in TypeScript and `string`/`String` in Go/Rust."),
-        "mutable" => Some("**`mutable name = expr`** — Declares a mutable local variable. Update explicitly with `set`, `add`, `subtract`, `increase`, `decrease`, `append`, or `remove`."),
+        "variable" | "mutable" => Some("**`variable name = expr`** — Declares a mutable local variable. Update explicitly with `set`, `add`, `subtract`, `increase`, `decrease`, `append`, or `remove`."),
         "emit" => Some("**`emit <value>`** — Yield the next value from a `stream to` lazy async generator."),
         "print" => Some("**`print(value)`** — Built-in output function across TypeScript, Go, and Rust."),
         _ => None,
@@ -1679,7 +1744,12 @@ fn find_clarity_project_root(file_path: &Path) -> Option<PathBuf> {
 
 fn format_type_expr(ty: &TypeExpr) -> String {
     match &ty.kind {
-        TypeExprKind::Named(n) => display_ident(n),
+        TypeExprKind::Named(n) => match n.as_str() {
+            "Whole" | "Int" => "Integer".into(),
+            "Decimal" => "Float".into(),
+            "Bool" => "Boolean".into(),
+            _ => display_ident(n),
+        },
         TypeExprKind::Generic { name, args } => {
             let base = display_ident(name);
             if args.len() == 1 {
@@ -1704,30 +1774,34 @@ fn format_type_expr(ty: &TypeExpr) -> String {
             out.push('"');
             out
         }
-        TypeExprKind::List(inner) => format!("{}[]", format_type_expr(inner)),
+        TypeExprKind::List(inner) => format!("List of {}", format_type_expr(inner)),
         TypeExprKind::Map(k, v) => {
-            format!("Map<{}, {}>", format_type_expr(k), format_type_expr(v))
+            format!("Map of {} to {}", format_type_expr(k), format_type_expr(v))
         }
-        TypeExprKind::Optional(inner) => format!("{}?", format_type_expr(inner)),
+        TypeExprKind::Optional(inner) => format!("optional {}", format_type_expr(inner)),
         TypeExprKind::Result(ok, err) => {
-            format!("{} ! {}", format_type_expr(ok), format_type_expr(err))
+            format!("{} or error {}", format_type_expr(ok), format_type_expr(err))
         }
         TypeExprKind::Stream(inner) => format!("Stream<{}>", format_type_expr(inner)),
         TypeExprKind::Function { params, ret } => {
             let ps: Vec<String> = params.iter().map(format_type_expr).collect();
-            format!("fn({}) -> {}", ps.join(", "), format_type_expr(ret))
+            format!("function({}) returns {}", ps.join(", "), format_type_expr(ret))
         }
     }
 }
 
 fn format_fn_signature(func: &FunctionDecl) -> String {
-    let vis = if func.public { "pub " } else { "" };
+    let vis = if func.public { "public " } else { "" };
     let kind = if func.is_generator {
-        "stream fn "
+        "stream function "
     } else if func.is_async {
-        "async fn "
+        if func.retryable {
+            "retryable async function "
+        } else {
+            "async function "
+        }
     } else {
-        "fn "
+        "function "
     };
     let name = display_ident(&func.name);
     let ps: Vec<String> = func
@@ -1737,7 +1811,7 @@ fn format_fn_signature(func: &FunctionDecl) -> String {
         .collect();
     let params = format!("({})", ps.join(", "));
     let ret = match &func.return_type {
-        Some(ty) => format!(" -> {}", format_type_expr(ty)),
+        Some(ty) => format!(" returns {}", format_type_expr(ty)),
         None => String::new(),
     };
     format!("{}{}{}{}{}", vis, kind, name, params, ret)
@@ -1750,7 +1824,7 @@ fn format_fn_detail(func: &FunctionDecl) -> String {
         .map(|p| format!("{}: {}", display_ident(&p.name), format_type_expr(&p.ty)))
         .collect();
     let ret = match &func.return_type {
-        Some(ty) => format!(" -> {}", format_type_expr(ty)),
+        Some(ty) => format!(" returns {}", format_type_expr(ty)),
         None => String::new(),
     };
     format!("({}){}", params.join(", "), ret)
