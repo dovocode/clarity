@@ -1,0 +1,89 @@
+from "clarity:tui" use {
+    TuiNode, TuiKeyEvent,
+    panel, column, row, heading, badge, text, divider, progress,
+    list, tabs, table, keyHints, keyEvent,
+    renderText, stepApp, runApp
+}
+from "clarity:test" use { assertContains }
+
+public record DashboardState {
+    activeTab: Integer
+    selectedService: Integer
+    deploysCompleted: Integer
+}
+
+public function initialState() returns DashboardState {
+    return DashboardState {
+        activeTab: 0,
+        selectedService: 0,
+        deploysCompleted: 3
+    }
+}
+
+public function viewDashboard(s: DashboardState) returns TuiNode {
+    let services = ["api-gateway", "billing-worker", "search-index"]
+    let metrics = [
+        ["api-gateway", "healthy", "11 ms"],
+        ["billing-worker", "healthy", "24 ms"],
+        ["search-index", "warming", "48 ms"]
+    ]
+    return panel("Clarity Ops TUI", column([
+        row([
+            heading("Cluster Dashboard"),
+            badge("ALL PROVED", "success")
+        ]),
+        tabs(["Overview", "Services", "Deploys"], s.activeTab),
+        divider(),
+        row([
+            panel("Services", list(services, s.selectedService)),
+            panel("Latency", table(["Service", "Status", "P99"], metrics))
+        ]),
+        progress("Rollout", s.deploysCompleted, 10),
+        text("Completed deploys: {s.deploysCompleted}"),
+        keyHints(["j/k select", "Tab switch tab", "+ deploy", "q quit"])
+    ]))
+}
+
+public function updateDashboard(s: DashboardState, ev: TuiKeyEvent) returns optional DashboardState {
+    if ev.key == "q" or ev.key == "Esc" {
+        return none
+    }
+    if ev.key == "j" or ev.key == "Down" {
+        return some(s with { selectedService: (s.selectedService + 1) % 3 })
+    }
+    if ev.key == "k" or ev.key == "Up" {
+        let prev = if s.selectedService == 0 { 2 } else { s.selectedService - 1 }
+        return some(s with { selectedService: prev })
+    }
+    if ev.key == "Tab" {
+        return some(s with { activeTab: (s.activeTab + 1) % 3 })
+    }
+    if ev.key == "+" {
+        let nextDeploys = if s.deploysCompleted < 10 { s.deploysCompleted + 1 } else { 10 }
+        return some(s with { deploysCompleted: nextDeploys })
+    }
+    return some(s)
+}
+
+public function main() {
+    runApp(initialState(), viewDashboard, updateDashboard)
+}
+
+test "tui dashboard renders widgets and handles navigation" tag "tui" {
+    let finalNode = stepApp(
+        initialState(),
+        [
+            keyEvent("j", false, false),
+            keyEvent("Tab", false, false),
+            keyEvent("+", false, false),
+            keyEvent("+", false, false)
+        ],
+        viewDashboard,
+        updateDashboard
+    )
+    let frame = renderText(finalNode, 84, 30)
+    assertContains(frame, "Clarity Ops TUI")
+    assertContains(frame, "billing-worker")
+    assertContains(frame, "Completed deploys: 5")
+    assertContains(frame, "50%")
+}

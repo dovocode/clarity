@@ -1,0 +1,81 @@
+// Refinement types, static contracts, record invariants, loop invariants,
+// list/array theory, refinement-aware Maranget exhaustiveness, and runtime
+// capability handlers verified by dvc4.
+
+public type Percentage = Integer where value is between 0 and 100
+public type PositiveCents = Integer where value is positive
+public type Month = Integer where value is between 1 and 12
+
+public capability Audit {
+    function formatTag(label: Text) returns Text
+}
+
+public record PriceQuote {
+    subtotal: PositiveCents
+    discount: Percentage
+    total: Integer
+    invariant total is at least 0
+    invariant total is at most subtotal
+}
+
+public pure function applyDiscount(cents: PositiveCents, discount: Percentage) returns Integer
+    ensure result is at least 0
+    ensure result is at most cents
+{
+    return cents minus discount percent rounded to nearest
+}
+
+public pure function buildQuote(cents: PositiveCents, discount: Percentage) returns PriceQuote {
+    let finalTotal = applyDiscount(cents, discount)
+    prove finalTotal is between 0 and cents
+    return PriceQuote {
+        subtotal: cents,
+        discount: discount,
+        total: finalTotal
+    }
+}
+
+public pure function clampPercent(raw: Integer) returns Percentage {
+    return clamp raw between 0 and 100
+}
+
+// Exhaustive without a catch-all arm because Month is refined to 1..=12.
+public pure function quarterOf(month: Month) returns Integer
+    ensure result is between 1 and 4
+{
+    check month {
+        when 1 | 2 | 3 => return 1
+        when 4 | 5 | 6 => return 2
+        when 7 | 8 | 9 => return 3
+        when 10 | 11 | 12 => return 4
+    }
+}
+
+// Inductive loop invariant proof discharged statically by dvc4.
+public pure function countSteps(n: Integer) returns Integer
+    require n is at least 0
+    ensure result == n
+{
+    mutable total = 0
+    for each i from 0 to n invariant total == i and i is at least 0 {
+        set total to total + 1
+    }
+    prove total == n
+    return total
+}
+
+// Array/sequence length theory proof over Clarity list queries.
+public pure function topFivePositive(items: List of Integer) returns List of Integer
+    ensure size of result is at most 5
+    ensure size of result is at most size of items
+{
+    return from items take 5
+}
+
+public function formatReceipt(cents: PositiveCents, discount: Percentage) returns Text
+    uses { Audit }
+{
+    let quote = buildQuote(cents, discount)
+    let tag = Audit.formatTag("quote")
+    return "{tag} subtotal={quote.subtotal} discount={quote.discount}% total={quote.total}"
+}

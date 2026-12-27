@@ -41,6 +41,10 @@ pub struct ReviewOptions {
     pub prod_only: bool,
     /// When true, omit import-only hunks from diff output.
     pub hide_imports: bool,
+    /// When true, formally prove semantic equivalence or find diverging inputs per function.
+    pub prove: bool,
+    /// Solver mode used when `prove` is enabled.
+    pub solver: crate::formal::smt::SolverMode,
 }
 
 impl Default for ReviewOptions {
@@ -54,6 +58,8 @@ impl Default for ReviewOptions {
             full: false,
             prod_only: false,
             hide_imports: false,
+            prove: false,
+            solver: crate::formal::smt::SolverMode::Auto,
         }
     }
 }
@@ -222,6 +228,9 @@ pub struct FileDiffReview {
     pub original_added_lines: usize,
     pub original_removed_lines: usize,
     pub warnings: Vec<(usize, String)>,
+    pub before_clarity: String,
+    pub after_clarity: String,
+    pub semantic_proofs: Vec<crate::formal::diff::FunctionDiffProof>,
 }
 
 /// Translates a single source string into a `FileReview`.
@@ -412,6 +421,29 @@ pub fn diff_clarity_sources(
         original_added_lines,
         original_removed_lines,
         warnings,
+        before_clarity,
+        after_clarity,
+        semantic_proofs: Vec::new(),
+    }
+}
+
+/// Runs formal semantic diff proofs (`clarity diff --prove`) across all modified files.
+pub fn prove_diff_reviews(
+    diffs: &mut [FileDiffReview],
+    solver: crate::formal::smt::SolverMode,
+) {
+    for d in diffs.iter_mut() {
+        if d.kind != DiffKind::Modified
+            || d.before_clarity.trim().is_empty()
+            || d.after_clarity.trim().is_empty()
+        {
+            continue;
+        }
+        d.semantic_proofs = crate::formal::diff::prove_clarity_source_diff(
+            &d.before_clarity,
+            &d.after_clarity,
+            solver,
+        );
     }
 }
 
@@ -3624,6 +3656,22 @@ fn render_diffs_text(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
         if !summary_line.is_empty() {
             out.push_str(&format!("{}  What changed: {}{}\n", dim, summary_line, reset));
         }
+        if !d.semantic_proofs.is_empty() {
+            out.push_str(&format!(
+                "{}  Formal Semantic Diff ({}):{}\n",
+                bold,
+                opts.solver.as_str(),
+                reset
+            ));
+            for sp in &d.semantic_proofs {
+                let color = match &sp.verdict {
+                    crate::formal::diff::SemanticDiffVerdict::ProvedEquivalent => green,
+                    crate::formal::diff::SemanticDiffVerdict::BehaviorChanged { .. } => red,
+                    crate::formal::diff::SemanticDiffVerdict::Unknown(_) => dim,
+                };
+                out.push_str(&format!("    {}{}{}\n", color, sp.format_summary(), reset));
+            }
+        }
         let proof = evidence(d);
         if let Evidence::Comparison(example) = &proof
             && !opts.full
@@ -3805,6 +3853,16 @@ fn render_diffs_markdown(diffs: &[FileDiffReview], opts: &ReviewOptions) -> Stri
         let summary_md = effective_file_summary(idx, &visible, &mirrors);
         if !summary_md.is_empty() && (opts.full || d.deleted_summary.is_none()) {
             out.push_str(&format!("> **What changed:** {}\n\n", summary_md));
+        }
+        if !d.semantic_proofs.is_empty() {
+            out.push_str(&format!(
+                "### Formal Semantic Diff (`{}`)\n\n",
+                opts.solver.as_str()
+            ));
+            for sp in &d.semantic_proofs {
+                out.push_str(&format!("- {}\n", sp.format_summary()));
+            }
+            out.push('\n');
         }
         let proof = evidence(d);
         if let Evidence::Comparison(ref example) = proof
@@ -4157,6 +4215,19 @@ fn render_diffs_html(diffs: &[FileDiffReview], opts: &ReviewOptions) -> String {
                 escape_html(&file_summary_text),
                 mirror_jump
             ));
+        }
+        if !d.semantic_proofs.is_empty() {
+            body.push_str(&format!(
+                "<div class=\"file-summary\"><strong>Formal Semantic Diff ({}):</strong><ul>",
+                escape_html(opts.solver.as_str())
+            ));
+            for sp in &d.semantic_proofs {
+                body.push_str(&format!(
+                    "<li><code>{}</code></li>",
+                    escape_html(&sp.format_summary())
+                ));
+            }
+            body.push_str("</ul></div>\n");
         }
 
         body.push_str("<div class=\"file-body\">\n<div class=\"panes\">\n");

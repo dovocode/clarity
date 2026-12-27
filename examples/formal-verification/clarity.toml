@@ -1,0 +1,13 @@
+[project]
+name = "formal-verification"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/formal-verification"
+
+[targets.typescript]
+package_name = "formal-verification"
+
+[targets.rust]
+crate_name = "formal_verification"

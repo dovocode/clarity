@@ -2,6 +2,7 @@
 name = "clarity"
 version = "0.1.0"
 edition = "2024"
+default-run = "clarity"
 description = "Clarity: a type-safe, plain-English programming language transpiling to TypeScript, Go, and Rust."
 
 [lib]
@@ -12,4 +13,14 @@ path = "src/lib.rs"
 name = "clarity"
 path = "src/main.rs"
 
+[[bin]]
+name = "dvc4"
+path = "src/bin/dvc4.rs"
+
 [dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -21,12 +21,14 @@ pub fn check_project(
 #[derive(Debug, Clone)]
 struct ExportedFunctionSig {
     public: bool,
+    is_pure: bool,
     is_async: bool,
     is_generator: bool,
     type_params: Vec<String>,
     phrase_slots: Vec<Vec<String>>,
     params: Vec<(String, Type)>,
     ret: Type,
+    uses: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,10 +49,11 @@ struct ClassSig {
 
 #[derive(Debug, Clone)]
 struct ModuleExports {
-    aliases: HashMap<String, (bool, Vec<String>, Type)>,
+    aliases: HashMap<String, (bool, Vec<String>, Type, Option<CheckedRefinement>)>,
     records: HashMap<String, (bool, CheckedRecord)>,
     choices: HashMap<String, (bool, CheckedChoice)>,
     classes: HashMap<String, ClassSig>,
+    capabilities: HashMap<String, CheckedCapability>,
     functions: HashMap<String, ExportedFunctionSig>,
 }
 
@@ -59,6 +62,7 @@ struct LocalBinding {
     ty: Type,
     mutable: bool,
     depth: usize,
+    int_bounds: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +81,8 @@ enum ResolvedTypeRef {
 struct ImportedFunctionRef {
     module_id: usize,
     name: String,
+    #[allow(dead_code)]
+    is_pure: bool,
     is_async: bool,
     is_generator: bool,
     type_params: Vec<String>,
@@ -84,6 +90,7 @@ struct ImportedFunctionRef {
     params: Vec<(String, Type)>,
     ret: Type,
     inferred_ret: bool,
+    uses: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,9 +102,137 @@ struct InferredSymbolEntry {
     is_namespace: bool,
 }
 
+fn is_valid_c_abi_type(
+    scope: &ModuleScope,
+    ty: &Type,
+    allow_void: bool,
+    allow_callback: bool,
+    depth: usize,
+) -> bool {
+    match ty {
+        Type::Whole | Type::Decimal | Type::Flag | Type::Text | Type::Unknown => true,
+        Type::Nothing => allow_void,
+        Type::Record {
+            name, type_args, ..
+        } if type_args.is_empty() && depth < 4 => scope
+            .records
+            .get(name)
+            .is_some_and(|rec| {
+                !rec.fields.is_empty()
+                    && rec
+                        .fields
+                        .iter()
+                        .all(|(_, fty)| is_valid_c_abi_type(scope, fty, false, false, depth + 1))
+            }),
+        Type::Function { params, ret } if allow_callback && depth < 4 => {
+            params
+                .iter()
+                .all(|p| is_valid_c_abi_type(scope, p, false, false, depth + 1))
+                && is_valid_c_abi_type(scope, ret, true, false, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CExternSig {
+    library: String,
+    symbol: String,
+    name: String,
+    params: Vec<(String, Type)>,
+    c_params: Vec<CAbiType>,
+    is_variadic: bool,
+    return_type: Type,
+    c_return_type: CAbiType,
+}
+
+fn c_abi_type_from_type(scope: &ModuleScope, ty: &Type, depth: usize) -> CAbiType {
+    if depth > 8 {
+        return CAbiType::Ptr;
+    }
+    match ty {
+        Type::Whole => CAbiType::Int,
+        Type::Decimal => CAbiType::Float,
+        Type::Flag => CAbiType::Bool,
+        Type::Text | Type::TemplateLiteral(_) => CAbiType::Str,
+        Type::Nothing => CAbiType::Void,
+        Type::Record { name, .. } => {
+            if let Some(rec) = scope.records.get(name) {
+                if let Some(ref abi) = rec.c_field_abi {
+                    CAbiType::Struct(abi.clone())
+                } else {
+                    CAbiType::Struct(
+                        rec.fields
+                            .iter()
+                            .map(|(_, fty)| c_abi_type_from_type(scope, fty, depth + 1))
+                            .collect(),
+                    )
+                }
+            } else {
+                CAbiType::Ptr
+            }
+        }
+        Type::Function { params, ret } => CAbiType::Callback {
+            params: params
+                .iter()
+                .map(|p| c_abi_type_from_type(scope, p, depth + 1))
+                .collect(),
+            ret: Box::new(c_abi_type_from_type(scope, ret, depth + 1)),
+        },
+        _ => CAbiType::Ptr,
+    }
+}
+
+fn c_abi_type_from_expr(
+    scope: &ModuleScope,
+    expr: &TypeExpr,
+    resolved: &Type,
+    depth: usize,
+) -> CAbiType {
+    if depth > 8 {
+        return CAbiType::Ptr;
+    }
+    match &expr.kind {
+        TypeExprKind::Named(name) if matches!(name.as_str(), "Int32" | "CInt") => CAbiType::Int32,
+        TypeExprKind::Function { params, ret } => {
+            let (r_params, r_ret) = match resolved {
+                Type::Function { params: rp, ret: rr } => (rp.as_slice(), rr.as_ref()),
+                _ => (&[][..], &Type::Nothing),
+            };
+            let c_params = params
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let rt = r_params.get(idx).unwrap_or(&Type::Whole);
+                    c_abi_type_from_expr(scope, p, rt, depth + 1)
+                })
+                .collect();
+            let c_ret = c_abi_type_from_expr(scope, ret, r_ret, depth + 1);
+            CAbiType::Callback {
+                params: c_params,
+                ret: Box::new(c_ret),
+            }
+        }
+        _ => c_abi_type_from_type(scope, resolved, depth),
+    }
+}
+
+fn c_abi_has_int32(ty: &CAbiType) -> bool {
+    match ty {
+        CAbiType::Int32 => true,
+        CAbiType::Struct(fields) => fields.iter().any(c_abi_has_int32),
+        CAbiType::Callback { params, ret } => {
+            params.iter().any(c_abi_has_int32) || c_abi_has_int32(ret)
+        }
+        _ => false,
+    }
+}
+
 struct ModuleScope {
     types: HashMap<String, ResolvedTypeRef>,
+    refinements: HashMap<String, CheckedRefinement>,
     functions: HashMap<String, ImportedFunctionRef>,
+    c_externs: HashMap<String, CExternSig>,
     inferred_symbols: HashMap<String, InferredSymbolEntry>,
     inferred_imports: Vec<CheckedInferredImport>,
     external_types: BTreeMap<String, CheckedExternalType>,
@@ -107,6 +242,7 @@ struct ModuleScope {
     records: HashMap<String, CheckedRecord>,
     choices: HashMap<String, CheckedChoice>,
     classes: HashMap<String, ClassSig>,
+    capabilities: HashMap<String, (usize, CheckedCapability)>,
     local_imports: Vec<CheckedLocalImport>,
 }
 
@@ -279,12 +415,18 @@ impl<'a> ProjectChecker<'a> {
         }
 
         if self.diagnostics.is_empty() {
-            Ok(CheckedProgram {
+            let program = CheckedProgram {
                 config: self.project.config.clone(),
                 modules: checked_modules,
                 entry_module_index: self.project.entry_module_index,
                 local_native_files: self.project.local_native_files.clone(),
-            })
+            };
+            check_program_linearity(&program, &mut self.diagnostics);
+            if self.diagnostics.is_empty() {
+                Ok(program)
+            } else {
+                Err(std::mem::take(&mut self.diagnostics))
+            }
         } else {
             Err(std::mem::take(&mut self.diagnostics))
         }
@@ -306,9 +448,12 @@ impl<'a> ProjectChecker<'a> {
         for r in spec.records {
             let checked_rec = CheckedRecord {
                 public: true,
+                is_linear: false,
                 name: r.name.clone(),
                 type_params: Vec::new(),
                 fields: r.fields,
+                c_field_abi: None,
+                invariants: Vec::new(),
             };
             scope_types.insert(
                 r.name.clone(),
@@ -332,36 +477,49 @@ impl<'a> ProjectChecker<'a> {
                 ImportedFunctionRef {
                     module_id: mod_idx,
                     name: f.name.clone(),
+                    is_pure: false,
                     is_async: false,
                     is_generator: false,
-                    type_params: Vec::new(),
+                    type_params: f.type_params.clone(),
                     phrase_slots: Vec::new(),
                     params: f.params.clone(),
                     ret: f.return_type.clone(),
                     inferred_ret: false,
+                    uses: Vec::new(),
                 },
             );
             export_fns.insert(
                 f.name.clone(),
                 ExportedFunctionSig {
                     public: true,
+                    is_pure: false,
                     is_async: false,
                     is_generator: false,
-                    type_params: Vec::new(),
+                    type_params: f.type_params.clone(),
                     phrase_slots: Vec::new(),
                     params: f.params.clone(),
                     ret: f.return_type.clone(),
+                    uses: Vec::new(),
                 },
             );
             checked_fns.push(CheckedFunction {
                 public: true,
+                is_pure: false,
                 is_async: false,
                 is_generator: false,
                 name: f.name,
-                type_params: Vec::new(),
+                type_params: f.type_params,
+                param_refinements: vec![None; f.params.len()],
                 params: f.params,
                 return_type: f.return_type,
+                return_refinement: None,
                 inferred_return_type: false,
+                uses: Vec::new(),
+                runtime_caps: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                decreases: None,
+                budget: None,
                 body: CheckedFunctionBody::Portable(Vec::new()),
                 span: Span::new(loaded.file, 0, 0),
             });
@@ -369,7 +527,9 @@ impl<'a> ProjectChecker<'a> {
 
         let scope = ModuleScope {
             types: scope_types,
+            refinements: HashMap::new(),
             functions: scope_fns,
+            c_externs: HashMap::new(),
             inferred_symbols: HashMap::new(),
             inferred_imports: Vec::new(),
             external_types: BTreeMap::new(),
@@ -379,6 +539,7 @@ impl<'a> ProjectChecker<'a> {
             records: scope_records,
             choices: HashMap::new(),
             classes: HashMap::new(),
+            capabilities: HashMap::new(),
             local_imports: Vec::new(),
         };
         let exports = ModuleExports {
@@ -386,6 +547,7 @@ impl<'a> ProjectChecker<'a> {
             records: export_records,
             choices: HashMap::new(),
             classes: HashMap::new(),
+            capabilities: HashMap::new(),
             functions: export_fns,
         };
         let checked = CheckedModule {
@@ -407,6 +569,10 @@ impl<'a> ProjectChecker<'a> {
             records: checked_records,
             choices: Vec::new(),
             classes: Vec::new(),
+            capabilities: Vec::new(),
+            models: Vec::new(),
+            properties: Vec::new(),
+            tests: Vec::new(),
             functions: checked_fns,
         };
         (scope, exports, checked)
@@ -436,6 +602,7 @@ impl<'a> ProjectChecker<'a> {
                 ImportedFunctionRef {
                     module_id: mod_idx,
                     name: f.clarity_name.clone(),
+                    is_pure: false,
                     is_async: false,
                     is_generator: false,
                     type_params: Vec::new(),
@@ -443,29 +610,41 @@ impl<'a> ProjectChecker<'a> {
                     params: params.clone(),
                     ret: ret.clone(),
                     inferred_ret: false,
+                    uses: Vec::new(),
                 },
             );
             export_fns.insert(
                 f.clarity_name.clone(),
                 ExportedFunctionSig {
                     public: true,
+                    is_pure: false,
                     is_async: false,
                     is_generator: false,
                     type_params: Vec::new(),
                     phrase_slots: Vec::new(),
                     params: params.clone(),
                     ret: ret.clone(),
+                    uses: Vec::new(),
                 },
             );
             checked_fns.push(CheckedFunction {
                 public: true,
+                is_pure: false,
                 is_async: false,
                 is_generator: false,
                 name: f.clarity_name.clone(),
                 type_params: Vec::new(),
+                param_refinements: vec![None; params.len()],
                 params,
                 return_type: ret,
+                return_refinement: None,
                 inferred_return_type: false,
+                uses: Vec::new(),
+                runtime_caps: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                decreases: None,
+                budget: None,
                 body: CheckedFunctionBody::Portable(Vec::new()),
                 span: Span::new(loaded.file, 0, 0),
             });
@@ -473,7 +652,9 @@ impl<'a> ProjectChecker<'a> {
 
         let scope = ModuleScope {
             types: HashMap::new(),
+            refinements: HashMap::new(),
             functions: scope_fns,
+            c_externs: HashMap::new(),
             inferred_symbols: HashMap::new(),
             inferred_imports: Vec::new(),
             external_types: BTreeMap::new(),
@@ -483,6 +664,7 @@ impl<'a> ProjectChecker<'a> {
             records: HashMap::new(),
             choices: HashMap::new(),
             classes: HashMap::new(),
+            capabilities: HashMap::new(),
             local_imports: Vec::new(),
         };
         let exports = ModuleExports {
@@ -490,6 +672,7 @@ impl<'a> ProjectChecker<'a> {
             records: HashMap::new(),
             choices: HashMap::new(),
             classes: HashMap::new(),
+            capabilities: HashMap::new(),
             functions: export_fns,
         };
         let checked = CheckedModule {
@@ -511,6 +694,10 @@ impl<'a> ProjectChecker<'a> {
             records: Vec::new(),
             choices: Vec::new(),
             classes: Vec::new(),
+            capabilities: Vec::new(),
+            models: Vec::new(),
+            properties: Vec::new(),
+            tests: Vec::new(),
             functions: checked_fns,
         };
         (scope, exports, checked)
@@ -522,7 +709,9 @@ impl<'a> ProjectChecker<'a> {
 
         let mut scope = ModuleScope {
             types: HashMap::new(),
+            refinements: HashMap::new(),
             functions: HashMap::new(),
+            c_externs: HashMap::new(),
             inferred_symbols: HashMap::new(),
             inferred_imports: Vec::new(),
             external_types: BTreeMap::new(),
@@ -532,6 +721,7 @@ impl<'a> ProjectChecker<'a> {
             records: HashMap::new(),
             choices: HashMap::new(),
             classes: HashMap::new(),
+            capabilities: HashMap::new(),
             local_imports: Vec::new(),
         };
 
@@ -625,7 +815,7 @@ impl<'a> ProjectChecker<'a> {
                         local_name,
                         kind: ImportedSymbolKind::Choice,
                     });
-                } else if let Some((public, alias_params, alias_ty)) =
+                } else if let Some((public, alias_params, alias_ty, alias_ref)) =
                     src_exports.aliases.get(&lookup_type_name)
                 {
                     if !public {
@@ -645,6 +835,11 @@ impl<'a> ProjectChecker<'a> {
                             target: alias_ty.clone(),
                         },
                     );
+                    if let Some(refinement) = alias_ref {
+                        scope
+                            .refinements
+                            .insert(local_name.clone(), refinement.clone());
+                    }
                     scope.local_imports.push(CheckedLocalImport {
                         source_module_id: src_id,
                         source_module_name: src_mod_name.clone(),
@@ -677,14 +872,37 @@ impl<'a> ProjectChecker<'a> {
                         local_name,
                         kind: ImportedSymbolKind::Class,
                     });
+                } else if let Some(cap) = src_exports.capabilities.get(&lookup_type_name) {
+                    if !cap.public {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E205",
+                            format!(
+                                "Capability '{}' in module '{}' is private; mark it 'public'",
+                                item.name, src_mod_name
+                            ),
+                            item.span,
+                        ));
+                    }
+                    scope
+                        .capabilities
+                        .insert(local_name.clone(), (src_id, cap.clone()));
+                    scope.local_imports.push(CheckedLocalImport {
+                        source_module_id: src_id,
+                        source_module_name: src_mod_name.clone(),
+                        symbol_name: cap.name.clone(),
+                        local_name,
+                        kind: ImportedSymbolKind::Capability,
+                    });
                 } else if let Some(ExportedFunctionSig {
                     public,
+                    is_pure,
                     is_async,
                     is_generator,
                     type_params,
                     phrase_slots,
                     params,
                     ret,
+                    uses,
                 }) = src_exports.functions.get(&lookup_fn_name)
                 {
                     if !public {
@@ -703,6 +921,7 @@ impl<'a> ProjectChecker<'a> {
                         ImportedFunctionRef {
                             module_id: src_id,
                             name: lookup_fn_name.clone(),
+                            is_pure: *is_pure,
                             is_async: *is_async,
                             is_generator: *is_generator,
                             type_params: type_params.clone(),
@@ -710,6 +929,7 @@ impl<'a> ProjectChecker<'a> {
                             params: params.clone(),
                             ret: ret.clone(),
                             inferred_ret: false,
+                            uses: uses.clone(),
                         },
                     );
                     scope.local_imports.push(CheckedLocalImport {
@@ -929,7 +1149,7 @@ impl<'a> ProjectChecker<'a> {
             );
             exported_aliases.insert(
                 alias.name.clone(),
-                (alias.public, alias.type_params.clone(), resolved),
+                (alias.public, alias.type_params.clone(), resolved, None),
             );
         }
 
@@ -938,6 +1158,7 @@ impl<'a> ProjectChecker<'a> {
         for rec in &m.records {
             let mut seen_fields = HashSet::new();
             let mut fields = Vec::new();
+            let mut field_abi = Vec::new();
             for f in &rec.fields {
                 if !seen_fields.insert(f.name.clone()) {
                     self.diagnostics.push(Diagnostic::error(
@@ -952,13 +1173,23 @@ impl<'a> ProjectChecker<'a> {
                     &mut self.diagnostics,
                     &f.ty,
                 );
+                let abi = c_abi_type_from_expr(&scope, &f.ty, &ty, 0);
+                field_abi.push(abi);
                 fields.push((f.name.clone(), ty));
             }
+            let c_field_abi = if field_abi.iter().any(c_abi_has_int32) {
+                Some(field_abi)
+            } else {
+                None
+            };
             let checked_rec = CheckedRecord {
                 public: rec.public,
+                is_linear: rec.is_linear,
                 name: rec.name.clone(),
                 type_params: rec.type_params.clone(),
                 fields,
+                c_field_abi,
+                invariants: Vec::new(),
             };
             scope.records.insert(rec.name.clone(), checked_rec.clone());
             exported_records.insert(rec.name.clone(), (rec.public, checked_rec));
@@ -994,6 +1225,7 @@ impl<'a> ProjectChecker<'a> {
             }
             let checked_choice = CheckedChoice {
                 public: ch.public,
+                is_linear: ch.is_linear,
                 name: ch.name.clone(),
                 type_params: ch.type_params.clone(),
                 variants,
@@ -1003,6 +1235,52 @@ impl<'a> ProjectChecker<'a> {
         }
 
         // 1f. Resolve external decorators & callables and validate cross-target signature agreement.
+        for cext in &m.c_externs {
+            for cfn in &cext.functions {
+                let mut resolved_params = Vec::with_capacity(cfn.params.len());
+                let mut c_params = Vec::with_capacity(cfn.params.len());
+                for p in &cfn.params {
+                    let ty = resolve_type_expr(&scope, &mut self.diagnostics, &p.ty);
+                    if !is_valid_c_abi_type(&scope, &ty, false, true, 0) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E406",
+                            format!(
+                                "C FFI parameter '{}' of '{}' has unsupported C ABI type '{}'",
+                                p.name, cfn.name, ty
+                            ),
+                            p.span,
+                        ));
+                    }
+                    c_params.push(c_abi_type_from_expr(&scope, &p.ty, &ty, 0));
+                    resolved_params.push((p.name.clone(), ty));
+                }
+                let ret_ty = resolve_type_expr(&scope, &mut self.diagnostics, &cfn.return_type);
+                if !is_valid_c_abi_type(&scope, &ret_ty, true, false, 0) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E406",
+                        format!(
+                            "C FFI function '{}' has unsupported C ABI return type '{}'",
+                            cfn.name, ret_ty
+                        ),
+                        cfn.span,
+                    ));
+                }
+                let c_return_type = c_abi_type_from_expr(&scope, &cfn.return_type, &ret_ty, 0);
+                scope.c_externs.insert(
+                    cfn.name.clone(),
+                    CExternSig {
+                        library: cext.library.clone(),
+                        symbol: cfn.symbol.clone(),
+                        name: cfn.name.clone(),
+                        params: resolved_params,
+                        c_params,
+                        is_variadic: cfn.is_variadic,
+                        return_type: ret_ty,
+                        c_return_type,
+                    },
+                );
+            }
+        }
         for ext in &m.externals {
             let resolved_pkg = loaded
                 .resolved_native_imports
@@ -1192,6 +1470,38 @@ impl<'a> ProjectChecker<'a> {
             exported_classes.insert(cls.name.clone(), sig);
         }
 
+        // 1f3. Resolve capability declarations.
+        let mut exported_capabilities = HashMap::new();
+        for cap in &m.capabilities {
+            let mut methods = Vec::with_capacity(cap.methods.len());
+            for meth in &cap.methods {
+                let mut mparams = Vec::with_capacity(meth.params.len());
+                for p in &meth.params {
+                    mparams.push((
+                        p.name.clone(),
+                        resolve_type_expr(&scope, &mut self.diagnostics, &p.ty),
+                    ));
+                }
+                let mret = resolve_type_expr(&scope, &mut self.diagnostics, &meth.return_type);
+                methods.push(CheckedCapabilityMethod {
+                    name: meth.name.clone(),
+                    params: mparams,
+                    return_type: mret,
+                    span: meth.span,
+                });
+            }
+            let checked_cap = CheckedCapability {
+                public: cap.public,
+                name: cap.name.clone(),
+                methods,
+                span: cap.span,
+            };
+            scope
+                .capabilities
+                .insert(cap.name.clone(), (mod_idx, checked_cap.clone()));
+            exported_capabilities.insert(cap.name.clone(), checked_cap);
+        }
+
         // 1g. Register module functions.
         let mut exported_functions = HashMap::new();
         for func in &m.functions {
@@ -1228,11 +1538,13 @@ impl<'a> ProjectChecker<'a> {
                 ),
                 None => (Type::Unknown, true),
             };
+            let uses: Vec<String> = func.uses.iter().map(|(c, _)| c.clone()).collect();
             scope.functions.insert(
                 func.name.clone(),
                 ImportedFunctionRef {
                     module_id: mod_idx,
                     name: func.name.clone(),
+                    is_pure: func.is_pure,
                     is_async: func.is_async,
                     is_generator: func.is_generator,
                     type_params: func.type_params.clone(),
@@ -1240,18 +1552,21 @@ impl<'a> ProjectChecker<'a> {
                     params: params.clone(),
                     ret: ret.clone(),
                     inferred_ret,
+                    uses: uses.clone(),
                 },
             );
             exported_functions.insert(
                 func.name.clone(),
                 ExportedFunctionSig {
                     public: func.public,
+                    is_pure: func.is_pure,
                     is_async: func.is_async,
                     is_generator: func.is_generator,
                     type_params: func.type_params.clone(),
                     phrase_slots: func.phrase_slots.clone(),
                     params,
                     ret,
+                    uses,
                 },
             );
         }
@@ -1261,6 +1576,7 @@ impl<'a> ProjectChecker<'a> {
             records: exported_records,
             choices: exported_choices,
             classes: exported_classes,
+            capabilities: exported_capabilities,
             functions: exported_functions,
         };
         (scope, exports)
@@ -1274,6 +1590,112 @@ impl<'a> ProjectChecker<'a> {
         let m = &self.project.modules[mod_idx].module;
         let mut checked_classes = Vec::with_capacity(m.classes.len());
         let mut checked_functions = Vec::with_capacity(m.functions.len());
+
+        // 0a. Check refinement clauses on type aliases so parameter/return refinements
+        // and refinement-aware exhaustiveness are available throughout this module.
+        for alias in &m.aliases {
+            if let Some(ref_clause) = &alias.refinement {
+                let target_ty = self.exports[mod_idx]
+                    .aliases
+                    .get(&alias.name)
+                    .map(|(_, _, ty, _)| ty.clone())
+                    .unwrap_or(Type::Unknown);
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Flag,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                fc.in_pure = true;
+                fc.define_local(ref_clause.binder.clone(), target_ty.clone(), false);
+                if ref_clause.binder != "value" {
+                    fc.define_local("value".to_string(), target_ty.clone(), false);
+                }
+                if ref_clause.binder != "self" {
+                    fc.define_local("self".to_string(), target_ty.clone(), false);
+                }
+                let pred = fc.check_expr(&ref_clause.predicate, Some(&Type::Flag));
+                if pred.ty != Type::Flag && pred.ty != Type::Unknown {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Refinement predicate on '{}' must be 'Boolean', found '{}'",
+                            alias.name, pred.ty
+                        ),
+                        ref_clause.span,
+                    ));
+                }
+                let int_bounds = extract_refinement_int_bounds(&pred, &ref_clause.binder);
+                let checked_ref = CheckedRefinement {
+                    type_name: alias.name.clone(),
+                    binder: ref_clause.binder.clone(),
+                    predicate: pred,
+                    int_bounds,
+                    span: ref_clause.span,
+                };
+                self.scopes[mod_idx]
+                    .refinements
+                    .insert(alias.name.clone(), checked_ref.clone());
+                if let Some(entry) = self.exports[mod_idx].aliases.get_mut(&alias.name) {
+                    entry.3 = Some(checked_ref);
+                }
+            }
+        }
+
+        // 0b. Check record invariants so they are available during record construction verification.
+        for rec in &m.records {
+            if rec.invariants.is_empty() {
+                continue;
+            }
+            let fields = self.scopes[mod_idx]
+                .records
+                .get(&rec.name)
+                .map(|r| r.fields.clone())
+                .unwrap_or_default();
+            let mut checked_invariants = Vec::with_capacity(rec.invariants.len());
+            for inv in &rec.invariants {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Flag,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                fc.in_pure = true;
+                for (fname, fty) in &fields {
+                    fc.define_local(fname.clone(), fty.clone(), false);
+                }
+                let expr = fc.check_expr(&inv.expr, Some(&Type::Flag));
+                if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Invariant on record '{}' must be 'Boolean', found '{}'",
+                            rec.name, expr.ty
+                        ),
+                        inv.span,
+                    ));
+                }
+                checked_invariants.push(CheckedContract {
+                    label: inv.label.clone(),
+                    expr,
+                    span: inv.span,
+                });
+            }
+            if let Some(r) = self.scopes[mod_idx].records.get_mut(&rec.name) {
+                r.invariants = checked_invariants.clone();
+            }
+            if let Some((_, r)) = self.exports[mod_idx].records.get_mut(&rec.name) {
+                r.invariants = checked_invariants;
+            }
+        }
 
         // Check classes, decorators, injected fields, and methods.
         for cls in &m.classes {
@@ -1365,6 +1787,23 @@ impl<'a> ProjectChecker<'a> {
 
         // Validate external types in function signatures against active targets when portable.
         for func in &m.functions {
+            if func.is_pure && func.is_async {
+                self.diagnostics.push(Diagnostic::error(
+                    "E326",
+                    format!("'pure' function '{}' cannot be 'async'", func.name),
+                    func.span,
+                ));
+            }
+            if func.is_pure && !func.uses.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E326",
+                    format!(
+                        "'pure' function '{}' cannot declare 'uses' capabilities",
+                        func.name
+                    ),
+                    func.span,
+                ));
+            }
             if func.retryable
                 && (!func.is_async
                     || func.is_generator
@@ -1380,7 +1819,57 @@ impl<'a> ProjectChecker<'a> {
                 ));
             }
             let func_ref = self.scopes[mod_idx].functions[&func.name].clone();
+            let param_refinements: Vec<Option<CheckedRefinement>> = func
+                .params
+                .iter()
+                .map(|p| lookup_type_expr_refinement(&self.scopes[mod_idx], &p.ty))
+                .collect();
+            let return_refinement = func
+                .return_type
+                .as_ref()
+                .and_then(|rt| lookup_type_expr_refinement(&self.scopes[mod_idx], rt));
+
+            let mut checked_requires = Vec::with_capacity(func.requires.len());
+            for req in &func.requires {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Flag,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                fc.in_pure = true;
+                for ((pname, pty), pref) in func_ref.params.iter().zip(&param_refinements) {
+                    fc.define_local_with_bounds(
+                        pname.clone(),
+                        pty.clone(),
+                        false,
+                        pref.as_ref().and_then(|r| r.int_bounds),
+                    );
+                }
+                let expr = fc.check_expr(&req.expr, Some(&Type::Flag));
+                if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'require' contract on '{}' must be 'Boolean', found '{}'",
+                            func.name, expr.ty
+                        ),
+                        req.span,
+                    ));
+                }
+                checked_requires.push(CheckedContract {
+                    label: req.label.clone(),
+                    expr,
+                    span: req.span,
+                });
+            }
+
             let mut final_ret = func_ref.ret.clone();
+            let func_uses: Vec<String> = func.uses.iter().map(|(c, _)| c.clone()).collect();
             let body = match &func.body {
                 FunctionBody::Portable(block) => {
                     let targets = self.active_targets.clone();
@@ -1412,8 +1901,15 @@ impl<'a> ProjectChecker<'a> {
                         0,
                         HashMap::new(),
                     );
-                    for (pname, pty) in &func_ref.params {
-                        fc.define_local(pname.clone(), pty.clone(), false);
+                    fc.in_pure = func.is_pure;
+                    fc.available_caps = func_uses.iter().cloned().collect();
+                    for ((pname, pty), pref) in func_ref.params.iter().zip(&param_refinements) {
+                        fc.define_local_with_bounds(
+                            pname.clone(),
+                            pty.clone(),
+                            false,
+                            pref.as_ref().and_then(|r| r.int_bounds),
+                        );
                     }
                     let mut stmts = fc.check_block(block);
                     if func_ref.inferred_ret {
@@ -1470,8 +1966,15 @@ impl<'a> ProjectChecker<'a> {
                             0,
                             HashMap::new(),
                         );
-                        for (pname, pty) in &func_ref.params {
-                            fc.define_local(pname.clone(), pty.clone(), false);
+                        fc.in_pure = func.is_pure;
+                        fc.available_caps = func_uses.iter().cloned().collect();
+                        for ((pname, pty), pref) in func_ref.params.iter().zip(&param_refinements) {
+                            fc.define_local_with_bounds(
+                                pname.clone(),
+                                pty.clone(),
+                                false,
+                                pref.as_ref().and_then(|r| r.int_bounds),
+                            );
                         }
                         let mut stmts = fc.check_block(&tb.block);
                         if func_ref.inferred_ret {
@@ -1513,6 +2016,55 @@ impl<'a> ProjectChecker<'a> {
                 }
             };
 
+            let mut checked_ensures = Vec::with_capacity(func.ensures.len());
+            for ens in &func.ensures {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Flag,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                fc.in_pure = true;
+                for ((pname, pty), pref) in func_ref.params.iter().zip(&param_refinements) {
+                    fc.define_local_with_bounds(
+                        pname.clone(),
+                        pty.clone(),
+                        false,
+                        pref.as_ref().and_then(|r| r.int_bounds),
+                    );
+                }
+                let result_ty = match &final_ret {
+                    Type::Result(ok_ty, _) => ok_ty.as_ref().clone(),
+                    other => other.clone(),
+                };
+                fc.define_local_with_bounds(
+                    "result".to_string(),
+                    result_ty,
+                    false,
+                    return_refinement.as_ref().and_then(|r| r.int_bounds),
+                );
+                let expr = fc.check_expr(&ens.expr, Some(&Type::Flag));
+                if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'ensure' contract on '{}' must be 'Boolean', found '{}'",
+                            func.name, expr.ty
+                        ),
+                        ens.span,
+                    ));
+                }
+                checked_ensures.push(CheckedContract {
+                    label: ens.label.clone(),
+                    expr,
+                    span: ens.span,
+                });
+            }
+
             if func_ref.inferred_ret
                 && let Some(fslot) = self.scopes[mod_idx].functions.get_mut(&func.name)
             {
@@ -1520,17 +2072,389 @@ impl<'a> ProjectChecker<'a> {
                 fslot.inferred_ret = false;
             }
 
+            let runtime_caps: Vec<(String, usize)> = func_uses
+                .iter()
+                .filter_map(|cap_name| {
+                    self.scopes[mod_idx]
+                        .capabilities
+                        .get(cap_name)
+                        .filter(|(_, def)| !def.methods.is_empty())
+                        .map(|(mid, def)| (def.name.clone(), *mid))
+                })
+                .collect();
+
+            let checked_decreases = func.decreases.as_ref().map(|dec| {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Whole,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                for (idx, (pname, pty)) in func_ref.params.iter().enumerate() {
+                    let bounds = param_refinements
+                        .get(idx)
+                        .and_then(|r| r.as_ref())
+                        .and_then(|r| r.int_bounds);
+                    fc.define_local_with_bounds(pname.clone(), pty.clone(), false, bounds);
+                }
+                let expr = fc.check_expr(dec, Some(&Type::Whole));
+                if expr.ty != Type::Whole && expr.ty != Type::Unknown {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'decreases' termination measure on '{}' must be 'Integer', found '{}'",
+                            func.name, expr.ty
+                        ),
+                        dec.span,
+                    ));
+                }
+                expr
+            });
+
             checked_functions.push(CheckedFunction {
                 public: func.public,
+                is_pure: func.is_pure,
                 is_async: func.is_async,
                 is_generator: func.is_generator,
                 name: func.name.clone(),
                 type_params: func.type_params.clone(),
                 params: func_ref.params,
+                param_refinements,
                 return_type: final_ret,
+                return_refinement,
                 inferred_return_type: func_ref.inferred_ret,
+                uses: func_uses,
+                runtime_caps,
+                requires: checked_requires,
+                ensures: checked_ensures,
+                decreases: checked_decreases,
+                budget: func.budget.clone(),
                 body,
                 span: func.span,
+            });
+        }
+
+        // Check declarative state-machine models.
+        let mut checked_models = Vec::with_capacity(m.models.len());
+        for model in &m.models {
+            let mut state_fields = Vec::with_capacity(model.state_fields.len());
+            for sf in &model.state_fields {
+                let ty = self.resolve_type_in_module(mod_idx, &sf.ty);
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    ty.clone(),
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                let init_expr = fc.check_expr(&sf.initial, Some(&ty));
+                if !types_compatible(&ty, &init_expr.ty) {
+                    fc.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Initial value for model field '{}.{}' expects '{}', found '{}'",
+                            model.name, sf.name, ty, init_expr.ty
+                        ),
+                        sf.span,
+                    ));
+                }
+                state_fields.push(CheckedModelStateField {
+                    name: sf.name.clone(),
+                    ty,
+                    initial: init_expr,
+                    span: sf.span,
+                });
+            }
+
+            let mut model_props = Vec::with_capacity(model.properties.len());
+            for (idx, prop) in model.properties.iter().enumerate() {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Flag,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                for sf in &state_fields {
+                    fc.define_local(sf.name.clone(), sf.ty.clone(), false);
+                }
+                let (default_name, kind) = match &prop.kind {
+                    ModelPropertyKind::Always(expr) => {
+                        let c = fc.check_expr(expr, Some(&Type::Flag));
+                        if c.ty != Type::Flag && c.ty != Type::Unknown {
+                            fc.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Model 'always' property must be 'Boolean', found '{}'", c.ty),
+                                prop.span,
+                            ));
+                        }
+                        (format!("always #{}", idx + 1), CheckedModelPropertyKind::Always(c))
+                    }
+                    ModelPropertyKind::Eventually(expr) => {
+                        let c = fc.check_expr(expr, Some(&Type::Flag));
+                        if c.ty != Type::Flag && c.ty != Type::Unknown {
+                            fc.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Model 'eventually' property must be 'Boolean', found '{}'", c.ty),
+                                prop.span,
+                            ));
+                        }
+                        (format!("eventually #{}", idx + 1), CheckedModelPropertyKind::Eventually(c))
+                    }
+                    ModelPropertyKind::AlwaysEventually(expr) => {
+                        let c = fc.check_expr(expr, Some(&Type::Flag));
+                        if c.ty != Type::Flag && c.ty != Type::Unknown {
+                            fc.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Model 'always eventually' property must be 'Boolean', found '{}'", c.ty),
+                                prop.span,
+                            ));
+                        }
+                        (
+                            format!("always eventually #{}", idx + 1),
+                            CheckedModelPropertyKind::AlwaysEventually(c),
+                        )
+                    }
+                    ModelPropertyKind::LeadsTo { trigger, target } => {
+                        let ct = fc.check_expr(trigger, Some(&Type::Flag));
+                        let cg = fc.check_expr(target, Some(&Type::Flag));
+                        if ct.ty != Type::Flag && ct.ty != Type::Unknown {
+                            fc.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Model 'when ... leads to' trigger must be 'Boolean', found '{}'", ct.ty),
+                                trigger.span,
+                            ));
+                        }
+                        if cg.ty != Type::Flag && cg.ty != Type::Unknown {
+                            fc.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Model 'when ... leads to' target must be 'Boolean', found '{}'", cg.ty),
+                                target.span,
+                            ));
+                        }
+                        (
+                            format!("leads to #{}", idx + 1),
+                            CheckedModelPropertyKind::LeadsTo {
+                                trigger: ct,
+                                target: cg,
+                            },
+                        )
+                    }
+                    ModelPropertyKind::NoDeadlock => {
+                        ("no deadlock".to_string(), CheckedModelPropertyKind::NoDeadlock)
+                    }
+                };
+                model_props.push(CheckedModelProperty {
+                    name: prop.name.clone().unwrap_or(default_name),
+                    kind,
+                    span: prop.span,
+                });
+            }
+
+            let mut checked_transitions = Vec::with_capacity(model.transitions.len());
+            for tr in &model.transitions {
+                let mut fc = FuncChecker::new(
+                    self,
+                    mod_idx,
+                    Type::Nothing,
+                    false,
+                    None,
+                    self.active_targets.clone(),
+                    0,
+                    HashMap::new(),
+                );
+                for sf in &state_fields {
+                    fc.define_local(sf.name.clone(), sf.ty.clone(), true);
+                }
+                let guard = tr.guard.as_ref().map(|g| {
+                    let cg = fc.check_expr(g, Some(&Type::Flag));
+                    if cg.ty != Type::Flag && cg.ty != Type::Unknown {
+                        fc.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "Guard on transition '{}.{}' must be 'Boolean', found '{}'",
+                                model.name, tr.name, cg.ty
+                            ),
+                            g.span,
+                        ));
+                    }
+                    cg
+                });
+                let body = fc.check_block(&tr.body);
+                checked_transitions.push(CheckedModelTransition {
+                    name: tr.name.clone(),
+                    guard,
+                    body,
+                    span: tr.span,
+                });
+            }
+
+            let mut checked_symmetry_groups = Vec::with_capacity(model.symmetry_groups.len());
+            let mut used_sym_fields: HashSet<String> = HashSet::new();
+            for group in &model.symmetry_groups {
+                if group.len() < 2 {
+                    let span = group.first().map(|(_, s)| *s).unwrap_or(model.span);
+                    self.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "Model '{}' symmetry group must list at least 2 distinct state fields",
+                            model.name
+                        ),
+                        span,
+                    ));
+                    continue;
+                }
+                let mut names = Vec::with_capacity(group.len());
+                let mut expected_ty: Option<Type> = None;
+                for (fname, fspan) in group {
+                    let Some(sf) = state_fields.iter().find(|s| &s.name == fname) else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E304",
+                            format!(
+                                "Unknown state field '{}' in symmetry group of model '{}'",
+                                fname, model.name
+                            ),
+                            *fspan,
+                        ));
+                        continue;
+                    };
+                    if !used_sym_fields.insert(fname.clone()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "Duplicate state field '{}' in symmetry declarations of model '{}'",
+                                fname, model.name
+                            ),
+                            *fspan,
+                        ));
+                        continue;
+                    }
+                    if let Some(ref exp) = expected_ty {
+                        if *exp != sf.ty && sf.ty != Type::Unknown && *exp != Type::Unknown {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!(
+                                    "Symmetric state field '{}' has type '{}', expected '{}' to match its symmetry group",
+                                    fname, sf.ty, exp
+                                ),
+                                *fspan,
+                            ));
+                        }
+                    } else {
+                        expected_ty = Some(sf.ty.clone());
+                    }
+                    names.push(fname.clone());
+                }
+                if names.len() >= 2 {
+                    checked_symmetry_groups.push(names);
+                }
+            }
+
+            checked_models.push(CheckedModel {
+                public: model.public,
+                name: model.name.clone(),
+                state_fields,
+                symmetry_groups: checked_symmetry_groups,
+                properties: model_props,
+                transitions: checked_transitions,
+                fairness: model.fairness,
+                max_states: model.max_states,
+                span: model.span,
+            });
+        }
+
+        // Check property-based tests.
+        let mut checked_properties = Vec::with_capacity(m.properties.len());
+        for prop in &m.properties {
+            let mut checked_params = Vec::with_capacity(prop.params.len());
+            for p in &prop.params {
+                let ty = self.resolve_type_in_module(mod_idx, &p.ty);
+                let refinement = lookup_type_expr_refinement(&self.scopes[mod_idx], &p.ty);
+                let range = p.range.as_ref().and_then(|(lo, hi, inclusive)| {
+                    let lo_val = eval_const_int_expr(lo);
+                    let hi_val = eval_const_int_expr(hi);
+                    match (lo_val, hi_val) {
+                        (Some(a), Some(b)) => Some((a, b, *inclusive)),
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!(
+                                    "Property parameter '{}' range bounds must be integer literals",
+                                    p.name
+                                ),
+                                p.span,
+                            ));
+                            None
+                        }
+                    }
+                });
+                checked_params.push(CheckedPropertyParam {
+                    name: p.name.clone(),
+                    ty,
+                    refinement,
+                    range,
+                    span: p.span,
+                });
+            }
+            let mut fc = FuncChecker::new(
+                self,
+                mod_idx,
+                Type::Nothing,
+                false,
+                None,
+                self.active_targets.clone(),
+                0,
+                HashMap::new(),
+            );
+            for p in &checked_params {
+                fc.define_local_with_bounds(
+                    p.name.clone(),
+                    p.ty.clone(),
+                    false,
+                    p.refinement.as_ref().and_then(|r| r.int_bounds),
+                );
+            }
+            let body = fc.check_block(&prop.body);
+            checked_properties.push(CheckedProperty {
+                name: prop.name.clone(),
+                params: checked_params,
+                trials: prop.trials,
+                seed: prop.seed,
+                body,
+                span: prop.span,
+            });
+        }
+
+        // Check first-class unit tests (`test "name" { ... }`).
+        let mut checked_tests = Vec::with_capacity(m.tests.len());
+        for t in &m.tests {
+            let mut fc = FuncChecker::new(
+                self,
+                mod_idx,
+                Type::Nothing,
+                false,
+                None,
+                self.active_targets.clone(),
+                0,
+                HashMap::new(),
+            );
+            let body = fc.check_block(&t.body);
+            checked_tests.push(CheckedTest {
+                name: t.name.clone(),
+                skip: t.skip,
+                tags: t.tags.clone(),
+                body,
+                span: t.span,
             });
         }
 
@@ -1564,11 +2488,12 @@ impl<'a> ProjectChecker<'a> {
                 self.exports[mod_idx]
                     .aliases
                     .get(&a.name)
-                    .map(|(public, type_params, target)| CheckedTypeAlias {
+                    .map(|(public, type_params, target, refinement)| CheckedTypeAlias {
                         public: *public,
                         name: a.name.clone(),
                         type_params: type_params.clone(),
                         target: target.clone(),
+                        refinement: refinement.clone(),
                     })
             })
             .collect();
@@ -1587,6 +2512,17 @@ impl<'a> ProjectChecker<'a> {
             .resolved_native_imports
             .values()
             .map(|r| (r.emitted_specifier.clone(), r.source_path.clone()))
+            .collect();
+
+        let capabilities: Vec<CheckedCapability> = m
+            .capabilities
+            .iter()
+            .filter_map(|c| {
+                self.scopes[mod_idx]
+                    .capabilities
+                    .get(&c.name)
+                    .map(|(_, def)| def.clone())
+            })
             .collect();
 
         CheckedModule {
@@ -1608,6 +2544,10 @@ impl<'a> ProjectChecker<'a> {
             records,
             choices,
             classes: checked_classes,
+            capabilities,
+            models: checked_models,
+            properties: checked_properties,
+            tests: checked_tests,
             functions: checked_functions,
         }
     }
@@ -2049,6 +2989,10 @@ struct FuncChecker<'a, 'b> {
     expected_return: Type,
     inferred_return: Option<Type>,
     in_async: bool,
+    in_pure: bool,
+    available_caps: HashSet<String>,
+    /// Active `handle` handler continuation context: `(op_return_ty, handle_result_ty)`.
+    resume_ctx: Option<(Type, Type)>,
     yield_type: Option<Type>,
     required_targets: Vec<Target>,
     self_fields: HashMap<String, Type>,
@@ -2083,6 +3027,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             expected_return,
             inferred_return: None,
             in_async,
+            in_pure: false,
+            available_caps: HashSet::new(),
+            resume_ctx: None,
             yield_type,
             required_targets,
             self_fields,
@@ -2097,27 +3044,50 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     }
 
     fn is_affine_type(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_affine_type_inner(ty, &mut visiting)
+    }
+
+    fn is_affine_type_inner(&self, ty: &Type, visiting: &mut HashSet<(usize, String)>) -> bool {
         match ty {
             Type::External { .. } | Type::Stream(_) => true,
-            Type::List(t) | Type::Optional(t) => self.is_affine_type(t),
-            Type::Map(k, v) | Type::Result(k, v) => self.is_affine_type(k) || self.is_affine_type(v),
+            Type::List(t) | Type::Optional(t) => self.is_affine_type_inner(t, visiting),
+            Type::Map(k, v) | Type::Result(k, v) => {
+                self.is_affine_type_inner(k, visiting) || self.is_affine_type_inner(v, visiting)
+            }
             Type::Record { module_id, name, type_args } => {
-                type_args.iter().any(|t| self.is_affine_type(t))
+                if !visiting.insert((*module_id, name.clone())) {
+                    return false;
+                }
+                let res = type_args.iter().any(|t| self.is_affine_type_inner(t, visiting))
                     || self
                         .checker
                         .lookup_record(*module_id, name)
-                        .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.is_affine_type(ft)))
+                        .is_some_and(|r| {
+                            r.fields
+                                .iter()
+                                .any(|(_, ft)| self.is_affine_type_inner(ft, visiting))
+                        });
+                visiting.remove(&(*module_id, name.clone()));
+                res
             }
             Type::Choice { module_id, name, type_args } => {
-                type_args.iter().any(|t| self.is_affine_type(t))
+                if !visiting.insert((*module_id, name.clone())) {
+                    return false;
+                }
+                let res = type_args.iter().any(|t| self.is_affine_type_inner(t, visiting))
                     || self
                         .checker
                         .lookup_choice(*module_id, name)
                         .is_some_and(|c| {
-                            c.variants
-                                .iter()
-                                .any(|v| v.fields.iter().any(|(_, ft)| self.is_affine_type(ft)))
-                        })
+                            c.variants.iter().any(|v| {
+                                v.fields
+                                    .iter()
+                                    .any(|(_, ft)| self.is_affine_type_inner(ft, visiting))
+                            })
+                        });
+                visiting.remove(&(*module_id, name.clone()));
+                res
             }
             _ => false,
         }
@@ -2224,9 +3194,27 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     }
 
     fn define_local(&mut self, name: String, ty: Type, mutable: bool) {
+        self.define_local_with_bounds(name, ty, mutable, None);
+    }
+
+    fn define_local_with_bounds(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        int_bounds: Option<(i64, i64)>,
+    ) {
         let depth = self.scopes.len().saturating_sub(1);
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, LocalBinding { ty, mutable, depth });
+            top.insert(
+                name,
+                LocalBinding {
+                    ty,
+                    mutable,
+                    depth,
+                    int_bounds,
+                },
+            );
         }
     }
 
@@ -2856,6 +3844,207 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 CheckedStmtKind::Always(call)
             }
+            StmtKind::Prove(expr) => {
+                let checked = self.check_expr(expr, Some(&Type::Flag));
+                if checked.ty != Type::Flag && checked.ty != Type::Unknown {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'prove' / 'ensure' statement requires 'Boolean', found '{}'", checked.ty),
+                        expr.span,
+                    ));
+                }
+                CheckedStmtKind::Prove(checked)
+            }
+            StmtKind::Provide { bindings, body } => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot use 'provide' inside a 'pure' function",
+                        stmt.span,
+                    ));
+                }
+                let mut caps = Vec::with_capacity(bindings.len());
+                let mut checked_bindings = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    caps.push(binding.capability.clone());
+                    let declared = self.checker.scopes[self.mod_idx]
+                        .capabilities
+                        .get(&binding.capability)
+                        .cloned();
+                    if let Some((cap_mod_id, cap_def)) = declared {
+                        if !cap_def.methods.is_empty() && binding.handlers.is_empty() {
+                            self.checker.diagnostics.push(
+                                Diagnostic::error(
+                                    "E325",
+                                    format!(
+                                        "Capability '{}' defines {} method(s) and requires runtime handlers",
+                                        cap_def.name,
+                                        cap_def.methods.len()
+                                    ),
+                                    binding.span,
+                                )
+                                .with_hint(format!(
+                                    "Provide handlers using 'provide {{ {}: {{ function ... }} }} {{ ... }}'",
+                                    cap_def.name
+                                )),
+                            );
+                        }
+                        let mut checked_handlers = Vec::new();
+                        let mut provided_names = HashSet::new();
+                        for h in &binding.handlers {
+                            provided_names.insert(h.name.clone());
+                            let Some(spec) = cap_def.methods.iter().find(|m| m.name == h.name) else {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E304",
+                                    format!(
+                                        "Capability '{}' has no method named '{}'",
+                                        cap_def.name, h.name
+                                    ),
+                                    h.span,
+                                ));
+                                continue;
+                            };
+                            if h.params.len() != spec.params.len() {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E303",
+                                    format!(
+                                        "Handler for '{}.{}' expects {} parameter(s), found {}",
+                                        cap_def.name,
+                                        spec.name,
+                                        spec.params.len(),
+                                        h.params.len()
+                                    ),
+                                    h.span,
+                                ));
+                            }
+                            let mut resolved_params = Vec::with_capacity(h.params.len());
+                            for (idx, hp) in h.params.iter().enumerate() {
+                                let spec_ty = spec
+                                    .params
+                                    .get(idx)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or(Type::Unknown);
+                                let pty = match &hp.ty.kind {
+                                    TypeExprKind::Named(n) if n == "Unknown" => spec_ty.clone(),
+                                    _ => {
+                                        let explicit = self
+                                            .checker
+                                            .resolve_type_in_module(self.mod_idx, &hp.ty);
+                                        if !types_compatible(&spec_ty, &explicit) {
+                                            self.checker.diagnostics.push(Diagnostic::error(
+                                                "E303",
+                                                format!(
+                                                    "Parameter '{}' of handler '{}.{}' expected '{}', found '{}'",
+                                                    hp.name, cap_def.name, spec.name, spec_ty, explicit
+                                                ),
+                                                hp.span,
+                                            ));
+                                        }
+                                        explicit
+                                    }
+                                };
+                                resolved_params.push((hp.name.clone(), pty));
+                            }
+                            let ret_ty = if let Some(ref rt) = h.return_type {
+                                let explicit = self.checker.resolve_type_in_module(self.mod_idx, rt);
+                                if !types_compatible(&spec.return_type, &explicit) {
+                                    self.checker.diagnostics.push(Diagnostic::error(
+                                        "E303",
+                                        format!(
+                                            "Return type of handler '{}.{}' expected '{}', found '{}'",
+                                            cap_def.name, spec.name, spec.return_type, explicit
+                                        ),
+                                        rt.span,
+                                    ));
+                                }
+                                explicit
+                            } else {
+                                spec.return_type.clone()
+                            };
+
+                            let prev_expected_ret = self.expected_return.clone();
+                            let prev_inferred_ret = self.inferred_return.take();
+                            let prev_loop = self.loop_depth;
+                            self.expected_return = ret_ty.clone();
+                            self.loop_depth = 0;
+                            self.push_scope();
+                            for (pname, pty) in &resolved_params {
+                                self.define_local(pname.clone(), pty.clone(), false);
+                            }
+                            let mut hbody = self.check_block_inner(&h.body);
+                            patch_block_return_type(&mut hbody, &ret_ty);
+                            if ret_ty != Type::Nothing && !block_always_returns(&hbody) {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E312",
+                                    format!(
+                                        "Handler '{}.{}' must return '{}' on all paths",
+                                        cap_def.name, spec.name, ret_ty
+                                    ),
+                                    h.body.span,
+                                ));
+                            }
+                            self.pop_scope();
+                            self.expected_return = prev_expected_ret;
+                            self.inferred_return = prev_inferred_ret;
+                            self.loop_depth = prev_loop;
+
+                            checked_handlers.push(CheckedCapabilityHandlerMethod {
+                                name: spec.name.clone(),
+                                params: resolved_params,
+                                return_type: ret_ty,
+                                body: hbody,
+                                span: h.span,
+                            });
+                        }
+                        for spec in &cap_def.methods {
+                            if !provided_names.contains(&spec.name) {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E325",
+                                    format!(
+                                        "Missing handler for method '{}.{}' in 'provide'",
+                                        cap_def.name, spec.name
+                                    ),
+                                    binding.span,
+                                ));
+                            }
+                        }
+                        checked_bindings.push(CheckedProvideBinding {
+                            capability: cap_def.name.clone(),
+                            module_id: Some(cap_mod_id),
+                            handlers: checked_handlers,
+                            span: binding.span,
+                        });
+                    } else {
+                        if !binding.handlers.is_empty() {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E304",
+                                format!(
+                                    "Undeclared capability '{}' cannot accept method handlers; declare 'capability {} {{ ... }}' first",
+                                    binding.capability, binding.capability
+                                ),
+                                binding.span,
+                            ));
+                        }
+                        checked_bindings.push(CheckedProvideBinding {
+                            capability: binding.capability.clone(),
+                            module_id: None,
+                            handlers: Vec::new(),
+                            span: binding.span,
+                        });
+                    }
+                }
+                let prev_caps = self.available_caps.clone();
+                for c in &caps {
+                    self.available_caps.insert(c.clone());
+                }
+                let checked_body = self.check_block(body);
+                self.available_caps = prev_caps;
+                CheckedStmtKind::Provide {
+                    capabilities: caps,
+                    bindings: checked_bindings,
+                    body: checked_body,
+                }
+            }
             StmtKind::Together(tasks) => {
                 let mut names = HashSet::new();
                 let mut checked = vec![];
@@ -2875,9 +4064,61 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 CheckedStmtKind::Together(checked.into_iter().map(|(n, c, _)| (n, c)).collect())
             }
+            StmtKind::Race {
+                name,
+                mutable,
+                ty,
+                branches,
+            } => {
+                if branches.is_empty() {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E319",
+                        "'race' requires at least one branch",
+                        stmt.span,
+                    ));
+                }
+                let expected = ty
+                    .as_ref()
+                    .map(|t| self.checker.resolve_type_in_module(self.mod_idx, t));
+                let mut unified = expected.clone().unwrap_or(Type::Unknown);
+                let mut checked_branches = Vec::with_capacity(branches.len());
+                for (label, expr) in branches {
+                    let mut c = self.check_expr(expr, expected.as_ref());
+                    let branch_ty = match &c.ty {
+                        Type::Future(inner) if self.in_async => inner.as_ref().clone(),
+                        other => other.clone(),
+                    };
+                    if unified == Type::Unknown {
+                        unified = branch_ty;
+                    } else if !types_compatible(&unified, &branch_ty) {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!(
+                                "Race branch has type '{}', expected '{}'",
+                                branch_ty, unified
+                            ),
+                            expr.span,
+                        ));
+                    } else if !matches!(c.ty, Type::Future(_)) {
+                        patch_expr_type(&mut c, &unified);
+                    }
+                    checked_branches.push((label.clone(), c));
+                }
+                self.define_local(name.clone(), unified.clone(), *mutable);
+                CheckedStmtKind::Race {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: unified,
+                    branches: checked_branches,
+                }
+            }
             StmtKind::Discard(expr) => {
                 let checked = self.check_expr(expr, None);
                 CheckedStmtKind::Discard(checked)
+            }
+            StmtKind::Consume(expr) => {
+                let checked = self.check_expr(expr, None);
+                CheckedStmtKind::Consume(checked)
             }
             StmtKind::Set { name, value } => {
                 let Some(binding) = self.lookup_local(name) else {
@@ -2952,21 +4193,25 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 let Some(binding) = self.lookup_local(target) else {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E304",
-                        format!("Unknown map variable '{}'", target),
+                        format!("Unknown collection variable '{}'", target),
                         stmt.span,
                     ));
                     return None;
                 };
                 self.check_mutation_allowed(target, &binding, stmt.span);
-                let (key_ty, val_ty) = match binding.ty {
-                    Type::Map(k, v) => (*k, *v),
+                let (key_ty, val_ty, is_list) = match binding.ty {
+                    Type::Map(k, v) => (*k, *v, false),
+                    Type::List(elem) => (Type::Whole, *elem, true),
                     other => {
                         self.checker.diagnostics.push(Diagnostic::error(
                             "E303",
-                            format!("Cannot put into '{}' of type '{}' (expected Map)", target, other),
+                            format!(
+                                "Cannot index-assign into '{}' of type '{}' (expected Map or List)",
+                                target, other
+                            ),
                             stmt.span,
                         ));
-                        (Type::Unknown, Type::Unknown)
+                        (Type::Unknown, Type::Unknown, false)
                     }
                 };
                 let mut checked_key = self.check_expr(key, Some(&key_ty));
@@ -2975,8 +4220,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
                         format!(
-                            "Map '{}' expects key of type '{}', found '{}'",
-                            target, key_ty, checked_key.ty
+                            "{} '{}' expects {} of type '{}', found '{}'",
+                            if is_list { "List" } else { "Map" },
+                            target,
+                            if is_list { "index" } else { "key" },
+                            key_ty,
+                            checked_key.ty
                         ),
                         key.span,
                     ));
@@ -2987,8 +4236,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.checker.diagnostics.push(Diagnostic::error(
                         "E303",
                         format!(
-                            "Map '{}' expects value of type '{}', found '{}'",
-                            target, val_ty, checked_val.ty
+                            "{} '{}' expects value of type '{}', found '{}'",
+                            if is_list { "List" } else { "Map" },
+                            target,
+                            val_ty,
+                            checked_val.ty
                         ),
                         value.span,
                     ));
@@ -3001,6 +4253,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     target: target.clone(),
                     key_ty,
                     val_ty,
+                    is_list,
                 }
             }
             StmtKind::Remove { key, target } => {
@@ -3133,6 +4386,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     },
                     end: c,
                     inclusive: false,
+                    invariants: Vec::new(),
                     body: checked_body,
                 }
             }
@@ -3140,6 +4394,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 var,
                 value_var,
                 iterable,
+                invariants,
                 body,
             } => match iterable {
                 Iterable::Range {
@@ -3173,6 +4428,22 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.push_scope();
                     self.loop_scope_depths.push(self.scopes.len() - 1);
                     self.define_local(var.clone(), Type::Whole, false);
+                    let mut checked_invariants = Vec::with_capacity(invariants.len());
+                    for inv in invariants {
+                        let expr = self.check_expr(&inv.expr, Some(&Type::Flag));
+                        if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E303",
+                                format!("Loop invariant must be 'Boolean', found '{}'", expr.ty),
+                                inv.span,
+                            ));
+                        }
+                        checked_invariants.push(CheckedContract {
+                            label: inv.label.clone(),
+                            expr,
+                            span: inv.span,
+                        });
+                    }
                     self.loop_depth += 1;
                     let checked_body = self.check_block_inner(body);
                     self.loop_depth -= 1;
@@ -3183,6 +4454,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         start: s,
                         end: e,
                         inclusive: *inclusive,
+                        invariants: checked_invariants,
                         body: checked_body,
                     }
                 }
@@ -3207,6 +4479,25 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 self.iterated_vars.push(iv.clone());
                             }
                             self.define_local(var.clone(), (*elem_ty).clone(), false);
+                            let mut checked_invariants = Vec::with_capacity(invariants.len());
+                            for inv in invariants {
+                                let expr = self.check_expr(&inv.expr, Some(&Type::Flag));
+                                if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                                    self.checker.diagnostics.push(Diagnostic::error(
+                                        "E303",
+                                        format!(
+                                            "Loop invariant must be 'Boolean', found '{}'",
+                                            expr.ty
+                                        ),
+                                        inv.span,
+                                    ));
+                                }
+                                checked_invariants.push(CheckedContract {
+                                    label: inv.label.clone(),
+                                    expr,
+                                    span: inv.span,
+                                });
+                            }
                             self.loop_depth += 1;
                             let checked_body = self.check_block_inner(body);
                             self.loop_depth -= 1;
@@ -3219,6 +4510,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 var: var.clone(),
                                 elem_ty: *elem_ty,
                                 list: iter,
+                                invariants: checked_invariants,
                                 body: checked_body,
                             }
                         }
@@ -3323,7 +4615,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     body: checked_body,
                 }
             }
-            StmtKind::While { condition, body } => {
+            StmtKind::While {
+                condition,
+                invariants,
+                decreases,
+                body,
+            } => {
                 let cond = self.check_expr(condition, Some(&Type::Flag));
                 if cond.ty != Type::Flag && cond.ty != Type::Unknown {
                     self.checker.diagnostics.push(Diagnostic::error(
@@ -3332,6 +4629,33 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         condition.span,
                     ));
                 }
+                let mut checked_invariants = Vec::with_capacity(invariants.len());
+                for inv in invariants {
+                    let expr = self.check_expr(&inv.expr, Some(&Type::Flag));
+                    if expr.ty != Type::Flag && expr.ty != Type::Unknown {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!("Loop invariant must be 'Boolean', found '{}'", expr.ty),
+                            inv.span,
+                        ));
+                    }
+                    checked_invariants.push(CheckedContract {
+                        label: inv.label.clone(),
+                        expr,
+                        span: inv.span,
+                    });
+                }
+                let checked_decreases = decreases.as_ref().map(|dec| {
+                    let expr = self.check_expr(dec, Some(&Type::Whole));
+                    if expr.ty != Type::Whole && expr.ty != Type::Unknown {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E303",
+                            format!("Loop 'decreases' measure must be 'Integer', found '{}'", expr.ty),
+                            dec.span,
+                        ));
+                    }
+                    expr
+                });
                 self.loop_scope_depths.push(self.scopes.len());
                 self.loop_depth += 1;
                 let checked_body = self.check_block(body);
@@ -3339,6 +4663,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 self.loop_scope_depths.pop();
                 CheckedStmtKind::While {
                     condition: cond,
+                    invariants: checked_invariants,
+                    decreases: checked_decreases,
                     body: checked_body,
                 }
             }
@@ -3992,8 +5318,33 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
         self.moved_externals = merged_moved;
 
-        // Exhaustiveness check using Maranget usefulness matrix on unguarded arms
-        if subj_ty != Type::Unknown
+        // Exhaustiveness check using Maranget usefulness matrix on unguarded arms,
+        // enhanced with refinement-bounded integer coverage (e.g. Month in 1..=12).
+        let refined_bounds = if subj_ty == Type::Whole {
+            if let CheckedExprKind::LocalVar(ref vname) = checked_subject.kind {
+                self.lookup_local(vname).and_then(|b| b.int_bounds)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((lo, hi)) = refined_bounds
+            && hi >= lo
+            && hi.saturating_sub(lo) <= 256
+        {
+            if let Some(missing) = find_missing_refined_int(&covered_rows, lo, hi) {
+                self.checker.diagnostics.push(Diagnostic::error(
+                    "E310",
+                    format!(
+                        "Non-exhaustive 'check' on refined Integer ({}..={}): missing case '{}'",
+                        lo, hi, missing
+                    ),
+                    span,
+                ));
+            }
+        } else if subj_ty != Type::Unknown
             && let Some(witness) = self
                 .checker
                 .find_missing_pattern(&covered_rows, std::slice::from_ref(&subj_ty))
@@ -5386,6 +6737,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 args,
                 phrase_slots,
             } => {
+                // Typed capability method call: CapabilityName.method(arg1, ...)
+                if let ExprKind::Ident(cap_name) = &receiver.kind
+                    && self.lookup_local_depth(cap_name).is_none()
+                    && let Some(cap_res) =
+                        self.try_check_capability_call(cap_name, method, args, receiver.span, span)
+                {
+                    return cap_res;
+                }
                 // Choice variant construction with payload: ChoiceName.variant(arg1, ...)
                 if let ExprKind::Ident(type_name) = &receiver.kind
                     && let Some(ResolvedTypeRef::Choice { module_id, name }) =
@@ -5468,6 +6827,256 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     expected,
                     span,
                 )
+            }
+            ExprKind::Handle { bindings, body } => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot use 'handle' inside a 'pure' function",
+                        span,
+                    ));
+                }
+                let mut caps = Vec::with_capacity(bindings.len());
+                let mut resolved_caps = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    caps.push(binding.capability.clone());
+                    let declared = self.checker.scopes[self.mod_idx]
+                        .capabilities
+                        .get(&binding.capability)
+                        .cloned();
+                    if declared.is_none() {
+                        self.checker.diagnostics.push(Diagnostic::error(
+                            "E304",
+                            format!(
+                                "Undeclared capability '{}' in 'handle'; declare 'capability {} {{ ... }}' first",
+                                binding.capability, binding.capability
+                            ),
+                            binding.span,
+                        ));
+                    }
+                    resolved_caps.push(declared);
+                }
+
+                // Check the handled body first to infer the handle result type R.
+                let prev_caps = self.available_caps.clone();
+                for c in &caps {
+                    self.available_caps.insert(c.clone());
+                }
+                let prev_expected_ret = self.expected_return.clone();
+                let prev_inferred_ret = self.inferred_return.take();
+                let prev_loop = self.loop_depth;
+                self.expected_return = expected.cloned().unwrap_or(Type::Unknown);
+                self.loop_depth = 0;
+                let mut checked_body = self.check_block(body);
+                let result_ty = if let Some(inf) = self.inferred_return.clone() {
+                    inf
+                } else if let Some(CheckedStmt {
+                    kind: CheckedStmtKind::Expr(last_e),
+                    ..
+                }) = checked_body.last()
+                {
+                    last_e.ty.clone()
+                } else {
+                    expected.cloned().unwrap_or(Type::Nothing)
+                };
+                patch_block_return_type(&mut checked_body, &result_ty);
+                self.available_caps = prev_caps;
+                self.expected_return = prev_expected_ret;
+                self.inferred_return = prev_inferred_ret;
+                self.loop_depth = prev_loop;
+
+                // Now check each handler method with `resume(arg: OpRet) -> R` and return type `R`.
+                let mut checked_bindings = Vec::with_capacity(bindings.len());
+                for (binding, declared) in bindings.iter().zip(resolved_caps.into_iter()) {
+                    if let Some((cap_mod_id, cap_def)) = declared {
+                        if !cap_def.methods.is_empty() && binding.handlers.is_empty() {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E325",
+                                format!(
+                                    "Capability '{}' defines {} method(s) and requires handlers in 'handle'",
+                                    cap_def.name,
+                                    cap_def.methods.len()
+                                ),
+                                binding.span,
+                            ));
+                        }
+                        let mut checked_handlers = Vec::new();
+                        let mut provided_names = HashSet::new();
+                        for h in &binding.handlers {
+                            provided_names.insert(h.name.clone());
+                            let Some(spec) = cap_def.methods.iter().find(|m| m.name == h.name) else {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E304",
+                                    format!(
+                                        "Capability '{}' has no method named '{}'",
+                                        cap_def.name, h.name
+                                    ),
+                                    h.span,
+                                ));
+                                continue;
+                            };
+                            if h.params.len() != spec.params.len() {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E303",
+                                    format!(
+                                        "Handler for '{}.{}' expects {} parameter(s), found {}",
+                                        cap_def.name,
+                                        spec.name,
+                                        spec.params.len(),
+                                        h.params.len()
+                                    ),
+                                    h.span,
+                                ));
+                            }
+                            let mut resolved_params = Vec::with_capacity(h.params.len());
+                            for (idx, hp) in h.params.iter().enumerate() {
+                                let spec_ty = spec
+                                    .params
+                                    .get(idx)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or(Type::Unknown);
+                                let pty = match &hp.ty.kind {
+                                    TypeExprKind::Named(n) if n == "Unknown" => spec_ty.clone(),
+                                    _ => {
+                                        let explicit = self
+                                            .checker
+                                            .resolve_type_in_module(self.mod_idx, &hp.ty);
+                                        if !types_compatible(&spec_ty, &explicit) {
+                                            self.checker.diagnostics.push(Diagnostic::error(
+                                                "E303",
+                                                format!(
+                                                    "Parameter '{}' of handler '{}.{}' expected '{}', found '{}'",
+                                                    hp.name, cap_def.name, spec.name, spec_ty, explicit
+                                                ),
+                                                hp.span,
+                                            ));
+                                        }
+                                        explicit
+                                    }
+                                };
+                                resolved_params.push((hp.name.clone(), pty));
+                            }
+                            let h_ret_ty = if let Some(ref rt) = h.return_type {
+                                let explicit = self.checker.resolve_type_in_module(self.mod_idx, rt);
+                                if result_ty != Type::Unknown && !types_compatible(&result_ty, &explicit) {
+                                    self.checker.diagnostics.push(Diagnostic::error(
+                                        "E303",
+                                        format!(
+                                            "Return type of effect handler '{}.{}' expected '{}', found '{}'",
+                                            cap_def.name, spec.name, result_ty, explicit
+                                        ),
+                                        rt.span,
+                                    ));
+                                }
+                                explicit
+                            } else {
+                                result_ty.clone()
+                            };
+
+                            let prev_expected = self.expected_return.clone();
+                            let prev_inferred = self.inferred_return.take();
+                            let prev_lp = self.loop_depth;
+                            let prev_resume = self.resume_ctx.replace((spec.return_type.clone(), h_ret_ty.clone()));
+                            self.expected_return = h_ret_ty.clone();
+                            self.loop_depth = 0;
+                            self.push_scope();
+                            for (pname, pty) in &resolved_params {
+                                self.define_local(pname.clone(), pty.clone(), false);
+                            }
+                            let mut hbody = self.check_block_inner(&h.body);
+                            patch_block_return_type(&mut hbody, &h_ret_ty);
+                            if h_ret_ty != Type::Nothing && !block_always_returns(&hbody) {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E312",
+                                    format!(
+                                        "Effect handler '{}.{}' must return '{}' on all paths",
+                                        cap_def.name, spec.name, h_ret_ty
+                                    ),
+                                    h.body.span,
+                                ));
+                            }
+                            self.pop_scope();
+                            self.expected_return = prev_expected;
+                            self.inferred_return = prev_inferred;
+                            self.loop_depth = prev_lp;
+                            self.resume_ctx = prev_resume;
+
+                            checked_handlers.push(CheckedCapabilityHandlerMethod {
+                                name: spec.name.clone(),
+                                params: resolved_params,
+                                return_type: h_ret_ty,
+                                body: hbody,
+                                span: h.span,
+                            });
+                        }
+                        for spec in &cap_def.methods {
+                            if !provided_names.contains(&spec.name) {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E325",
+                                    format!(
+                                        "Missing handler for method '{}.{}' in 'handle'",
+                                        cap_def.name, spec.name
+                                    ),
+                                    binding.span,
+                                ));
+                            }
+                        }
+                        checked_bindings.push(CheckedProvideBinding {
+                            capability: cap_def.name.clone(),
+                            module_id: Some(cap_mod_id),
+                            handlers: checked_handlers,
+                            span: binding.span,
+                        });
+                    } else {
+                        checked_bindings.push(CheckedProvideBinding {
+                            capability: binding.capability.clone(),
+                            module_id: None,
+                            handlers: Vec::new(),
+                            span: binding.span,
+                        });
+                    }
+                }
+
+                CheckedExpr {
+                    kind: CheckedExprKind::Handle {
+                        capabilities: caps,
+                        bindings: checked_bindings,
+                        body: checked_body,
+                    },
+                    ty: result_ty,
+                    span,
+                }
+            }
+            ExprKind::Resume(arg) => {
+                let Some((op_ret_ty, handler_res_ty)) = self.resume_ctx.clone() else {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E327",
+                        "'resume' can only be used inside a 'handle' effect handler",
+                        span,
+                    ));
+                    let carg = self.check_expr(arg, None);
+                    return CheckedExpr {
+                        kind: CheckedExprKind::Resume(Box::new(carg)),
+                        ty: Type::Unknown,
+                        span,
+                    };
+                };
+                let carg = self.check_expr(arg, Some(&op_ret_ty));
+                if !types_compatible(&op_ret_ty, &carg.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!(
+                            "'resume' expected '{}' (the capability operation's return type), found '{}'",
+                            op_ret_ty, carg.ty
+                        ),
+                        arg.span,
+                    ));
+                }
+                CheckedExpr {
+                    kind: CheckedExprKind::Resume(Box::new(carg)),
+                    ty: handler_res_ty,
+                    span,
+                }
             }
             ExprKind::Await(inner) => {
                 if !self.in_async {
@@ -6227,7 +7836,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 }
             }
-            ExprKind::SumOf(list) => {
+            ExprKind::SumOf(list) | ExprKind::FastSumOf(list) => {
+                let associative = matches!(expr.kind, ExprKind::FastSumOf(_));
                 let lst = self.check_expr(list, None);
                 let (is_float, out_ty) = match lst.ty.clone() {
                     Type::List(t) if *t == Type::Whole => (false, Type::Whole),
@@ -6249,6 +7859,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     kind: CheckedExprKind::SumOf {
                         list: Box::new(lst),
                         is_float,
+                        associative,
                     },
                     ty: out_ty,
                     span,
@@ -7397,6 +9008,79 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         None
     }
 
+    fn try_check_capability_call(
+        &mut self,
+        cap_name: &str,
+        method: &str,
+        args: &[CallArg],
+        target_span: Span,
+        span: Span,
+    ) -> Option<CheckedExpr> {
+        let (cap_mod_id, cap_def) = self.checker.scopes[self.mod_idx]
+            .capabilities
+            .get(cap_name)
+            .cloned()?;
+        if self.in_pure {
+            self.checker.diagnostics.push(Diagnostic::error(
+                "E326",
+                format!(
+                    "Cannot call capability method '{}.{}' inside a 'pure' function",
+                    cap_def.name, method
+                ),
+                span,
+            ));
+        }
+        if !self.available_caps.contains(cap_name) && !self.available_caps.contains(&cap_def.name) {
+            self.checker.diagnostics.push(
+                Diagnostic::error(
+                    "E325",
+                    format!(
+                        "Calling '{}.{}' requires capability '{}'",
+                        cap_def.name, method, cap_def.name
+                    ),
+                    span,
+                )
+                .with_hint(format!(
+                    "Add 'uses {{ {} }}' to the enclosing function or wrap the call in 'provide {{ {}: {{ ... }} }} {{ ... }}'",
+                    cap_def.name, cap_def.name
+                )),
+            );
+        }
+        let Some(spec) = cap_def.methods.iter().find(|m| m.name == method) else {
+            self.checker.diagnostics.push(Diagnostic::error(
+                "E304",
+                format!("Capability '{}' has no method named '{}'", cap_def.name, method),
+                target_span,
+            ));
+            return Some(CheckedExpr {
+                kind: CheckedExprKind::CapabilityCall {
+                    capability: cap_def.name,
+                    module_id: cap_mod_id,
+                    method: method.to_string(),
+                    args: Vec::new(),
+                },
+                ty: Type::Unknown,
+                span,
+            });
+        };
+        let checked_args = self.check_arg_list(
+            &format!("{}.{}", cap_def.name, spec.name),
+            &spec.params,
+            args,
+            span,
+        );
+        Some(CheckedExpr {
+            kind: CheckedExprKind::CapabilityCall {
+                capability: cap_def.name,
+                module_id: cap_mod_id,
+                method: spec.name.clone(),
+                args: checked_args,
+            },
+            ty: spec.return_type.clone(),
+            span,
+        })
+    }
+
     fn check_call_expr(
         &mut self,
         callee: &Expr,
@@ -7405,6 +9089,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         expected: Option<&Type>,
         span: Span,
     ) -> CheckedExpr {
+        if let ExprKind::FieldAccess { target, field } = &callee.kind
+            && let ExprKind::Ident(cap_name) = &target.kind
+            && let Some(cap_res) =
+                self.try_check_capability_call(cap_name, field, args, callee.span, span)
+        {
+            return cap_res;
+        }
+
         if let ExprKind::Ident(name) = &callee.kind {
             // Built-in functions
             if let Some(res) = self.try_check_builtin_call(name, args, expected, span) {
@@ -7424,6 +9116,34 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             // Module or imported Clarity function
             if let Some(fref) = self.checker.scopes[self.mod_idx].functions.get(name).cloned() {
+                if self.in_pure && (!fref.uses.is_empty() || fref.is_async) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        format!(
+                            "Cannot call effectful or async function '{}' inside a 'pure' function",
+                            fref.name
+                        ),
+                        span,
+                    ));
+                }
+                for cap in &fref.uses {
+                    if !self.available_caps.contains(cap) {
+                        self.checker.diagnostics.push(
+                            Diagnostic::error(
+                                "E325",
+                                format!(
+                                    "Function '{}' requires capability '{}'",
+                                    fref.name, cap
+                                ),
+                                span,
+                            )
+                            .with_hint(format!(
+                                "Add 'uses {{ {} }}' to the enclosing function or wrap the call in 'provide {{ {} }} {{ ... }}'",
+                                cap, cap
+                            )),
+                        );
+                    }
+                }
                 self.verify_phrase_slots(&fref.phrase_slots, phrase_slots, span);
                 let (checked_args, concrete_ret) = if fref.type_params.is_empty() {
                     let cargs = self.check_arg_list(&fref.name, &fref.params, args, span);
@@ -7460,12 +9180,162 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                 };
             }
+            // Direct C ABI shared-library FFI callable (`from c "libc.so.6" { ... }`)
+            if let Some(cext) = self.checker.scopes[self.mod_idx]
+                .c_externs
+                .get(name)
+                .cloned()
+            {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        format!(
+                            "Cannot call C FFI function '{}' inside a 'pure' function",
+                            cext.name
+                        ),
+                        span,
+                    ));
+                }
+                let borrows = vec![false; cext.params.len()];
+                let (mut checked_args, mut param_types) = if cext.is_variadic {
+                    let fixed = cext.params.len();
+                    let fixed_slice = &args[..args.len().min(fixed)];
+                    let mut out_args = self.check_arg_list_with_borrows(
+                        &cext.name,
+                        &cext.params,
+                        fixed_slice,
+                        &borrows,
+                        span,
+                    );
+                    let mut out_tys: Vec<Type> =
+                        cext.params.iter().map(|(_, t)| t.clone()).collect();
+                    for extra in &args[args.len().min(fixed)..] {
+                        if extra.name.is_some() {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E314",
+                                format!(
+                                    "Variadic C FFI arguments to '{}' cannot use named syntax",
+                                    cext.name
+                                ),
+                                extra.span,
+                            ));
+                        }
+                        let ce = self.check_expr(&extra.value, None);
+                        if ce.ty != Type::Unknown
+                            && !is_valid_c_abi_type(
+                                &self.checker.scopes[self.mod_idx],
+                                &ce.ty,
+                                false,
+                                true,
+                                0,
+                            )
+                        {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E406",
+                                format!(
+                                    "Variadic C FFI argument of '{}' has unsupported C ABI type '{}'",
+                                    cext.name, ce.ty
+                                ),
+                                ce.span,
+                            ));
+                        }
+                        if matches!(ce.ty, Type::Function { .. }) {
+                            let ok = match &ce.kind {
+                                CheckedExprKind::FuncRef { .. } => true,
+                                CheckedExprKind::Lambda { captures, .. } => captures.is_empty(),
+                                _ => false,
+                            };
+                            if !ok {
+                                self.checker.diagnostics.push(Diagnostic::error(
+                                    "E406",
+                                    format!(
+                                        "Variadic C FFI callback argument of '{}' requires a named function or non-capturing lambda",
+                                        cext.name
+                                    ),
+                                    ce.span,
+                                ));
+                            }
+                        }
+                        out_tys.push(ce.ty.clone());
+                        out_args.push(ce);
+                    }
+                    (out_args, out_tys)
+                } else {
+                    let out_args = self.check_arg_list_with_borrows(
+                        &cext.name,
+                        &cext.params,
+                        args,
+                        &borrows,
+                        span,
+                    );
+                    let out_tys = cext.params.iter().map(|(_, t)| t.clone()).collect();
+                    (out_args, out_tys)
+                };
+                for (arg, (pname, pty)) in checked_args.iter().zip(cext.params.iter()) {
+                    if matches!(pty, Type::Function { .. }) {
+                        let ok = match &arg.kind {
+                            CheckedExprKind::FuncRef { .. } => true,
+                            CheckedExprKind::Lambda { captures, .. } => captures.is_empty(),
+                            _ => false,
+                        };
+                        if !ok {
+                            self.checker.diagnostics.push(Diagnostic::error(
+                                "E406",
+                                format!(
+                                    "C FFI callback parameter '{}' of '{}' requires a named function or non-capturing lambda",
+                                    pname, cext.name
+                                ),
+                                arg.span,
+                            ));
+                        }
+                    }
+                }
+                let mut c_param_types = cext.c_params.clone();
+                for extra_ty in param_types.iter().skip(cext.params.len()) {
+                    c_param_types.push(c_abi_type_from_type(
+                        &self.checker.scopes[self.mod_idx],
+                        extra_ty,
+                        0,
+                    ));
+                }
+                let _ = (&mut checked_args, &mut param_types);
+                return CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::CExtern {
+                            library: cext.library,
+                            symbol: cext.symbol,
+                            param_types,
+                            return_type: cext.return_type.clone(),
+                            c_param_types,
+                            c_return_type: cext.c_return_type,
+                            variadic_fixed: if cext.is_variadic {
+                                Some(cext.params.len())
+                            } else {
+                                None
+                            },
+                        },
+                        args: checked_args,
+                    },
+                    ty: cext.return_type,
+                    span,
+                };
+            }
             // External host package callable
             if let Some(ext) = self.checker.scopes[self.mod_idx]
                 .external_callables
                 .get(name)
                 .cloned()
             {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        format!(
+                            "Cannot call external host function '{}' inside a 'pure' function",
+                            ext.name
+                        ),
+                        span,
+                    ));
+                }
                 if let Some(decl_slots) = self.checker.scopes[self.mod_idx]
                     .external_phrase_slots
                     .get(name)
@@ -8041,6 +9911,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 })
             }
             "print" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot call impure built-in 'print' inside a 'pure' function",
+                        span,
+                    ));
+                }
                 self.reject_named_args("built-in 'print'", args);
                 if args.len() != 1 {
                     self.checker.diagnostics.push(Diagnostic::error(
@@ -8072,6 +9949,271 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     kind: CheckedExprKind::Call {
                         callee: CallTarget::Builtin(BuiltinFunc::Print),
                         args: vec![a],
+                    },
+                    ty: Type::Nothing,
+                    span,
+                })
+            }
+            "readFile" | "read_file" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot call impure built-in 'readFile' inside a 'pure' function",
+                        span,
+                    ));
+                }
+                self.reject_named_args("built-in 'readFile'", args);
+                if args.len() != 1 {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'readFile' expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Some(CheckedExpr {
+                        kind: CheckedExprKind::Call {
+                            callee: CallTarget::Builtin(BuiltinFunc::ReadFile),
+                            args: vec![],
+                        },
+                        ty: Type::Text,
+                        span,
+                    });
+                }
+                let p = self.check_expr(&args[0].value, Some(&Type::Text));
+                if !types_compatible(&Type::Text, &p.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'readFile' expects Text path, found '{}'", p.ty),
+                        args[0].span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::ReadFile),
+                        args: vec![p],
+                    },
+                    ty: Type::Text,
+                    span,
+                })
+            }
+            "writeFile" | "write_file" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot call impure built-in 'writeFile' inside a 'pure' function",
+                        span,
+                    ));
+                }
+                self.reject_named_args("built-in 'writeFile'", args);
+                if args.len() != 2 {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'writeFile' expects 2 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Some(CheckedExpr {
+                        kind: CheckedExprKind::Call {
+                            callee: CallTarget::Builtin(BuiltinFunc::WriteFile),
+                            args: vec![],
+                        },
+                        ty: Type::Nothing,
+                        span,
+                    });
+                }
+                let p = self.check_expr(&args[0].value, Some(&Type::Text));
+                let c = self.check_expr(&args[1].value, Some(&Type::Text));
+                if !types_compatible(&Type::Text, &p.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'writeFile' expects Text path, found '{}'", p.ty),
+                        args[0].span,
+                    ));
+                }
+                if !types_compatible(&Type::Text, &c.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'writeFile' expects Text content, found '{}'", c.ty),
+                        args[1].span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::WriteFile),
+                        args: vec![p, c],
+                    },
+                    ty: Type::Nothing,
+                    span,
+                })
+            }
+            "clockMs" | "clock_ms" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot call impure built-in 'clockMs' inside a 'pure' function",
+                        span,
+                    ));
+                }
+                self.reject_named_args("built-in 'clockMs'", args);
+                if !args.is_empty() {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'clockMs' expects 0 arguments, found {}", args.len()),
+                        span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::ClockMs),
+                        args: vec![],
+                    },
+                    ty: Type::Whole,
+                    span,
+                })
+            }
+            "serveHttpOnce" | "serve_http_once" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        "Cannot call impure built-in 'serveHttpOnce' inside a 'pure' function",
+                        span,
+                    ));
+                }
+                self.reject_named_args("built-in 'serveHttpOnce'", args);
+                if args.len() != 2 {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'serveHttpOnce' expects 2 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Some(CheckedExpr {
+                        kind: CheckedExprKind::Call {
+                            callee: CallTarget::Builtin(BuiltinFunc::ServeHttpOnce),
+                            args: vec![],
+                        },
+                        ty: Type::Whole,
+                        span,
+                    });
+                }
+                let port = self.check_expr(&args[0].value, Some(&Type::Whole));
+                let body = self.check_expr(&args[1].value, Some(&Type::Text));
+                if !types_compatible(&Type::Whole, &port.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'serveHttpOnce' expects Whole port, found '{}'", port.ty),
+                        args[0].span,
+                    ));
+                }
+                if !types_compatible(&Type::Text, &body.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'serveHttpOnce' expects Text body, found '{}'", body.ty),
+                        args[1].span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::ServeHttpOnce),
+                        args: vec![port, body],
+                    },
+                    ty: Type::Whole,
+                    span,
+                })
+            }
+            "c_read_i64" | "c_read_f64" | "c_read_u8" | "c_read_cstr" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        format!("Cannot call C memory intrinsic '{}' inside a 'pure' function", name),
+                        span,
+                    ));
+                }
+                self.reject_named_args(&format!("built-in '{name}'"), args);
+                let (bf, ret_ty) = match name {
+                    "c_read_i64" => (BuiltinFunc::CReadI64, Type::Whole),
+                    "c_read_f64" => (BuiltinFunc::CReadF64, Type::Decimal),
+                    "c_read_u8" => (BuiltinFunc::CReadU8, Type::Whole),
+                    _ => (BuiltinFunc::CReadCStr, Type::Text),
+                };
+                if args.len() != 1 {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'{name}' expects 1 argument (ptr: Integer), found {}", args.len()),
+                        span,
+                    ));
+                    return Some(CheckedExpr {
+                        kind: CheckedExprKind::Call {
+                            callee: CallTarget::Builtin(bf),
+                            args: vec![],
+                        },
+                        ty: ret_ty,
+                        span,
+                    });
+                }
+                let ptr = self.check_expr(&args[0].value, Some(&Type::Whole));
+                if !types_compatible(&Type::Whole, &ptr.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'{name}' expects Integer pointer, found '{}'", ptr.ty),
+                        args[0].span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(bf),
+                        args: vec![ptr],
+                    },
+                    ty: ret_ty,
+                    span,
+                })
+            }
+            "c_write_i64" | "c_write_f64" | "c_write_u8" => {
+                if self.in_pure {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E326",
+                        format!("Cannot call C memory intrinsic '{}' inside a 'pure' function", name),
+                        span,
+                    ));
+                }
+                self.reject_named_args(&format!("built-in '{name}'"), args);
+                let (bf, val_ty) = match name {
+                    "c_write_i64" => (BuiltinFunc::CWriteI64, Type::Whole),
+                    "c_write_f64" => (BuiltinFunc::CWriteF64, Type::Decimal),
+                    _ => (BuiltinFunc::CWriteU8, Type::Whole),
+                };
+                if args.len() != 2 {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E314",
+                        format!("'{name}' expects 2 arguments (ptr, value), found {}", args.len()),
+                        span,
+                    ));
+                    return Some(CheckedExpr {
+                        kind: CheckedExprKind::Call {
+                            callee: CallTarget::Builtin(bf),
+                            args: vec![],
+                        },
+                        ty: Type::Nothing,
+                        span,
+                    });
+                }
+                let ptr = self.check_expr(&args[0].value, Some(&Type::Whole));
+                let val = self.check_expr(&args[1].value, Some(&val_ty));
+                if !types_compatible(&Type::Whole, &ptr.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'{name}' expects Integer pointer, found '{}'", ptr.ty),
+                        args[0].span,
+                    ));
+                }
+                if !types_compatible(&val_ty, &val.ty) {
+                    self.checker.diagnostics.push(Diagnostic::error(
+                        "E303",
+                        format!("'{name}' expects '{}' value, found '{}'", val_ty, val.ty),
+                        args[1].span,
+                    ));
+                }
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(bf),
+                        args: vec![ptr, val],
                     },
                     ty: Type::Nothing,
                     span,
@@ -8109,6 +10251,38 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     kind: CheckedExprKind::Call {
                         callee: CallTarget::Builtin(BuiltinFunc::ToText),
                         args: vec![a],
+                    },
+                    ty: Type::Text,
+                    span,
+                })
+            }
+            "jsonEscape" | "json_escape" => {
+                let checked = self.check_arg_list(
+                    "jsonEscape",
+                    &[("text".into(), Type::Text)],
+                    args,
+                    span,
+                );
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::JsonEscape),
+                        args: checked,
+                    },
+                    ty: Type::Text,
+                    span,
+                })
+            }
+            "sqlEscape" | "sql_escape" => {
+                let checked = self.check_arg_list(
+                    "sqlEscape",
+                    &[("text".into(), Type::Text)],
+                    args,
+                    span,
+                );
+                Some(CheckedExpr {
+                    kind: CheckedExprKind::Call {
+                        callee: CallTarget::Builtin(BuiltinFunc::SqlEscape),
+                        args: checked,
                     },
                     ty: Type::Text,
                     span,
@@ -8476,7 +10650,7 @@ fn resolve_type_expr_with_params(
             }
             match name.as_str() {
                 "Text" => Type::Text,
-                "Int" | "Integer" | "Whole" => Type::Whole,
+                "Int" | "Integer" | "Whole" | "Int32" | "CInt" => Type::Whole,
                 "Float" | "Decimal" => Type::Decimal,
                 "Bool" | "Boolean" => Type::Flag,
                 "Void" | "Nothing" => Type::Nothing,
@@ -8988,6 +11162,7 @@ fn patch_block_return_type(stmts: &mut [CheckedStmt], ret_ty: &Type) {
             | CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
             | CheckedStmtKind::Discard(value)
+            | CheckedStmtKind::Consume(value)
             | CheckedStmtKind::Throw(value)
             | CheckedStmtKind::Expr(value) => {
                 if let Some(ok_t) = enc_ok {
@@ -9064,7 +11239,7 @@ fn patch_or_fail_in_expr(expr: &mut CheckedExpr, enc_ok: &Type) {
         | CheckedExprKind::FieldAccess { target: e, .. } => {
             patch_or_fail_in_expr(e, enc_ok);
         }
-        CheckedExprKind::Call { args, .. } => {
+        CheckedExprKind::Call { args, .. } | CheckedExprKind::CapabilityCall { args, .. } => {
             for a in args {
                 patch_or_fail_in_expr(a, enc_ok);
             }
@@ -9114,6 +11289,7 @@ fn stmt_always_returns(stmt: &CheckedStmt) -> bool {
             !map.is_empty() && map.values().all(|b| block_always_returns(b))
         }
         CheckedStmtKind::LetMatch { match_stmt, .. } => stmt_always_returns(match_stmt),
+        CheckedStmtKind::Provide { body, .. } => block_always_returns(body),
         _ => false,
     }
 }
@@ -9476,6 +11652,27 @@ fn collect_checked_expr_free_vars(
                 collect_checked_expr_free_vars(a, bound, out);
             }
         }
+        CheckedExprKind::CapabilityCall { args, .. } => {
+            for a in args {
+                collect_checked_expr_free_vars(a, bound, out);
+            }
+        }
+        CheckedExprKind::Resume(arg) => {
+            collect_checked_expr_free_vars(arg, bound, out);
+        }
+        CheckedExprKind::Handle { bindings, body, .. } => {
+            for b in bindings {
+                for h in &b.handlers {
+                    let mut hbound = bound.clone();
+                    for (pn, _) in &h.params {
+                        hbound.insert(pn.clone());
+                    }
+                    collect_checked_stmts_free_vars(&h.body, &mut hbound, out);
+                }
+            }
+            let mut bbound = bound.clone();
+            collect_checked_stmts_free_vars(body, &mut bbound, out);
+        }
         CheckedExprKind::ClassMethodCall { receiver, args, .. } => {
             collect_checked_expr_free_vars(receiver, bound, out);
             for a in args {
@@ -9501,5 +11698,1260 @@ fn collect_checked_expr_free_vars(
             }
         }
         _ => {}
+    }
+}
+
+fn collect_checked_stmts_free_vars(
+    stmts: &[CheckedStmt],
+    bound: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            CheckedStmtKind::Let { name, value, .. } => {
+                collect_checked_expr_free_vars(value, bound, out);
+                bound.insert(name.clone());
+            }
+            CheckedStmtKind::Set { name, value } => {
+                if !bound.contains(name) {
+                    out.insert(name.clone());
+                }
+                collect_checked_expr_free_vars(value, bound, out);
+            }
+            CheckedStmtKind::Append { target, value, .. } => {
+                if !bound.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_checked_expr_free_vars(value, bound, out);
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e)
+            | CheckedStmtKind::Throw(e)
+            | CheckedStmtKind::Always(e)
+            | CheckedStmtKind::Prove(e) => {
+                collect_checked_expr_free_vars(e, bound, out);
+            }
+            CheckedStmtKind::Return(Some(e)) => {
+                collect_checked_expr_free_vars(e, bound, out);
+            }
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => {
+                collect_checked_expr_free_vars(condition, bound, out);
+                let mut tb = bound.clone();
+                collect_checked_stmts_free_vars(then_stmts, &mut tb, out);
+                if let Some(es) = else_stmts {
+                    let mut eb = bound.clone();
+                    collect_checked_stmts_free_vars(es, &mut eb, out);
+                }
+            }
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
+                collect_checked_expr_free_vars(condition, bound, out);
+                let mut wb = bound.clone();
+                collect_checked_stmts_free_vars(body, &mut wb, out);
+            }
+            CheckedStmtKind::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                collect_checked_expr_free_vars(start, bound, out);
+                collect_checked_expr_free_vars(end, bound, out);
+                let mut fb = bound.clone();
+                fb.insert(var.clone());
+                collect_checked_stmts_free_vars(body, &mut fb, out);
+            }
+            CheckedStmtKind::ForEachList { var, list, body, .. } => {
+                collect_checked_expr_free_vars(list, bound, out);
+                let mut fb = bound.clone();
+                fb.insert(var.clone());
+                collect_checked_stmts_free_vars(body, &mut fb, out);
+            }
+            CheckedStmtKind::Match { subject, arms } => {
+                collect_checked_expr_free_vars(subject, bound, out);
+                for arm in arms {
+                    let mut ab = bound.clone();
+                    if let CheckedPattern::Bind { name, .. } = &arm.pattern {
+                        ab.insert(name.clone());
+                    }
+                    collect_checked_stmts_free_vars(&arm.body, &mut ab, out);
+                }
+            }
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                for b in bindings {
+                    for h in &b.handlers {
+                        let mut hb = bound.clone();
+                        for (pn, _) in &h.params {
+                            hb.insert(pn.clone());
+                        }
+                        collect_checked_stmts_free_vars(&h.body, &mut hb, out);
+                    }
+                }
+                let mut pb = bound.clone();
+                collect_checked_stmts_free_vars(body, &mut pb, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lookup_type_expr_refinement(scope: &ModuleScope, ty: &TypeExpr) -> Option<CheckedRefinement> {
+    match &ty.kind {
+        TypeExprKind::Named(name) => scope.refinements.get(name).cloned(),
+        _ => None,
+    }
+}
+
+fn eval_const_int_expr(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLit(n) => Some(*n),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => eval_const_int_expr(expr).and_then(|v| v.checked_neg()),
+        _ => None,
+    }
+}
+
+fn eval_checked_const_int(expr: &CheckedExpr) -> Option<i64> {
+    match &expr.kind {
+        CheckedExprKind::IntLit(n) => Some(*n),
+        CheckedExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => eval_checked_const_int(expr).and_then(|v| v.checked_neg()),
+        _ => None,
+    }
+}
+
+fn is_binder_var(expr: &CheckedExpr, binder: &str) -> bool {
+    matches!(
+        &expr.kind,
+        CheckedExprKind::LocalVar(n) if n == binder || n == "value" || n == "self"
+    )
+}
+
+fn extract_refinement_int_bounds(expr: &CheckedExpr, binder: &str) -> Option<(i64, i64)> {
+    let mut lo: Option<i64> = None;
+    let mut hi: Option<i64> = None;
+    collect_int_bounds(expr, binder, &mut lo, &mut hi);
+    match (lo, hi) {
+        (Some(a), Some(b)) if a <= b => Some((a, b)),
+        _ => None,
+    }
+}
+
+fn collect_int_bounds(
+    expr: &CheckedExpr,
+    binder: &str,
+    lo: &mut Option<i64>,
+    hi: &mut Option<i64>,
+) {
+    match &expr.kind {
+        CheckedExprKind::Between {
+            value,
+            low,
+            high,
+            negated: false,
+        } if is_binder_var(value, binder) => {
+            if let Some(a) = eval_checked_const_int(low) {
+                *lo = Some(lo.map_or(a, |prev| prev.max(a)));
+            }
+            if let Some(b) = eval_checked_const_int(high) {
+                *hi = Some(hi.map_or(b, |prev| prev.min(b)));
+            }
+        }
+        CheckedExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            collect_int_bounds(left, binder, lo, hi);
+            collect_int_bounds(right, binder, lo, hi);
+        }
+        CheckedExprKind::Binary { op, left, right } => {
+            if is_binder_var(left, binder)
+                && let Some(c) = eval_checked_const_int(right)
+            {
+                match op {
+                    BinaryOp::Gte => *lo = Some(lo.map_or(c, |p| p.max(c))),
+                    BinaryOp::Gt => {
+                        if let Some(c1) = c.checked_add(1) {
+                            *lo = Some(lo.map_or(c1, |p| p.max(c1)));
+                        }
+                    }
+                    BinaryOp::Lte => *hi = Some(hi.map_or(c, |p| p.min(c))),
+                    BinaryOp::Lt => {
+                        if let Some(c1) = c.checked_sub(1) {
+                            *hi = Some(hi.map_or(c1, |p| p.min(c1)));
+                        }
+                    }
+                    BinaryOp::Eq => {
+                        *lo = Some(lo.map_or(c, |p| p.max(c)));
+                        *hi = Some(hi.map_or(c, |p| p.min(c)));
+                    }
+                    _ => {}
+                }
+            } else if is_binder_var(right, binder)
+                && let Some(c) = eval_checked_const_int(left)
+            {
+                match op {
+                    BinaryOp::Lte => *lo = Some(lo.map_or(c, |p| p.max(c))),
+                    BinaryOp::Lt => {
+                        if let Some(c1) = c.checked_add(1) {
+                            *lo = Some(lo.map_or(c1, |p| p.max(c1)));
+                        }
+                    }
+                    BinaryOp::Gte => *hi = Some(hi.map_or(c, |p| p.min(c))),
+                    BinaryOp::Gt => {
+                        if let Some(c1) = c.checked_sub(1) {
+                            *hi = Some(hi.map_or(c1, |p| p.min(c1)));
+                        }
+                    }
+                    BinaryOp::Eq => {
+                        *lo = Some(lo.map_or(c, |p| p.max(c)));
+                        *hi = Some(hi.map_or(c, |p| p.min(c)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pattern_matches_int(pat: &CheckedPattern, v: i64) -> bool {
+    match pat {
+        CheckedPattern::Wildcard | CheckedPattern::Bind { .. } => true,
+        CheckedPattern::IntLit(n) => *n == v,
+        CheckedPattern::Or(alts) => alts.iter().any(|p| pattern_matches_int(p, v)),
+        _ => false,
+    }
+}
+
+fn find_missing_refined_int(covered_rows: &[Vec<CheckedPattern>], lo: i64, hi: i64) -> Option<i64> {
+    for v in lo..=hi {
+        let covered = covered_rows
+            .iter()
+            .any(|row| row.first().is_some_and(|p| pattern_matches_int(p, v)));
+        if !covered {
+            return Some(v);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Static Linearity Checker (`linear record` / `linear choice`)
+// ============================================================================
+// Diagnostic codes:
+// - E330: Unconsumed linear value (leak at scope/return exit, overwrite, discard, or nested linear field)
+// - E331: Use of linear value after move / illegal partial move of linear field
+// - E332: Asymmetric consumption across `if`/`else` or `match` branches
+// - E333: Linear consumption across loop boundary or leak inside loop
+
+#[derive(Debug, Clone)]
+enum LinearVarState {
+    Live {
+        ty: Type,
+        span: Span,
+        depth: usize,
+    },
+    Moved {
+        moved_at: Span,
+        ty: Type,
+        depth: usize,
+    },
+}
+
+impl LinearVarState {
+    fn is_live(&self) -> bool {
+        matches!(self, Self::Live { .. })
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Live { depth, .. } | Self::Moved { depth, .. } => *depth,
+        }
+    }
+}
+
+fn type_is_linear(
+    program: &CheckedProgram,
+    ty: &Type,
+    visiting: &mut HashSet<(usize, String)>,
+) -> bool {
+    match ty {
+        Type::Record {
+            module_id,
+            name,
+            type_args,
+        } => {
+            if !visiting.insert((*module_id, name.clone())) {
+                return false;
+            }
+            let res = program.record_def(*module_id, name).is_some_and(|rec| {
+                rec.is_linear
+                    || rec
+                        .fields
+                        .iter()
+                        .any(|(_, fty)| type_is_linear(program, fty, visiting))
+            }) || type_args
+                .iter()
+                .any(|ta| type_is_linear(program, ta, visiting));
+            visiting.remove(&(*module_id, name.clone()));
+            res
+        }
+        Type::Choice {
+            module_id,
+            name,
+            type_args,
+        } => {
+            if !visiting.insert((*module_id, name.clone())) {
+                return false;
+            }
+            let res = program.choice_def(*module_id, name).is_some_and(|ch| {
+                ch.is_linear
+                    || ch.variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|(_, fty)| type_is_linear(program, fty, visiting))
+                    })
+            }) || type_args
+                .iter()
+                .any(|ta| type_is_linear(program, ta, visiting));
+            visiting.remove(&(*module_id, name.clone()));
+            res
+        }
+        Type::Optional(inner) | Type::List(inner) | Type::Stream(inner) => {
+            type_is_linear(program, inner, visiting)
+        }
+        Type::Map(k, v) | Type::Result(k, v) => {
+            type_is_linear(program, k, visiting) || type_is_linear(program, v, visiting)
+        }
+        _ => false,
+    }
+}
+
+fn is_linear_type(program: &CheckedProgram, ty: &Type) -> bool {
+    let mut visiting = HashSet::new();
+    type_is_linear(program, ty, &mut visiting)
+}
+
+fn check_program_linearity(program: &CheckedProgram, diagnostics: &mut Vec<Diagnostic>) {
+    let has_any_linear = program.modules.iter().any(|m| {
+        m.records.iter().any(|r| r.is_linear) || m.choices.iter().any(|c| c.is_linear)
+    });
+    if !has_any_linear {
+        return;
+    }
+
+    let mut ctx = LinearityChecker {
+        program,
+        diagnostics,
+    };
+
+    for module in &program.modules {
+        for func in &module.functions {
+            if let CheckedFunctionBody::Portable(stmts) = &func.body {
+                let mut env: BTreeMap<String, LinearVarState> = BTreeMap::new();
+                for (pname, pty) in &func.params {
+                    if is_linear_type(program, pty) {
+                        env.insert(
+                            pname.clone(),
+                            LinearVarState::Live {
+                                ty: pty.clone(),
+                                span: func.span,
+                                depth: 0,
+                            },
+                        );
+                    }
+                }
+                let diverged = ctx.check_stmts(stmts, &mut env, 0, None);
+                if !diverged {
+                    ctx.check_unconsumed_at_depth(&env, 0, func.span, "end of function");
+                }
+            }
+        }
+    }
+}
+
+struct LinearityChecker<'a> {
+    program: &'a CheckedProgram,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> LinearityChecker<'a> {
+    fn check_unconsumed_at_depth(
+        &mut self,
+        env: &BTreeMap<String, LinearVarState>,
+        min_depth: usize,
+        exit_span: Span,
+        context: &str,
+    ) {
+        for (name, st) in env {
+            if let LinearVarState::Live { ty, span, depth } = st
+                && *depth >= min_depth
+            {
+                let code = if context.contains("loop") {
+                    "E333"
+                } else {
+                    "E330"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        code,
+                        format!(
+                            "Linear value '{}' of type '{}' is not consumed before {}",
+                            name, ty, context
+                        ),
+                        *span,
+                    )
+                    .with_hint(format!(
+                        "Pass '{}' to a consuming function, return it, match on it, or release it with 'consume {}' before reaching this exit (at byte {})",
+                        name, name, exit_span.start
+                    )),
+                );
+            }
+        }
+    }
+
+    fn bind_pattern_linear_vars(
+        &self,
+        pat: &CheckedPattern,
+        span: Span,
+        depth: usize,
+        env: &mut BTreeMap<String, LinearVarState>,
+    ) {
+        match pat {
+            CheckedPattern::Bind { name, ty } => {
+                if is_linear_type(self.program, ty) {
+                    env.insert(
+                        name.clone(),
+                        LinearVarState::Live {
+                            ty: ty.clone(),
+                            span,
+                            depth,
+                        },
+                    );
+                }
+            }
+            CheckedPattern::Ok(inner)
+            | CheckedPattern::Error(inner)
+            | CheckedPattern::Some(inner) => {
+                self.bind_pattern_linear_vars(inner, span, depth, env);
+            }
+            CheckedPattern::Variant { fields, .. } | CheckedPattern::Record { fields, .. } => {
+                for (_, _, subpat) in fields {
+                    self.bind_pattern_linear_vars(subpat, span, depth, env);
+                }
+            }
+            CheckedPattern::List { elements, .. } => {
+                for el in elements {
+                    self.bind_pattern_linear_vars(el, span, depth, env);
+                }
+            }
+            CheckedPattern::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.bind_pattern_linear_vars(first, span, depth, env);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_stmts(
+        &mut self,
+        stmts: &[CheckedStmt],
+        env: &mut BTreeMap<String, LinearVarState>,
+        depth: usize,
+        loop_min_depth: Option<usize>,
+    ) -> bool {
+        let mut diverged = false;
+        for stmt in stmts {
+            if diverged {
+                break;
+            }
+            match &stmt.kind {
+                CheckedStmtKind::Let {
+                    name, ty, value, ..
+                } => {
+                    self.use_expr(value, false, env, loop_min_depth);
+                    if is_linear_type(self.program, ty) {
+                        if let Some(LinearVarState::Live {
+                            ty: prev_ty,
+                            span: prev_span,
+                            ..
+                        }) = env.get(name)
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E330",
+                                format!(
+                                    "Shadowing unconsumed linear variable '{}' of type '{}'",
+                                    name, prev_ty
+                                ),
+                                *prev_span,
+                            ));
+                        }
+                        env.insert(
+                            name.clone(),
+                            LinearVarState::Live {
+                                ty: ty.clone(),
+                                span: stmt.span,
+                                depth,
+                            },
+                        );
+                    }
+                }
+                CheckedStmtKind::LetMatch {
+                    name,
+                    ty,
+                    match_stmt,
+                    ..
+                } => {
+                    let sub_div = self.check_stmts(
+                        std::slice::from_ref(match_stmt.as_ref()),
+                        env,
+                        depth,
+                        loop_min_depth,
+                    );
+                    if sub_div {
+                        diverged = true;
+                    } else if is_linear_type(self.program, ty) {
+                        env.insert(
+                            name.clone(),
+                            LinearVarState::Live {
+                                ty: ty.clone(),
+                                span: stmt.span,
+                                depth,
+                            },
+                        );
+                    }
+                }
+                CheckedStmtKind::LetOrReturn {
+                    name,
+                    ty,
+                    expr,
+                    fallback,
+                    ..
+                } => {
+                    self.use_expr(expr, false, env, loop_min_depth);
+                    let mut fb_env = env.clone();
+                    self.use_expr(fallback, false, &mut fb_env, loop_min_depth);
+                    self.check_unconsumed_at_depth(&fb_env, 0, stmt.span, "early return fallback");
+                    if is_linear_type(self.program, ty) {
+                        env.insert(
+                            name.clone(),
+                            LinearVarState::Live {
+                                ty: ty.clone(),
+                                span: stmt.span,
+                                depth,
+                            },
+                        );
+                    }
+                }
+                CheckedStmtKind::Set { name, value } => {
+                    self.use_expr(value, false, env, loop_min_depth);
+                    if let Some(prev) = env.get(name).cloned() {
+                        if let LinearVarState::Live { ref ty, span, .. } = prev {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E330",
+                                format!(
+                                    "Cannot overwrite unconsumed linear variable '{}' of type '{}'",
+                                    name, ty
+                                ),
+                                stmt.span,
+                            )
+                            .with_hint(format!(
+                                "Consume '{}' (defined at byte {}) before assigning a new value",
+                                name, span.start
+                            )));
+                        }
+                        env.insert(
+                            name.clone(),
+                            LinearVarState::Live {
+                                ty: value.ty.clone(),
+                                span: stmt.span,
+                                depth: prev.depth(),
+                            },
+                        );
+                    }
+                }
+                CheckedStmtKind::Consume(expr) => {
+                    if let Some(nested_field) = self.first_nested_linear_field(&expr.ty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E330",
+                                format!(
+                                    "Cannot 'consume' linear value of type '{}' because field '{}' is also linear",
+                                    expr.ty, nested_field
+                                ),
+                                expr.span,
+                            )
+                            .with_hint("Destructure with 'match' and consume each nested linear field explicitly"),
+                        );
+                    }
+                    self.use_expr(expr, false, env, loop_min_depth);
+                }
+                CheckedStmtKind::Discard(expr) | CheckedStmtKind::Expr(expr) => {
+                    self.use_expr(expr, false, env, loop_min_depth);
+                    if is_linear_type(self.program, &expr.ty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E330",
+                                format!(
+                                    "Linear value of type '{}' cannot be dropped or ignored",
+                                    expr.ty
+                                ),
+                                expr.span,
+                            )
+                            .with_hint("Bind the linear value to a variable and consume, return, or match on it"),
+                        );
+                    }
+                }
+                CheckedStmtKind::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.use_expr(e, false, env, loop_min_depth);
+                    }
+                    self.check_unconsumed_at_depth(env, 0, stmt.span, "returning");
+                    diverged = true;
+                }
+                CheckedStmtKind::Throw(e) => {
+                    self.use_expr(e, false, env, loop_min_depth);
+                    self.check_unconsumed_at_depth(env, 0, stmt.span, "throwing");
+                    diverged = true;
+                }
+                CheckedStmtKind::Stop | CheckedStmtKind::Skip => {
+                    if let Some(min_d) = loop_min_depth {
+                        self.check_unconsumed_at_depth(
+                            env,
+                            min_d,
+                            stmt.span,
+                            "exiting or continuing loop iteration",
+                        );
+                    }
+                    diverged = true;
+                }
+                CheckedStmtKind::If {
+                    condition,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    self.use_expr(condition, false, env, loop_min_depth);
+                    let pre_keys: Vec<String> = env.keys().cloned().collect();
+                    let mut then_env = env.clone();
+                    let then_div = self.check_stmts(then_stmts, &mut then_env, depth + 1, loop_min_depth);
+                    if !then_div {
+                        self.check_unconsumed_at_depth(&then_env, depth + 1, stmt.span, "end of 'if' branch");
+                    }
+                    let mut else_env = env.clone();
+                    let else_div = if let Some(es) = else_stmts {
+                        let d = self.check_stmts(es, &mut else_env, depth + 1, loop_min_depth);
+                        if !d {
+                            self.check_unconsumed_at_depth(&else_env, depth + 1, stmt.span, "end of 'else' branch");
+                        }
+                        d
+                    } else {
+                        false
+                    };
+                    match (then_div, else_div) {
+                        (true, true) => diverged = true,
+                        (true, false) => {
+                            for k in pre_keys {
+                                if let Some(st) = else_env.get(&k).cloned() {
+                                    env.insert(k, st);
+                                }
+                            }
+                        }
+                        (false, true) => {
+                            for k in pre_keys {
+                                if let Some(st) = then_env.get(&k).cloned() {
+                                    env.insert(k, st);
+                                }
+                            }
+                        }
+                        (false, false) => {
+                            for k in pre_keys {
+                                let t_live = then_env.get(&k).is_some_and(LinearVarState::is_live);
+                                let e_live = else_env.get(&k).is_some_and(LinearVarState::is_live);
+                                if t_live != e_live {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "E332",
+                                            format!(
+                                                "Linear variable '{}' is consumed on one branch of 'if' but not the other",
+                                                k
+                                            ),
+                                            stmt.span,
+                                        )
+                                        .with_hint("Consume the linear variable on every non-returning branch, or consume it after the 'if'"),
+                                    );
+                                }
+                                if let Some(st) = then_env.get(&k).cloned() {
+                                    env.insert(k, st);
+                                }
+                            }
+                        }
+                    }
+                }
+                CheckedStmtKind::Match { subject, arms } => {
+                    self.use_expr(subject, false, env, loop_min_depth);
+                    let pre_keys: Vec<String> = env.keys().cloned().collect();
+                    let mut surviving_envs: Vec<BTreeMap<String, LinearVarState>> = Vec::new();
+                    for arm in arms {
+                        let mut arm_env = env.clone();
+                        self.bind_pattern_linear_vars(&arm.pattern, stmt.span, depth + 1, &mut arm_env);
+                        if let Some(guard) = &arm.guard {
+                            self.use_expr(guard, true, &mut arm_env, loop_min_depth);
+                        }
+                        let arm_div = self.check_stmts(&arm.body, &mut arm_env, depth + 1, loop_min_depth);
+                        if !arm_div {
+                            self.check_unconsumed_at_depth(
+                                &arm_env,
+                                depth + 1,
+                                stmt.span,
+                                "end of 'match' arm",
+                            );
+                            surviving_envs.push(arm_env);
+                        }
+                    }
+                    if !arms.is_empty() && surviving_envs.is_empty() {
+                        diverged = true;
+                    } else if let Some(first) = surviving_envs.first() {
+                        for k in &pre_keys {
+                            let first_live = first.get(k).is_some_and(LinearVarState::is_live);
+                            if surviving_envs
+                                .iter()
+                                .skip(1)
+                                .any(|ae| ae.get(k).is_some_and(LinearVarState::is_live) != first_live)
+                            {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E332",
+                                        format!(
+                                            "Linear variable '{}' is consumed inconsistently across 'match' arms",
+                                            k
+                                        ),
+                                        stmt.span,
+                                    )
+                                    .with_hint("Every non-returning arm of 'match' must agree on whether each outer linear variable is consumed"),
+                                );
+                            }
+                            if let Some(st) = first.get(k).cloned() {
+                                env.insert(k.clone(), st);
+                            }
+                        }
+                    }
+                }
+                CheckedStmtKind::While {
+                    condition, body, ..
+                } => {
+                    let body_depth = depth + 1;
+                    let mut loop_env = env.clone();
+                    self.use_expr(condition, false, &mut loop_env, Some(body_depth));
+                    let body_div = self.check_stmts(body, &mut loop_env, body_depth, Some(body_depth));
+                    if !body_div {
+                        self.check_unconsumed_at_depth(
+                            &loop_env,
+                            body_depth,
+                            stmt.span,
+                            "end of 'while' loop iteration",
+                        );
+                    }
+                }
+                CheckedStmtKind::ForRange {
+                    start, end, body, ..
+                } => {
+                    self.use_expr(start, false, env, loop_min_depth);
+                    self.use_expr(end, false, env, loop_min_depth);
+                    let body_depth = depth + 1;
+                    let mut loop_env = env.clone();
+                    let body_div = self.check_stmts(body, &mut loop_env, body_depth, Some(body_depth));
+                    if !body_div {
+                        self.check_unconsumed_at_depth(
+                            &loop_env,
+                            body_depth,
+                            stmt.span,
+                            "end of 'for' loop iteration",
+                        );
+                    }
+                }
+                CheckedStmtKind::ForEachList {
+                    var,
+                    elem_ty,
+                    list,
+                    body,
+                    ..
+                } => {
+                    self.use_expr(list, false, env, loop_min_depth);
+                    let body_depth = depth + 1;
+                    let mut loop_env = env.clone();
+                    if is_linear_type(self.program, elem_ty) {
+                        loop_env.insert(
+                            var.clone(),
+                            LinearVarState::Live {
+                                ty: elem_ty.clone(),
+                                span: stmt.span,
+                                depth: body_depth,
+                            },
+                        );
+                    }
+                    let body_div = self.check_stmts(body, &mut loop_env, body_depth, Some(body_depth));
+                    if !body_div {
+                        self.check_unconsumed_at_depth(
+                            &loop_env,
+                            body_depth,
+                            stmt.span,
+                            "end of 'for each' loop iteration",
+                        );
+                    }
+                }
+                CheckedStmtKind::ForEachMap { map, body, .. } => {
+                    self.use_expr(map, false, env, loop_min_depth);
+                    let body_depth = depth + 1;
+                    let mut loop_env = env.clone();
+                    let body_div = self.check_stmts(body, &mut loop_env, body_depth, Some(body_depth));
+                    if !body_div {
+                        self.check_unconsumed_at_depth(
+                            &loop_env,
+                            body_depth,
+                            stmt.span,
+                            "end of 'for each' loop iteration",
+                        );
+                    }
+                }
+                CheckedStmtKind::ForEachAwait { stream, body, .. } => {
+                    self.use_expr(stream, false, env, loop_min_depth);
+                    let body_depth = depth + 1;
+                    let mut loop_env = env.clone();
+                    let body_div = self.check_stmts(body, &mut loop_env, body_depth, Some(body_depth));
+                    if !body_div {
+                        self.check_unconsumed_at_depth(
+                            &loop_env,
+                            body_depth,
+                            stmt.span,
+                            "end of 'await for' loop iteration",
+                        );
+                    }
+                }
+                CheckedStmtKind::Provide { body, .. } => {
+                    let sub_div = self.check_stmts(body, env, depth + 1, loop_min_depth);
+                    if !sub_div {
+                        self.check_unconsumed_at_depth(env, depth + 1, stmt.span, "end of 'provide' block");
+                    } else {
+                        diverged = true;
+                    }
+                }
+                CheckedStmtKind::Together(tasks) => {
+                    for (name, expr) in tasks {
+                        self.use_expr(expr, false, env, loop_min_depth);
+                        if is_linear_type(self.program, &expr.ty) {
+                            env.insert(
+                                name.clone(),
+                                LinearVarState::Live {
+                                    ty: expr.ty.clone(),
+                                    span: stmt.span,
+                                    depth,
+                                },
+                            );
+                        }
+                    }
+                }
+                CheckedStmtKind::Race {
+                    name, ty, branches, ..
+                } => {
+                    for (_, expr) in branches {
+                        self.use_expr(expr, false, env, loop_min_depth);
+                    }
+                    if is_linear_type(self.program, ty) {
+                        env.insert(
+                            name.clone(),
+                            LinearVarState::Live {
+                                ty: ty.clone(),
+                                span: stmt.span,
+                                depth,
+                            },
+                        );
+                    }
+                }
+                CheckedStmtKind::Append { value, .. } => {
+                    self.use_expr(value, false, env, loop_min_depth);
+                }
+                CheckedStmtKind::Put { key, value, .. } => {
+                    self.use_expr(key, false, env, loop_min_depth);
+                    self.use_expr(value, false, env, loop_min_depth);
+                }
+                CheckedStmtKind::Remove { key, .. } => {
+                    self.use_expr(key, false, env, loop_min_depth);
+                }
+                CheckedStmtKind::Always(e) | CheckedStmtKind::Prove(e) => {
+                    self.use_expr(e, true, env, loop_min_depth);
+                }
+                CheckedStmtKind::Yield(e) | CheckedStmtKind::YieldAll(e) => {
+                    self.use_expr(e, false, env, loop_min_depth);
+                }
+                CheckedStmtKind::TargetBlock(map) => {
+                    for stmts in map.values() {
+                        let mut branch_env = env.clone();
+                        let bdiv = self.check_stmts(stmts, &mut branch_env, depth + 1, loop_min_depth);
+                        if !bdiv {
+                            self.check_unconsumed_at_depth(
+                                &branch_env,
+                                depth + 1,
+                                stmt.span,
+                                "end of target block",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        diverged
+    }
+
+    fn first_nested_linear_field(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Record {
+                module_id, name, ..
+            } => {
+                let rec = self.program.record_def(*module_id, name)?;
+                rec.fields
+                    .iter()
+                    .find(|(_, fty)| is_linear_type(self.program, fty))
+                    .map(|(fname, _)| fname.clone())
+            }
+            Type::Choice {
+                module_id, name, ..
+            } => {
+                let ch = self.program.choice_def(*module_id, name)?;
+                for v in &ch.variants {
+                    if let Some((fname, _)) = v
+                        .fields
+                        .iter()
+                        .find(|(_, fty)| is_linear_type(self.program, fty))
+                    {
+                        return Some(format!("{}.{}", v.name, fname));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn use_expr(
+        &mut self,
+        expr: &CheckedExpr,
+        borrow_only: bool,
+        env: &mut BTreeMap<String, LinearVarState>,
+        loop_min_depth: Option<usize>,
+    ) {
+        match &expr.kind {
+            CheckedExprKind::LocalVar(name) => {
+                if let Some(st) = env.get(name).cloned() {
+                    match st {
+                        LinearVarState::Moved { moved_at, ty, .. } => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E331",
+                                    format!(
+                                        "Use of moved linear variable '{}' of type '{}'",
+                                        name, ty
+                                    ),
+                                    expr.span,
+                                )
+                                .with_hint(format!(
+                                    "'{}' was already consumed at byte {}",
+                                    name, moved_at.start
+                                )),
+                            );
+                        }
+                        LinearVarState::Live { ty, depth, .. } => {
+                            if !borrow_only {
+                                if let Some(min_d) = loop_min_depth
+                                    && depth < min_d
+                                {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "E333",
+                                            format!(
+                                                "Cannot consume outer linear variable '{}' inside a loop",
+                                                name
+                                            ),
+                                            expr.span,
+                                        )
+                                        .with_hint("A loop may run zero or multiple times; consume outer linear values before or after the loop"),
+                                    );
+                                }
+                                env.insert(
+                                    name.clone(),
+                                    LinearVarState::Moved {
+                                        moved_at: expr.span,
+                                        ty,
+                                        depth,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CheckedExprKind::FieldAccess { target, field }
+            | CheckedExprKind::OptionalField { target, field, .. } => {
+                if is_linear_type(self.program, &expr.ty) && !borrow_only {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E331",
+                            format!(
+                                "Cannot move linear field '{}' out of linear value via field access",
+                                field
+                            ),
+                            expr.span,
+                        )
+                        .with_hint("Destructure the parent record with 'match' to take ownership of linear fields"),
+                    );
+                }
+                // Reading a non-linear field borrows the linear owner without consuming it
+                // while still rejecting use-after-move.
+                self.use_expr(target, true, env, loop_min_depth);
+            }
+            CheckedExprKind::Unary { expr: operand, .. }
+            | CheckedExprKind::Await(operand)
+            | CheckedExprKind::TargetCast { expr: operand, .. }
+            | CheckedExprKind::OrFail { expr: operand, .. }
+            | CheckedExprKind::Round(operand)
+            | CheckedExprKind::Distinct(operand)
+            | CheckedExprKind::SumOf { list: operand, .. }
+            | CheckedExprKind::LastOf(operand)
+            | CheckedExprKind::Resume(operand) => {
+                self.use_expr(operand, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::StateCheck { expr: inner, .. }
+            | CheckedExprKind::LengthOf(inner)
+            | CheckedExprKind::HostMember {
+                target_expr: inner, ..
+            } => {
+                self.use_expr(inner, true, env, loop_min_depth);
+            }
+            CheckedExprKind::Binary { left, right, .. } => {
+                self.use_expr(left, borrow_only, env, loop_min_depth);
+                self.use_expr(right, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::Between {
+                value, low, high, ..
+            }
+            | CheckedExprKind::Clamp { value, low, high } => {
+                self.use_expr(value, borrow_only, env, loop_min_depth);
+                self.use_expr(low, borrow_only, env, loop_min_depth);
+                self.use_expr(high, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::Percent { value, rate, .. } => {
+                self.use_expr(value, borrow_only, env, loop_min_depth);
+                self.use_expr(rate, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::Call { callee, args } => {
+                if let CallTarget::Indirect(f) = callee {
+                    self.use_expr(f, true, env, loop_min_depth);
+                }
+                for a in args {
+                    self.use_expr(a, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::CapabilityCall { args, .. } => {
+                for a in args {
+                    self.use_expr(a, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::ClassMethodCall { receiver, args, .. } => {
+                self.use_expr(receiver, borrow_only, env, loop_min_depth);
+                for a in args {
+                    self.use_expr(a, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::HostCall { callee, args, .. }
+            | CheckedExprKind::HostNew { callee, args, .. } => {
+                self.use_expr(callee, true, env, loop_min_depth);
+                for a in args {
+                    self.use_expr(a, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::Combinator { receiver, arg, .. } => {
+                self.use_expr(receiver, borrow_only, env, loop_min_depth);
+                self.use_expr(arg, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::RecordLit { fields, .. } | CheckedExprKind::ObjectLit(fields) => {
+                for (_, v) in fields {
+                    self.use_expr(v, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::ChoiceConstruct { args, .. } => {
+                for (_, v) in args {
+                    self.use_expr(v, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::RecordUpdate { base, updates, .. } => {
+                self.use_expr(base, borrow_only, env, loop_min_depth);
+                for (_, v) in updates {
+                    self.use_expr(v, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::ListLit(items) => {
+                for item in items {
+                    self.use_expr(item, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.use_expr(k, borrow_only, env, loop_min_depth);
+                    self.use_expr(v, borrow_only, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::ItemAt { index, list } => {
+                self.use_expr(list, true, env, loop_min_depth);
+                self.use_expr(index, false, env, loop_min_depth);
+            }
+            CheckedExprKind::ValueAt { key, map } => {
+                self.use_expr(map, true, env, loop_min_depth);
+                self.use_expr(key, false, env, loop_min_depth);
+            }
+            CheckedExprKind::JoinText { list, sep } => {
+                self.use_expr(list, true, env, loop_min_depth);
+                self.use_expr(sep, true, env, loop_min_depth);
+            }
+            CheckedExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.use_expr(condition, false, env, loop_min_depth);
+                let pre_keys: Vec<String> = env.keys().cloned().collect();
+                let mut then_env = env.clone();
+                let mut else_env = env.clone();
+                self.use_expr(then_expr, borrow_only, &mut then_env, loop_min_depth);
+                self.use_expr(else_expr, borrow_only, &mut else_env, loop_min_depth);
+                for k in pre_keys {
+                    let t_live = then_env.get(&k).is_some_and(LinearVarState::is_live);
+                    let e_live = else_env.get(&k).is_some_and(LinearVarState::is_live);
+                    if t_live != e_live {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E332",
+                            format!(
+                                "Linear variable '{}' is consumed in one branch of conditional expression but not the other",
+                                k
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    if let Some(st) = then_env.get(&k).cloned() {
+                        env.insert(k, st);
+                    }
+                }
+            }
+            CheckedExprKind::OrDefault {
+                expr: inner,
+                fallback,
+                ..
+            } => {
+                self.use_expr(inner, borrow_only, env, loop_min_depth);
+                self.use_expr(fallback, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::IfNarrow {
+                subject,
+                guard,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.use_expr(subject, false, env, loop_min_depth);
+                if let Some(g) = guard {
+                    self.use_expr(g, true, env, loop_min_depth);
+                }
+                let pre_keys: Vec<String> = env.keys().cloned().collect();
+                let mut then_env = env.clone();
+                let mut else_env = env.clone();
+                self.use_expr(then_expr, borrow_only, &mut then_env, loop_min_depth);
+                self.use_expr(else_expr, borrow_only, &mut else_env, loop_min_depth);
+                for k in pre_keys {
+                    let t_live = then_env.get(&k).is_some_and(LinearVarState::is_live);
+                    let e_live = else_env.get(&k).is_some_and(LinearVarState::is_live);
+                    if t_live != e_live {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E332",
+                            format!(
+                                "Linear variable '{}' is consumed inconsistently across narrowing conditional branches",
+                                k
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    if let Some(st) = then_env.get(&k).cloned() {
+                        env.insert(k, st);
+                    }
+                }
+            }
+            CheckedExprKind::InterpolatedString(parts) => {
+                for p in parts {
+                    if let CheckedStringPart::Expr(e) = p {
+                        self.use_expr(e, true, env, loop_min_depth);
+                    }
+                }
+            }
+            CheckedExprKind::Retry { call, .. } => {
+                self.use_expr(call, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::Batch { list, call, .. } => {
+                self.use_expr(list, borrow_only, env, loop_min_depth);
+                self.use_expr(call, borrow_only, env, loop_min_depth);
+            }
+            CheckedExprKind::Rows {
+                list,
+                filters,
+                take,
+                ..
+            } => {
+                self.use_expr(list, borrow_only, env, loop_min_depth);
+                for f in filters {
+                    self.use_expr(f, true, env, loop_min_depth);
+                }
+                if let Some(t) = take {
+                    self.use_expr(t, true, env, loop_min_depth);
+                }
+            }
+            CheckedExprKind::FilterList {
+                list, predicate, ..
+            } => {
+                self.use_expr(list, borrow_only, env, loop_min_depth);
+                self.use_expr(predicate, true, env, loop_min_depth);
+            }
+            CheckedExprKind::MapList {
+                list, transform, ..
+            } => {
+                self.use_expr(list, borrow_only, env, loop_min_depth);
+                self.use_expr(transform, true, env, loop_min_depth);
+            }
+            CheckedExprKind::Handle { body, .. } => {
+                let mut sub_env = env.clone();
+                let _ = self.check_stmts(body, &mut sub_env, 1, loop_min_depth);
+            }
+            CheckedExprKind::Lambda { .. }
+            | CheckedExprKind::IntLit(_)
+            | CheckedExprKind::DecimalLit(_)
+            | CheckedExprKind::BoolLit(_)
+            | CheckedExprKind::StringLit(_)
+            | CheckedExprKind::NoneLit
+            | CheckedExprKind::SelfField(_)
+            | CheckedExprKind::ClassRef { .. }
+            | CheckedExprKind::FuncRef { .. }
+            | CheckedExprKind::ExternalFuncRef { .. }
+            | CheckedExprKind::HostSymbol { .. }
+            | CheckedExprKind::ChoiceUnit { .. } => {}
+        }
     }
 }

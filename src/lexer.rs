@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::diagnostics::{Diagnostic, FileId, Span};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +57,7 @@ pub enum TokenKind {
     Comma,
     Dot,
     DotDot,
+    DotDotDot,
     DotDotEq,
     Semicolon,
     Assign,
@@ -120,7 +123,8 @@ pub fn lex(file: FileId, src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
 impl<'a> Lexer<'a> {
     fn lex_all(&mut self) -> Vec<Token> {
-        let mut tokens = Vec::new();
+        // Clarity sources average more than four bytes per token.
+        let mut tokens = Vec::with_capacity(self.bytes.len() / 4 + 1);
         loop {
             self.skip_whitespace_and_comments();
             let newline_before = self.newline_seen;
@@ -199,6 +203,9 @@ impl<'a> Lexer<'a> {
                         if self.peek_byte(2) == Some(b'=') {
                             self.pos += 3;
                             tokens.push(self.tok(TokenKind::DotDotEq, start, self.pos, newline_before));
+                        } else if self.peek_byte(2) == Some(b'.') {
+                            self.pos += 3;
+                            tokens.push(self.tok(TokenKind::DotDotDot, start, self.pos, newline_before));
                         } else {
                             self.pos += 2;
                             tokens.push(self.tok(TokenKind::DotDot, start, self.pos, newline_before));
@@ -474,13 +481,23 @@ impl<'a> Lexer<'a> {
     fn scan_string_segment(&mut self, start: usize) -> Option<(String, bool)> {
         let mut out = String::new();
         while self.pos < self.bytes.len() {
-            let ch = self.src[self.pos..].chars().next()?;
-            match ch {
-                '"' => {
+            // The special bytes are ASCII, so a run never ends inside a multi-byte character.
+            let rest = &self.bytes[self.pos..];
+            let plain = rest
+                .iter()
+                .position(|b| matches!(b, b'"' | b'{' | b'}' | b'\\' | b'\n'))
+                .unwrap_or(rest.len());
+            out.push_str(&self.src[self.pos..self.pos + plain]);
+            self.pos += plain;
+            let Some(&special) = self.bytes.get(self.pos) else {
+                break;
+            };
+            match special {
+                b'"' => {
                     self.pos += 1;
                     return Some((out, false));
                 }
-                '{' => {
+                b'{' => {
                     if self.peek_byte(1) == Some(b'{') {
                         out.push('{');
                         self.pos += 2;
@@ -489,7 +506,7 @@ impl<'a> Lexer<'a> {
                         return Some((out, true));
                     }
                 }
-                '}' => {
+                b'}' => {
                     if self.peek_byte(1) == Some(b'}') {
                         out.push('}');
                         self.pos += 2;
@@ -506,7 +523,7 @@ impl<'a> Lexer<'a> {
                         );
                     }
                 }
-                '\\' => {
+                b'\\' => {
                     let esc_start = self.pos;
                     self.pos += 1;
                     let Some(next) = self.src[self.pos..].chars().next() else {
@@ -590,17 +607,13 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                '\n' => {
+                _ => {
                     self.diagnostics.push(Diagnostic::error(
                         "E105",
                         "Unterminated text literal",
                         Span::new(self.file, start, self.pos),
                     ));
                     return None;
-                }
-                other => {
-                    out.push(other);
-                    self.pos += other.len_utf8();
                 }
             }
         }
@@ -632,7 +645,11 @@ impl<'a> Lexer<'a> {
             }
         }
         let raw = &self.src[start..self.pos];
-        let cleaned = raw.replace('_', "");
+        let cleaned = if raw.contains('_') {
+            Cow::Owned(raw.replace('_', ""))
+        } else {
+            Cow::Borrowed(raw)
+        };
         if is_decimal {
             match cleaned.parse::<f64>() {
                 Ok(v) => Some(self.tok(TokenKind::DecimalLit(v), start, self.pos, newline_before)),
@@ -706,5 +723,49 @@ impl<'a> Lexer<'a> {
             _ => TokenKind::Ident(text.to_string()),
         };
         self.tok(kind, start, self.pos, newline_before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        lex(FileId(0), src)
+            .unwrap_or_else(|diags| panic!("{diags:?}"))
+            .into_iter()
+            .map(|token| token.kind)
+            .collect()
+    }
+
+    #[test]
+    fn number_separators_do_not_change_the_value() {
+        use TokenKind::{DecimalLit, Eof, IntLit};
+        assert_eq!(
+            kinds("1234567 1_234_567 12.5 1_2.5_0 9223372036854775807"),
+            [IntLit(1234567), IntLit(1234567), DecimalLit(12.5), DecimalLit(12.5), IntLit(i64::MAX), Eof]
+        );
+        assert_eq!(lex(FileId(0), "9223372036854775808").unwrap_err()[0].code, "E106");
+    }
+
+    #[test]
+    fn text_keeps_unicode_escapes_and_interpolation_boundaries() {
+        use TokenKind::{Eof, Ident, StringEnd, StringLit, StringMid, StringStart};
+        assert_eq!(
+            kinds(r#""héé→{a}, {{ünï}} \"\n{b}🎉" "" "plain""#),
+            [
+                StringStart("héé→".into()),
+                Ident("a".into()),
+                StringMid(", {ünï} \"\n".into()),
+                Ident("b".into()),
+                StringEnd("🎉".into()),
+                StringLit(String::new()),
+                StringLit("plain".into()),
+                Eof
+            ]
+        );
+        for unterminated in ["\"é", "\"é\n\""] {
+            assert_eq!(lex(FileId(0), unterminated).unwrap_err()[0].code, "E105");
+        }
     }
 }

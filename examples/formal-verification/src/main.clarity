@@ -1,0 +1,75 @@
+from "./pricing_proofs" use { Audit, applyDiscount, clampPercent, countSteps, formatReceipt, quarterOf, topFivePositive }
+
+// Declarative state-machine model exhaustively verified by dvc4 (BFS safety,
+// deadlock freedom, and iterative Tarjan SCC liveness under strong fairness) and
+// compiled directly to TypeScript, Go, and Rust state-machine modules.
+public model Airlock {
+    state {
+        outerOpen: Boolean = false
+        innerOpen: Boolean = false
+        pressurized: Boolean = true
+    }
+
+    always "doors never both open": not (outerOpen and innerOpen)
+    always "outer door requires vacuum": not (outerOpen and pressurized)
+    always eventually "can return to pressurized": pressurized
+    when outerOpen leads to not outerOpen
+    no deadlock
+    // Strong fairness ensures an action repeatedly re-enabled (repressurize)
+    // cannot be starved forever by an outer door open/close cycle.
+    fairness strong
+
+    transition openOuter when not innerOpen and not pressurized {
+        set outerOpen to true
+    }
+    transition closeOuter when outerOpen {
+        set outerOpen to false
+    }
+    transition openInner when not outerOpen and pressurized {
+        set innerOpen to true
+    }
+    transition closeInner when innerOpen {
+        set innerOpen to false
+    }
+    transition depressurize when not outerOpen and not innerOpen and pressurized {
+        set pressurized to false
+    }
+    transition repressurize when not outerOpen and not innerOpen and not pressurized {
+        set pressurized to true
+    }
+}
+
+property "clampPercent always returns a valid percentage" trials 150 seed 42 for (raw: Integer in -500..=500) {
+    let pct = clampPercent(raw)
+    prove pct is between 0 and 100
+}
+
+property "applyDiscount is monotonic in discount rate" trials 150 seed 7 for (cents: Integer in 1..=10000, low: Integer in 0..=100, high: Integer in 0..=100) {
+    if low <= high {
+        let a = applyDiscount(cents, low)
+        let b = applyDiscount(cents, high)
+        prove b <= a
+    }
+}
+
+property "list size is never negative" trials 100 seed 9 for (xs: List of Integer) {
+    prove size of xs is at least 0
+}
+
+function main() {
+    let pct = clampPercent(125)
+    let total = applyDiscount(2500, 20)
+    let q = quarterOf(11)
+    let steps = countSteps(4)
+    let top = topFivePositive([10, -2, 30, 40, 50, 60, 70])
+    provide {
+        Audit: {
+            function formatTag(label: Text) returns Text {
+                return "[AUDIT:{label}]"
+            }
+        }
+    } {
+        let receipt = formatReceipt(2500, 20)
+        print("pct={pct} total={total} quarter=Q{q} steps={steps} top={size of top} receipt={receipt}")
+    }
+}

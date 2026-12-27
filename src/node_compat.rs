@@ -10,6 +10,7 @@ pub struct NodeBuiltinRecord {
 #[derive(Debug, Clone)]
 pub struct NodeBuiltinFunc {
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<(String, Type)>,
     pub return_type: Type,
 }
@@ -22,9 +23,13 @@ pub struct NodeBuiltinSpec {
     pub functions: Vec<NodeBuiltinFunc>,
 }
 
-/// Maps any Node.js built-in specifier (`"node:fs"`, `"fs"`, `"node:fs/promises"`, `"path"`,
-/// `"node:crypto"`, `"http"`, `"net"`, `"dns"`, etc.) to its canonical Clarity virtual module name.
+/// Maps any virtual built-in specifier (`"clarity:test"`, `"clarity:tui"`, `"clarity:gui"`,
+/// `"node:fs"`, `"fs"`, `"node:path"`, `"node:crypto"`, `"http"`, etc.) to its canonical Clarity
+/// virtual module name.
 pub fn canonical_node_builtin(spec: &str) -> Option<&'static str> {
+    if let Some(c) = crate::stdlib::canonical_clarity_stdlib(spec) {
+        return Some(c);
+    }
     let trimmed = spec.trim();
     let stripped = trimmed.strip_prefix("node:").unwrap_or(trimmed);
     match stripped {
@@ -48,6 +53,9 @@ pub fn canonical_node_builtin(spec: &str) -> Option<&'static str> {
 }
 
 pub fn node_builtin_module_name(canonical: &str) -> Option<&'static str> {
+    if let Some(name) = crate::stdlib::clarity_stdlib_module_name(canonical) {
+        return Some(name);
+    }
     match canonical {
         "node:path" => Some("clarity_node_path"),
         "node:fs" => Some("clarity_node_fs"),
@@ -71,6 +79,7 @@ pub fn node_builtin_module_name(canonical: &str) -> Option<&'static str> {
 fn f(name: &str, params: &[(&str, Type)], return_type: Type) -> NodeBuiltinFunc {
     NodeBuiltinFunc {
         name: name.to_string(),
+        type_params: Vec::new(),
         params: params
             .iter()
             .map(|(n, t)| ((*n).to_string(), t.clone()))
@@ -83,6 +92,9 @@ fn f(name: &str, params: &[(&str, Type)], return_type: Type) -> NodeBuiltinFunc 
 /// `module_id` is embedded in any returned `Type::Record` references so Clarity type-checking and
 /// codegen resolve cross-module record types natively across TS, Go, and Rust.
 pub fn node_builtin_spec(canonical: &str, module_id: usize) -> Option<NodeBuiltinSpec> {
+    if let Some(spec) = crate::stdlib::clarity_stdlib_spec(canonical, module_id) {
+        return Some(spec);
+    }
     let module_name = node_builtin_module_name(canonical)?;
     let (records, functions) = match canonical {
         "node:path" => (
@@ -510,6 +522,9 @@ pub fn node_builtin_spec(canonical: &str, module_id: usize) -> Option<NodeBuilti
 // ===========================================================================
 
 pub fn emit_ts_node_builtin(canonical: &str, in_place: bool) -> String {
+    if let Some(code) = crate::stdlib::emit_ts_clarity_stdlib(canonical, in_place) {
+        return code;
+    }
     let rt = if in_place {
         "clarity:runtime"
     } else {
@@ -946,6 +961,9 @@ export function strictEqualFlag(actual: boolean, expected: boolean): void { __as
 // ===========================================================================
 
 pub fn emit_go_node_builtin(canonical: &str, pkg_name: &str, runtime_import: &str) -> String {
+    if let Some(code) = crate::stdlib::emit_go_clarity_stdlib(canonical, pkg_name, runtime_import) {
+        return code;
+    }
     let rt_q = escape_string_literal(runtime_import);
     match canonical {
         "node:path" => format!(
@@ -1746,6 +1764,9 @@ func StrictEqualFlag(actual, expected bool) {{
 // ===========================================================================
 
 pub fn emit_rs_node_builtin(canonical: &str) -> String {
+    if let Some(code) = crate::stdlib::emit_rs_clarity_stdlib(canonical) {
+        return code;
+    }
     match canonical {
         "node:path" => r#"use std::path::{Component, Path, PathBuf};
 

@@ -68,11 +68,73 @@ pub struct Module {
     pub name_span: Span,
     pub imports: Vec<ImportDecl>,
     pub externals: Vec<ExternalPackageDecl>,
+    pub c_externs: Vec<CExternDecl>,
     pub aliases: Vec<TypeAliasDecl>,
     pub records: Vec<RecordDecl>,
     pub choices: Vec<ChoiceDecl>,
     pub classes: Vec<ClassDecl>,
+    pub capabilities: Vec<CapabilityDecl>,
+    pub models: Vec<ModelDecl>,
+    pub properties: Vec<PropertyDecl>,
+    pub tests: Vec<TestDecl>,
     pub functions: Vec<FunctionDecl>,
+}
+
+/// First-class typed capability declaration (effect interface):
+/// ```clarity
+/// public capability Audit {
+///     function record(entry: Text) returns Boolean
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct CapabilityDecl {
+    pub public: bool,
+    pub name: String,
+    pub derives: Vec<String>,
+    pub methods: Vec<CapabilityMethodDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilityMethodDecl {
+    pub name: String,
+    pub params: Vec<ParamDecl>,
+    pub return_type: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilityHandlerMethod {
+    pub name: String,
+    pub params: Vec<ParamDecl>,
+    pub return_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProvideBinding {
+    pub capability: String,
+    pub handlers: Vec<CapabilityHandlerMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CExternDecl {
+    pub library: String,
+    pub records: Vec<RecordDecl>,
+    pub functions: Vec<CExternFn>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CExternFn {
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<ParamDecl>,
+    pub is_variadic: bool,
+    pub return_type: TypeExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -186,20 +248,46 @@ pub struct ExternalParam {
 }
 
 #[derive(Debug, Clone)]
+pub struct RefinementClause {
+    pub binder: String,
+    pub predicate: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContractClause {
+    pub label: Option<String>,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetClause {
+    pub max_allocs: Option<u64>,
+    pub max_steps: Option<u64>,
+    pub max_stack: Option<u64>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypeAliasDecl {
     pub public: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub target: TypeExpr,
+    pub refinement: Option<RefinementClause>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct RecordDecl {
     pub public: bool,
+    pub is_linear: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub derives: Vec<String>,
     pub fields: Vec<FieldDecl>,
+    pub invariants: Vec<ContractClause>,
     pub span: Span,
 }
 
@@ -213,6 +301,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone)]
 pub struct ChoiceDecl {
     pub public: bool,
+    pub is_linear: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<VariantDecl>,
@@ -287,6 +376,7 @@ pub struct ClassMethodDecl {
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
     pub retryable: bool,
+    pub is_pure: bool,
     pub public: bool,
     pub is_async: bool,
     pub is_generator: bool,
@@ -295,7 +385,91 @@ pub struct FunctionDecl {
     pub phrase_slots: Vec<Vec<String>>,
     pub params: Vec<ParamDecl>,
     pub return_type: Option<TypeExpr>,
+    pub uses: Vec<(String, Span)>,
+    pub requires: Vec<ContractClause>,
+    pub ensures: Vec<ContractClause>,
+    pub decreases: Option<Expr>,
+    pub budget: Option<BudgetClause>,
     pub body: FunctionBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFairness {
+    None,
+    Weak,
+    Strong,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDecl {
+    pub public: bool,
+    pub name: String,
+    pub state_fields: Vec<ModelStateField>,
+    pub symmetry_groups: Vec<Vec<(String, Span)>>,
+    pub properties: Vec<ModelPropertyDecl>,
+    pub transitions: Vec<ModelTransitionDecl>,
+    pub fairness: ModelFairness,
+    pub max_states: Option<usize>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelStateField {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub initial: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelPropertyKind {
+    Always(Expr),
+    Eventually(Expr),
+    AlwaysEventually(Expr),
+    LeadsTo { trigger: Expr, target: Expr },
+    NoDeadlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelPropertyDecl {
+    pub name: Option<String>,
+    pub kind: ModelPropertyKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelTransitionDecl {
+    pub name: String,
+    pub guard: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropertyDecl {
+    pub name: String,
+    pub params: Vec<PropertyParamDecl>,
+    pub trials: Option<usize>,
+    pub seed: Option<u64>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropertyParamDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub range: Option<(Expr, Expr, bool)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestDecl {
+    pub name: String,
+    pub skip: bool,
+    pub tags: Vec<String>,
+    pub body: Block,
     pub span: Span,
 }
 
@@ -393,8 +567,20 @@ pub enum StmtKind {
         fallback: Expr,
     },
     Always(Expr),
+    Prove(Expr),
+    Provide {
+        bindings: Vec<ProvideBinding>,
+        body: Block,
+    },
     Together(Vec<(String, Expr)>),
+    Race {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        branches: Vec<(Option<String>, Expr)>,
+    },
     Discard(Expr),
+    Consume(Expr),
     Set {
         name: String,
         value: Expr,
@@ -437,6 +623,7 @@ pub enum StmtKind {
         var: String,
         value_var: Option<String>,
         iterable: Iterable,
+        invariants: Vec<ContractClause>,
         body: Block,
     },
     ForEachAwait {
@@ -446,6 +633,8 @@ pub enum StmtKind {
     },
     While {
         condition: Expr,
+        invariants: Vec<ContractClause>,
+        decreases: Option<Expr>,
         body: Block,
     },
     Match {
@@ -693,6 +882,7 @@ pub enum ExprKind {
         transform: Box<Expr>,
     },
     SumOf(Box<Expr>),
+    FastSumOf(Box<Expr>),
     JoinText {
         list: Box<Expr>,
         sep: Box<Expr>,
@@ -710,6 +900,11 @@ pub enum ExprKind {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    Handle {
+        bindings: Vec<ProvideBinding>,
+        body: Block,
+    },
+    Resume(Box<Expr>),
     Await(Box<Expr>),
 }
 

@@ -7,7 +7,8 @@
 //! - Same-file and cross-module Go to Definition (`textDocument/definition`)
 //! - Hierarchical document outline (`textDocument/documentSymbol`)
 //! - Context-aware completions (`textDocument/completion`)
-//! - Transfer-error quick fixes (`textDocument/codeAction`)
+//! - Transfer-error and failed-proof quick fixes (`textDocument/codeAction`)
+//! - Live proof status above functions and models (`textDocument/codeLens`)
 //! - Semantic tokens (`textDocument/semanticTokens/full`)
 
 pub mod json;
@@ -18,14 +19,20 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    Block, FunctionDecl, Module, Stmt, StmtKind, Target, TypeExpr, TypeExprKind,
+    BinaryOp, Block, ExprKind, FunctionBody, FunctionDecl, Module, Stmt, StmtKind, Target,
+    TypeExpr, TypeExprKind,
 };
 use crate::checker;
 use crate::diagnostics::{Diagnostic, FileId, SourceFile, SourceMap, Span};
+use crate::formal::FormalVerifyReport;
+use crate::formal::budget::BudgetVerdict;
+use crate::formal::contracts::ObligationKind;
+use crate::formal::model_engine::ModelVerdict;
+use crate::formal::smt::ProofResult;
 use crate::lexer::{self, TokenKind};
 use crate::parser;
 use crate::project::{self, LoadedModule, LoadedProject, sanitize_snake};
-use crate::types::CheckedProgram;
+use crate::types::{CheckedFunction, CheckedModule, CheckedProgram};
 
 use self::json::{JsonValue, read_lsp_message, write_lsp_message};
 
@@ -141,6 +148,14 @@ pub fn run_on_streams<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> i
                     send_response(writer, req_id, result)?;
                 }
             }
+            Some("textDocument/codeLens") => {
+                let result = params
+                    .map(|p| server.handle_code_lens(p))
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    send_response(writer, req_id, result)?;
+                }
+            }
             Some("textDocument/semanticTokens/full") => {
                 let result = params
                     .map(|p| server.handle_semantic_tokens(p))
@@ -206,6 +221,8 @@ struct Analysis {
     checked: Option<CheckedProgram>,
     current_module: Option<(FileId, PathBuf, Module)>,
     diagnostics: Vec<Diagnostic>,
+    formal_badges: HashMap<String, String>,
+    proof_lenses: Vec<ProofLens>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +293,10 @@ impl LspServer {
                     ("definitionProvider", JsonValue::Bool(true)),
                     ("documentSymbolProvider", JsonValue::Bool(true)),
                     ("codeActionProvider", JsonValue::Bool(true)),
+                    (
+                        "codeLensProvider",
+                        JsonValue::obj(vec![("resolveProvider", JsonValue::Bool(false))]),
+                    ),
                     (
                         "completionProvider",
                         JsonValue::obj(vec![(
@@ -415,10 +436,13 @@ impl LspServer {
                 Ok(loaded) => {
                     let contains_current = loaded.modules.iter().any(|m| m.path == path);
                     if contains_current {
-                        let (checked, diagnostics) =
+                        let (checked, mut diagnostics, formal_badges, proof_lenses) =
                             match checker::check_project(&loaded, &Target::all()) {
-                                Ok(prog) => (Some(prog), Vec::new()),
-                                Err(diags) => (None, diags),
+                                Ok(prog) => {
+                                    let (f_diags, badges, lenses) = run_lsp_formal_checks(&prog);
+                                    (Some(prog), f_diags, badges, lenses)
+                                }
+                                Err(diags) => (None, diags, HashMap::new(), Vec::new()),
                             };
                         let current_module = loaded
                             .modules
@@ -426,12 +450,15 @@ impl LspServer {
                             .find(|m| m.path == path)
                             .map(|m| (m.file, m.path.clone(), m.module.clone()));
                         let sources = loaded.sources.clone();
+                        diagnostics.sort_by_key(|d| d.span.map(|s| s.start).unwrap_or(0));
                         return Analysis {
                             sources,
                             loaded: Some(loaded),
                             checked,
                             current_module,
                             diagnostics,
+                            formal_badges,
+                            proof_lenses,
                         };
                     }
                 }
@@ -444,6 +471,8 @@ impl LspServer {
                         checked: None,
                         current_module,
                         diagnostics,
+                        formal_badges: HashMap::new(),
+                        proof_lenses: Vec::new(),
                     };
                 }
             }
@@ -465,10 +494,15 @@ impl LspServer {
                     m.file = fid;
                 }
                 loaded.sources = sources.clone();
-                let (checked, diagnostics) = match checker::check_project(&loaded, &Target::all()) {
-                    Ok(prog) => (Some(prog), Vec::new()),
-                    Err(diags) => (None, diags),
-                };
+                let (checked, mut diagnostics, formal_badges, proof_lenses) =
+                    match checker::check_project(&loaded, &Target::all()) {
+                        Ok(prog) => {
+                            let (f_diags, badges, lenses) = run_lsp_formal_checks(&prog);
+                            (Some(prog), f_diags, badges, lenses)
+                        }
+                        Err(diags) => (None, diags, HashMap::new(), Vec::new()),
+                    };
+                diagnostics.sort_by_key(|d| d.span.map(|s| s.start).unwrap_or(0));
                 let current_module = loaded
                     .modules
                     .first()
@@ -479,6 +513,8 @@ impl LspServer {
                     checked,
                     current_module,
                     diagnostics,
+                    formal_badges,
+                    proof_lenses,
                 }
             }
             Err((_, diagnostics)) => {
@@ -490,6 +526,8 @@ impl LspServer {
                     checked: None,
                     current_module: None,
                     diagnostics,
+                    formal_badges: HashMap::new(),
+                    proof_lenses: Vec::new(),
                 }
             }
         }
@@ -581,7 +619,11 @@ impl LspServer {
 
         // 1. Check multi-word / single-word project symbols under cursor
         if let Some(sym) = find_symbol_at_cursor(&sf, offset, &symbols) {
-            return Some(make_hover(&sym.hover_doc));
+            let mut doc = sym.hover_doc.clone();
+            if let Some(badge) = analysis.formal_badges.get(&sym.norm_key) {
+                doc.push_str(&format!("\n\n---\n{}", badge));
+            }
+            return Some(make_hover(&doc));
         }
 
         // 2. Check enclosing function parameters & local bindings
@@ -993,6 +1035,32 @@ impl LspServer {
             ("parseInteger", "Parse Text into Integer or error Text"),
             ("all ok from", "Collect List of Result into Result of List"),
             ("print", "Write value to standard output"),
+            ("derives", "Compile-time derives on records (Eq, Show, Json, SqlRow, Cli) and capabilities (HttpApi)"),
+            ("race", "Structured concurrency race block returning the first winning branch"),
+            ("capability", "Declare an algebraic effect capability interface"),
+            ("provide", "Install runtime capability handlers for a block"),
+            ("linear", "Declare a single-use linear record or choice type"),
+            ("pure", "Declare a side-effect-free pure function eligible for dvc4 SMT verification"),
+            ("ensure", "Declare a statically proved postcondition"),
+            ("prove", "Assert a statically verified SMT property"),
+            ("model", "Declare a finite-state verification model checked by dvc4"),
+            ("property", "Declare a shrinking property-based test"),
+            ("test", "Declare a first-class unit test block"),
+            ("from c", "Declare zero-linker C FFI functions (including variadics `...`), C-layout structs, C-to-Clarity callbacks, and C memory intrinsics (`c_read_*`/`c_write_*`/`c_read_cstr`) across Linux x86_64/ARM64 ELF64, macOS ARM64 Mach-O, Windows PE32+, and Wasm"),
+            ("clarity:json", "Zero-dep RFC 8259 JSON parser, pointer, and merge patch"),
+            ("clarity:sql", "Zero-dep embedded relational SQL engine with B-Tree indexes, EXPLAIN, transactions, and CRC-32 ACID WAL"),
+            ("clarity:http", "Zero-dep HTTP/1.1 + chunked HTTPS + RFC 9113 HTTP/2 (h2c, h2s, h2sRequestVerified over TLS 1.3 ALPN h2) + Huffman HPACK router, client/server, and JSON-RPC 2.0"),
+            ("clarity:tls", "Zero-dep RFC 8446 TLS 1.3 (constant-time AES-128/256-GCM + ChaCha20-Poly1305 + X25519 + mTLS + HRR) + RFC 5280 X.509 v3 (Ed25519, ECDSA P-256/P-384, RSA-PSS/PKCS1, DirectoryName constraints) + RFC 6960 OCSP/CRL across Native, Wasm, TS, and Go"),
+            ("clarity:async", "Zero-dep deterministic virtual clock, race, and parallel helpers"),
+            ("clarity:compress", "Zero-dep Deflate, Zlib, Gzip, Zstd, Snappy, LZ4, TAR, and ZIP"),
+            ("clarity:regex", "Zero-dep linear-time Thompson NFA / PikeVM regex engine"),
+            ("clarity:data", "Zero-dep TOML, YAML, CSV, CBOR, MessagePack, BLAKE3, SHA-256, diff, fuzzy, Markdown, syntax"),
+            ("clarity:kv", "Zero-dep KV store with TTL and file persistence"),
+            ("clarity:media", "Zero-dep RGBA canvas, PNG/SVG encoder, WAV synth, color/WCAG, math"),
+            ("clarity:telemetry", "Zero-dep trace spans and Prometheus metrics export"),
+            ("clarity:pg", "Zero-dep PostgreSQL v3.0 wire protocol client with SCRAM-SHA-256 auth and mock server"),
+            ("clarity:redis", "Zero-dep Redis RESP2 wire protocol client and mock server"),
+            ("clarity:grpc", "Zero-dep Protobuf + gRPC framing client and loopback/TCP/HTTP/2 server"),
         ] {
             if seen.insert(kw.to_string()) {
                 items.push(make_completion(kw, 14, doc)); // Keyword
@@ -1026,6 +1094,7 @@ impl LspServer {
             let Some(range) = d.get("range").cloned() else {
                 continue;
             };
+            actions.extend(self.precondition_actions(uri, d));
             let replacement = if msg.contains("Unexpected '===' operator") {
                 Some(("Replace with '=='", "=="))
             } else if msg.contains("Unexpected '!==' operator") {
@@ -1065,6 +1134,171 @@ impl LspServer {
             }
         }
         JsonValue::Array(actions)
+    }
+
+    fn handle_code_lens(&self, params: &JsonValue) -> JsonValue {
+        let Some(path) = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .and_then(uri_to_canonical_path)
+        else {
+            return JsonValue::Array(Vec::new());
+        };
+        let analysis = self.analyze_document(&path);
+        let lenses = analysis
+            .proof_lenses
+            .iter()
+            .filter_map(|lens| {
+                let file = analysis.sources.get(lens.span.file)?;
+                if file.path != path {
+                    return None;
+                }
+                let (line, character) = file.lsp_position(lens.span.start);
+                Some(JsonValue::obj(vec![
+                    (
+                        "range",
+                        tuple_to_lsp_range((line, character, line, character)),
+                    ),
+                    (
+                        "command",
+                        JsonValue::obj(vec![
+                            ("title", JsonValue::str(&lens.title)),
+                            // An empty command makes the lens a plain label.
+                            ("command", JsonValue::str("")),
+                        ]),
+                    ),
+                ]))
+            })
+            .collect();
+        JsonValue::Array(lenses)
+    }
+
+    /// Quick fixes that add a `require` precondition for a failed proof.
+    ///
+    /// Each candidate is applied to a copy of the document. Only candidates that type check are
+    /// offered, and a candidate is preferred when the failed proof goes away.
+    fn precondition_actions(&self, uri: &str, diagnostic: &JsonValue) -> Vec<JsonValue> {
+        self.precondition_fixes(uri, diagnostic)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|fix| {
+                let edit = JsonValue::obj(vec![
+                    ("range", fix.range),
+                    ("newText", JsonValue::str(fix.new_text)),
+                ]);
+                JsonValue::obj(vec![
+                    ("title", JsonValue::str(fix.title)),
+                    ("kind", JsonValue::str("quickfix")),
+                    (
+                        "diagnostics",
+                        JsonValue::Array(vec![diagnostic.clone()]),
+                    ),
+                    ("isPreferred", JsonValue::Bool(fix.is_proved)),
+                    (
+                        "edit",
+                        JsonValue::obj(vec![(
+                            "changes",
+                            JsonValue::obj(vec![(uri, JsonValue::Array(vec![edit]))]),
+                        )]),
+                    ),
+                ])
+            })
+            .collect()
+    }
+
+    fn precondition_fixes(&self, uri: &str, diagnostic: &JsonValue) -> Option<Vec<PreconditionFix>> {
+        let code = diagnostic.get("code")?.as_str()?;
+        let message = diagnostic.get("message")?.as_str()?;
+        if !matches!(code, "E601" | "E602" | "E603" | "E604" | "E605") {
+            return None;
+        }
+        let path = uri_to_canonical_path(uri)?;
+        let text = self.get_doc_text(&path)?;
+        let (_, _, module) = parse_single_module(&path, &text).ok()?;
+        let file = SourceFile::new(path.clone(), text.clone());
+        let offset_of = |edge: &str| {
+            let position = diagnostic.get("range")?.get(edge)?;
+            Some(file.byte_offset_at_lsp(
+                position.get("line")?.as_u32()?,
+                position.get("character")?.as_u32()?,
+            ))
+        };
+        let (start, end) = (offset_of("start")?, offset_of("end")?);
+        let func = module
+            .functions
+            .iter()
+            .find(|f| f.span.start <= start && end <= f.span.end)?;
+
+        // Each group holds alternatives for one value, best first. One of them is offered.
+        let groups: Vec<Vec<String>> = if code == "E605" {
+            vec![vec![format!("{} != 0", divisor_source(text.get(start..end)?)?)]]
+        } else {
+            counterexample_values(message)
+                .into_iter()
+                .filter(|(name, _)| {
+                    let root = name.trim_start_matches("len(").split(['.', ')']).next();
+                    func.params.iter().any(|p| Some(p.name.as_str()) == root)
+                })
+                .map(|(name, value)| preconditions_against(name, value))
+                .collect()
+        };
+
+        let insertion = contract_insertion(&text, func)?;
+        let failures = |analysis: &Analysis| {
+            analysis
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.code == code
+                        && d.span.is_some_and(|span| {
+                            analysis.sources.get(span.file).is_some_and(|f| f.path == path)
+                        })
+                        && d.message.contains(&format!(" in '{}'", func.name))
+                })
+                .count()
+        };
+        let failures_now = failures(&self.analyze_document(&path));
+
+        let mut fixes = Vec::new();
+        for group in groups {
+            let mut offered: Option<PreconditionFix> = None;
+            for condition in group {
+                let new_text = insertion.text_for(&condition);
+                let mut fixed = text.clone();
+                fixed.replace_range(insertion.start..insertion.end, &new_text);
+                let analysis = self.with_overlay(&path, fixed).analyze_document(&path);
+                if analysis.checked.is_none() {
+                    continue;
+                }
+                let is_proved = failures(&analysis) < failures_now;
+                if is_proved || offered.is_none() {
+                    offered = Some(PreconditionFix {
+                        title: format!("Add precondition 'require {condition}'"),
+                        range: span_to_lsp_range(
+                            &file,
+                            Span::new(func.span.file, insertion.start, insertion.end),
+                        ),
+                        new_text,
+                        is_proved,
+                    });
+                }
+                if is_proved {
+                    break;
+                }
+            }
+            fixes.extend(offered);
+        }
+        Some(fixes)
+    }
+
+    fn with_overlay(&self, path: &Path, text: String) -> Self {
+        let mut open_docs = self.open_docs.clone();
+        open_docs.insert(path.to_path_buf(), text);
+        Self {
+            open_docs,
+            ..Self::new()
+        }
     }
 
     fn handle_semantic_tokens(&self, params: &JsonValue) -> JsonValue {
@@ -1302,6 +1536,36 @@ fn index_module_symbols(
         });
     }
 
+    for cap in &m.capabilities {
+        let name = display_ident(&cap.name);
+        let vis = if cap.public { "public " } else { "" };
+        let mut doc = format!("```clarity\n{}capability {} {{\n", vis, name);
+        for meth in &cap.methods {
+            let ps: Vec<String> = meth
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", display_ident(&p.name), format_type_expr(&p.ty)))
+                .collect();
+            let ret = format!(" returns {}", format_type_expr(&meth.return_type));
+            doc.push_str(&format!(
+                "    function {}({}){}\n",
+                display_ident(&meth.name),
+                ps.join(", "),
+                ret
+            ));
+        }
+        doc.push_str("}\n```");
+        out.push(IndexedSymbol {
+            norm_key: normalize_symbol_key(&name),
+            display_name: name.clone(),
+            kind: SymbolKind::Record,
+            detail: format!("{}capability {}", vis, name),
+            hover_doc: doc,
+            uri: uri.to_string(),
+            range: span_tuple(sf, cap.span),
+        });
+    }
+
     for rec in &m.records {
         let name = display_ident(&rec.name);
         let vis = if rec.public { "public " } else { "" };
@@ -1433,6 +1697,472 @@ fn index_module_symbols(
             range: span_tuple(sf, func.span),
         });
     }
+
+    for model in &m.models {
+        let name = display_ident(&model.name);
+        let vis = if model.public { "public " } else { "" };
+        out.push(IndexedSymbol {
+            norm_key: normalize_symbol_key(&name),
+            display_name: name.clone(),
+            kind: SymbolKind::Record,
+            detail: format!("{}model {}", vis, name),
+            hover_doc: format!(
+                "```clarity\n{}model {} ({} state field(s), {} transition(s), {} property(ies))\n```",
+                vis,
+                name,
+                model.state_fields.len(),
+                model.transitions.len(),
+                model.properties.len()
+            ),
+            uri: uri.to_string(),
+            range: span_tuple(sf, model.span),
+        });
+    }
+
+    for test in &m.tests {
+        let label = format!("test \"{}\"", test.name);
+        out.push(IndexedSymbol {
+            norm_key: normalize_symbol_key(&test.name),
+            display_name: label.clone(),
+            kind: SymbolKind::Function,
+            detail: if test.skip {
+                "skipped test".to_string()
+            } else {
+                "unit test".to_string()
+            },
+            hover_doc: format!("```clarity\n{}\n```", label),
+            uri: uri.to_string(),
+            range: span_tuple(sf, test.span),
+        });
+    }
+}
+
+fn program_has_formal_items(program: &CheckedProgram) -> bool {
+    for m in &program.modules {
+        if !m.models.is_empty() || !m.properties.is_empty() {
+            return true;
+        }
+        if m.type_aliases.iter().any(|a| a.refinement.is_some()) {
+            return true;
+        }
+        if m.records.iter().any(|r| !r.invariants.is_empty()) {
+            return true;
+        }
+        for f in &m.functions {
+            if !f.requires.is_empty()
+                || !f.ensures.is_empty()
+                || f.decreases.is_some()
+                || f.budget.is_some()
+            {
+                return true;
+            }
+            if let crate::types::CheckedFunctionBody::Portable(stmts) = &f.body
+                && stmts_contain_prove(stmts)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn stmts_contain_prove(stmts: &[crate::types::CheckedStmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            crate::types::CheckedStmtKind::Prove { .. } => return true,
+            crate::types::CheckedStmtKind::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                if stmts_contain_prove(then_stmts)
+                    || else_stmts.as_deref().is_some_and(stmts_contain_prove)
+                {
+                    return true;
+                }
+            }
+            crate::types::CheckedStmtKind::Provide { body, .. }
+            | crate::types::CheckedStmtKind::While { body, .. }
+            | crate::types::CheckedStmtKind::ForEachList { body, .. }
+            | crate::types::CheckedStmtKind::ForEachMap { body, .. }
+            | crate::types::CheckedStmtKind::ForRange { body, .. } => {
+                if stmts_contain_prove(body) {
+                    return true;
+                }
+            }
+            crate::types::CheckedStmtKind::Match { arms, .. } => {
+                if arms.iter().any(|a| stmts_contain_prove(&a.body)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn run_lsp_formal_checks(
+    program: &CheckedProgram,
+) -> (Vec<Diagnostic>, HashMap<String, String>, Vec<ProofLens>) {
+    if !program_has_formal_items(program) {
+        return (Vec::new(), HashMap::new(), Vec::new());
+    }
+    let report = crate::formal::verify_program(
+        program,
+        &crate::formal::FormalVerifyOptions {
+            solver: crate::formal::smt::SolverMode::Builtin,
+            trials: 50,
+            ..Default::default()
+        },
+    );
+    let mut badges: HashMap<String, String> = HashMap::new();
+    let mut fn_counts: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    for ob in &report.contracts.obligations {
+        let entry = fn_counts
+            .entry(normalize_symbol_key(&ob.function_name))
+            .or_insert((0, 0, 0));
+        match ob.result {
+            crate::formal::smt::ProofResult::Proved => entry.0 += 1,
+            crate::formal::smt::ProofResult::Disproved(_) => entry.1 += 1,
+            crate::formal::smt::ProofResult::Unknown(_) => entry.2 += 1,
+        }
+    }
+    for (key, (proved, disproved, unknown)) in fn_counts {
+        let total = proved + disproved + unknown;
+        let msg = if disproved > 0 {
+            format!(
+                "**Formal verification (dvc4):** {}/{} obligations disproved",
+                disproved, total
+            )
+        } else if unknown > 0 {
+            format!(
+                "**Formal verification (dvc4):** {}/{} proved, {} unknown",
+                proved, total, unknown
+            )
+        } else {
+            format!(
+                "**Formal verification (dvc4):** {}/{} obligations proved",
+                proved, total
+            )
+        };
+        badges.insert(key, msg);
+    }
+    for m in &report.models {
+        let key = normalize_symbol_key(&m.model_name);
+        let msg = match &m.report.verdict {
+            crate::formal::model_engine::ModelVerdict::Proved { stats } => format!(
+                "**Model check (dvc4):** PROVED ({} states, {} transitions, {} SCCs)",
+                stats.states_explored, stats.transitions_explored, stats.scc_count
+            ),
+            crate::formal::model_engine::ModelVerdict::Bounded { stats, reason } => format!(
+                "**Model check (dvc4):** BOUNDED ({} states): {}",
+                stats.states_explored, reason
+            ),
+            crate::formal::model_engine::ModelVerdict::Violated {
+                property, detail, ..
+            } => format!("**Model check (dvc4):** VIOLATED '{}': {}", property, detail),
+        };
+        badges.insert(key, msg);
+    }
+    let lenses = proof_lenses(program, &report);
+    (report.to_diagnostics(), badges, lenses)
+}
+
+struct PreconditionFix {
+    title: String,
+    range: JsonValue,
+    new_text: String,
+    /// The failed proof succeeds with this precondition.
+    is_proved: bool,
+}
+
+/// Adds the outer parentheses that an expression span leaves out, as in `a / (b - 1`.
+fn balance_parens(expression: &str) -> String {
+    let mut open = 0usize;
+    let mut missing_open = 0usize;
+    for c in expression.chars() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => missing_open += 1,
+            ')' => open -= 1,
+            _ => {}
+        }
+    }
+    format!("{}{expression}{}", "(".repeat(missing_open), ")".repeat(open))
+}
+
+/// Source text of the divisor in `expression`, which must be a division or a remainder.
+fn divisor_source(expression: &str) -> Option<String> {
+    let expression = balance_parens(expression);
+    const PREFIX: &str = "function probe() { return ";
+    let probe = format!("{PREFIX}{expression} }}");
+    let (_, _, module) = parse_single_module(Path::new("probe.clarity"), &probe).ok()?;
+    let FunctionBody::Portable(body) = &module.functions.first()?.body else {
+        return None;
+    };
+    let StmtKind::Return(Some(value)) = &body.stmts.first()?.kind else {
+        return None;
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Div | BinaryOp::Mod,
+        left,
+        right,
+    } = &value.kind
+    else {
+        return None;
+    };
+    if matches!(right.kind, ExprKind::IntLit(_)) {
+        return None;
+    }
+    // The operator lies between the operands, so everything after it is the divisor. This keeps
+    // parentheses, which operand spans leave out.
+    let tokens = lexer::lex(FileId(0), &probe).ok()?;
+    let operator = tokens.iter().rfind(|token| {
+        token.span.start >= left.span.end
+            && token.span.end <= right.span.start
+            && !matches!(token.kind, TokenKind::LParen | TokenKind::RParen)
+    })?;
+    let divisor = probe.get(operator.span.end..PREFIX.len() + expression.len())?.trim();
+    Some(divisor.to_string())
+}
+
+/// Reads `name = value` pairs from the counterexample in a proof diagnostic.
+fn counterexample_values(message: &str) -> Vec<(&str, &str)> {
+    let Some((_, rest)) = message.split_once("(counterexample: ") else {
+        return Vec::new();
+    };
+    let Some((values, _)) = rest.rsplit_once(')') else {
+        return Vec::new();
+    };
+    values
+        .split(", ")
+        .filter_map(|pair| pair.split_once(" = "))
+        .collect()
+}
+
+/// Conditions that exclude `name = value`, from the most natural bound to the narrowest one.
+fn preconditions_against(name: &str, value: &str) -> Vec<String> {
+    let name = match name.strip_prefix("len(").and_then(|n| n.strip_suffix(')')) {
+        Some(items) => format!("size of {items}"),
+        None => name.to_string(),
+    };
+    match value {
+        "true" => return vec![format!("not {name}")],
+        "false" => return vec![name],
+        _ => {}
+    }
+    let Ok(number) = value.parse::<i64>() else {
+        return Vec::new();
+    };
+    let mut conditions = Vec::new();
+    if number < 0 {
+        conditions.push(format!("{name} >= 0"));
+    }
+    if number <= 0 {
+        conditions.push(format!("{name} > 0"));
+    } else {
+        conditions.push(format!("{name} < {number}"));
+    }
+    conditions.push(format!("{name} != {number}"));
+    conditions
+}
+
+/// Where a contract clause goes in a function: the gap after its signature.
+struct ContractInsertion {
+    start: usize,
+    end: usize,
+    indent: String,
+    gap: String,
+}
+
+impl ContractInsertion {
+    fn text_for(&self, condition: &str) -> String {
+        let Self { indent, gap, .. } = self;
+        format!("\n{indent}    require {condition}{gap}")
+    }
+}
+
+/// Finds the gap between the signature of `func` and its first contract clause or body.
+fn contract_insertion(text: &str, func: &FunctionDecl) -> Option<ContractInsertion> {
+    let tokens = lexer::lex(func.span.file, text).ok()?;
+    let mut depth = 0usize;
+    let mut in_uses = false;
+    let mut previous_end = None;
+    for token in tokens.iter().filter(|t| t.span.start >= func.span.start) {
+        if depth == 0 {
+            let ends_signature = match &token.kind {
+                TokenKind::FatArrow => true,
+                TokenKind::LBrace => !in_uses,
+                TokenKind::Ident(word) => {
+                    matches!(word.as_str(), "require" | "ensure" | "decreases" | "budget")
+                }
+                _ => false,
+            };
+            if ends_signature {
+                let start = previous_end?;
+                let end = token.span.start;
+                let line_start = text[..func.span.start].rfind('\n').map_or(0, |i| i + 1);
+                let indent: String = text[line_start..]
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let gap = match &text[start..end] {
+                    blank if blank.trim().is_empty() && !blank.contains('\n') => {
+                        format!("\n{indent}")
+                    }
+                    existing => existing.to_string(),
+                };
+                return Some(ContractInsertion {
+                    start,
+                    end,
+                    indent,
+                    gap,
+                });
+            }
+        }
+        match &token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    in_uses = false;
+                }
+            }
+            TokenKind::Ident(word) if depth == 0 && word == "uses" => in_uses = true,
+            _ => {}
+        }
+        previous_end = Some(token.span.end);
+    }
+    None
+}
+
+/// A proof status shown above a declaration.
+struct ProofLens {
+    span: Span,
+    title: String,
+}
+
+fn proof_lenses(program: &CheckedProgram, report: &FormalVerifyReport) -> Vec<ProofLens> {
+    let mut lenses = Vec::new();
+    for module in &program.modules {
+        for func in &module.functions {
+            if let Some(title) = function_lens_title(module, func, report) {
+                lenses.push(ProofLens {
+                    span: func.span,
+                    title,
+                });
+            }
+        }
+    }
+    lenses.extend(report.models.iter().map(|model| ProofLens {
+        span: model.span,
+        title: match &model.report.verdict {
+            ModelVerdict::Proved { stats } => {
+                format!("✓ Model proved ({})", counted(stats.states_explored, "state"))
+            }
+            ModelVerdict::Bounded { stats, .. } => format!(
+                "? Model not proved (stopped after {})",
+                counted(stats.states_explored, "state")
+            ),
+            ModelVerdict::Violated { property, .. } => format!("✗ Model violated ({property})"),
+        },
+    }));
+    lenses
+}
+
+/// Returns `None` for a function that has nothing to prove.
+fn function_lens_title(
+    module: &CheckedModule,
+    func: &CheckedFunction,
+    report: &FormalVerifyReport,
+) -> Option<String> {
+    let mut contracts_proved = 0;
+    let mut terminates = false;
+    let mut counterexamples = 0;
+    let mut unknown = 0;
+    let obligations = report
+        .contracts
+        .obligations
+        .iter()
+        .filter(|o| o.module_name == module.name && o.function_name == func.name);
+    for obligation in obligations {
+        match (&obligation.result, obligation.kind) {
+            (ProofResult::Disproved(_), _) => counterexamples += 1,
+            (ProofResult::Unknown(_), _) => unknown += 1,
+            (ProofResult::Proved, ObligationKind::Termination) => terminates = true,
+            (ProofResult::Proved, _) => contracts_proved += 1,
+        }
+    }
+
+    let mut bounds = Vec::new();
+    let mut exceeded = 0;
+    if let Some(budget) = &func.budget {
+        // Budgets are matched by the span of their clause, because two modules can declare
+        // functions with the same name.
+        let outcomes: Vec<_> = report
+            .budgets
+            .iter()
+            .filter(|(outcome, span)| *span == budget.span && outcome.function_name == func.name)
+            .collect();
+        let declared = [budget.max_allocs, budget.max_steps, budget.max_stack]
+            .into_iter()
+            .flatten()
+            .count();
+        unknown += declared.saturating_sub(outcomes.len());
+        for (outcome, _) in outcomes {
+            match &outcome.verdict {
+                BudgetVerdict::Exceeded { .. } => exceeded += 1,
+                BudgetVerdict::Proved { actual_bound, .. } => {
+                    bounds.push(match (outcome.resource.as_str(), *actual_bound) {
+                        ("max_allocs", 0) => "0 allocs".to_string(),
+                        ("max_allocs", n) => format!("≤ {n} allocs"),
+                        ("max_steps", n) => format!("≤ {n} steps"),
+                        ("max_stack", 1) => "O(1) stack".to_string(),
+                        ("max_stack", n) => format!("stack depth ≤ {n}"),
+                        (resource, n) => format!("{resource} ≤ {n}"),
+                    });
+                }
+            }
+        }
+    }
+
+    if counterexamples + exceeded > 0 {
+        let mut reasons = Vec::new();
+        if counterexamples > 0 {
+            reasons.push(counted(counterexamples, "counterexample"));
+        }
+        if exceeded > 0 {
+            reasons.push(format!("{} exceeded", counted(exceeded, "budget")));
+        }
+        return Some(format!("✗ Verification failed ({})", reasons.join(", ")));
+    }
+
+    let mut proved = Vec::new();
+    if contracts_proved > 0 {
+        proved.push(counted(contracts_proved, "contract"));
+    }
+    if terminates {
+        proved.push("terminates".to_string());
+    }
+    proved.extend(bounds);
+    if unknown > 0 {
+        proved.push(format!("{unknown} undecided"));
+        return Some(format!("? Not fully proved ({})", proved.join(", ")));
+    }
+    if proved.is_empty() {
+        return (!func.requires.is_empty()).then(|| {
+            format!(
+                "{}, proved at each call",
+                counted(func.requires.len(), "precondition")
+            )
+        });
+    }
+    Some(format!("✓ Proved ({})", proved.join(", ")))
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
 }
 
 fn find_symbol_at_cursor<'a>(
@@ -1574,6 +2304,9 @@ fn find_checked_local_type(stmts: &[crate::types::CheckedStmt], name: &str) -> O
                     return Some(inner.to_string());
                 }
             }
+            CheckedStmtKind::Race { name: n, ty, .. } if n == name => {
+                return Some(ty.to_string());
+            }
             CheckedStmtKind::Let { name: n, ty, .. }
             | CheckedStmtKind::LetMatch { name: n, ty, .. }
             | CheckedStmtKind::LetOrReturn { name: n, ty, .. }
@@ -1657,6 +2390,11 @@ fn collect_stmt_locals(stmt: &Stmt, out: &mut Vec<(String, bool, Option<String>)
         StmtKind::Together(tasks) => {
             out.extend(tasks.iter().map(|(name, _)| (name.clone(), false, None)))
         }
+        StmtKind::Race {
+            name, mutable, ty, ..
+        } => {
+            out.push((name.clone(), *mutable, ty.as_ref().map(format_type_expr)));
+        }
         StmtKind::Let {
             name, mutable, ty, ..
         }
@@ -1712,7 +2450,12 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "like" => Some("**`text like \"/api/{Version}/{Whole}\"`** — Template literal type. Emits a native template literal type in TypeScript and `string`/`String` in Go/Rust."),
         "variable" | "mutable" => Some("**`variable name = expr`** — Declares a mutable local variable. Update explicitly with `set`, `add`, `subtract`, `increase`, `decrease`, `append`, or `remove`."),
         "emit" => Some("**`emit <value>`** — Yield the next value from a `stream to` lazy async generator."),
-        "print" => Some("**`print(value)`** — Built-in output function across TypeScript, Go, and Rust."),
+        "print" => Some("**`print(value)`**: Built-in output function across Clarity, TypeScript, Go, Rust, and native binaries."),
+        "derives" | "deriving" => Some("**`derives Eq, Show, Json, SqlRow, Cli`** (records) / **`derives HttpApi`** (capabilities): Synthesizes pure, multi-target helper functions at parse time with zero runtime reflection."),
+        "race" => Some("**`race { branchA: exprA, branchB: exprB }`**: Structured concurrency race returning the winning branch result (deterministic virtual-clock winner when `clarity:async` deterministic mode is active)."),
+        "capability" => Some("**`capability Name [derives HttpApi] { ... }`**: Declares a typed algebraic effect interface handled via `provide` or `handle`."),
+        "linear" => Some("**`linear record` / `linear choice`**: Affine/linear single-use resource type checked statically (`E317`) to prevent double-use or use-after-move."),
+        "pure" => Some("**`pure function`**: Side-effect-free function verified statically by `dvc4` SMT contracts (`require`/`ensure`/`decreases`/`budget`)."),
         _ => None,
     }
 }
@@ -2006,4 +2749,268 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URI: &str = "file:///clarity-lsp-unit/doc.clarity";
+
+    fn open(source: &str) -> LspServer {
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri_to_canonical_path(URI).unwrap(), source.to_string());
+        server
+    }
+
+    fn params(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+        let mut all = vec![(
+            "textDocument",
+            JsonValue::obj(vec![("uri", JsonValue::str(URI))]),
+        )];
+        all.extend(entries);
+        JsonValue::obj(all)
+    }
+
+    /// Lens titles by zero-based line.
+    fn lenses(source: &str) -> Vec<(i64, String)> {
+        let result = open(source).handle_code_lens(&params(vec![]));
+        let lenses = result.as_array().unwrap().iter().map(|lens| {
+            let start = lens.get("range").unwrap().get("start").unwrap();
+            let command = lens.get("command").unwrap();
+            (
+                start.get("line").unwrap().as_i64().unwrap(),
+                command.get("title").unwrap().as_str().unwrap().to_string(),
+            )
+        });
+        lenses.collect()
+    }
+
+    /// Diagnostics as the server publishes them to the client.
+    fn published(server: &mut LspServer) -> Vec<JsonValue> {
+        let path = uri_to_canonical_path(URI).unwrap();
+        let mut wire = Vec::new();
+        server.publish_diagnostics_for(URI, &path, &mut wire).unwrap();
+        let message = read_lsp_message(&mut wire.as_slice()).unwrap().unwrap();
+        let diagnostics = message.get("params").unwrap().get("diagnostics").unwrap();
+        diagnostics.as_array().unwrap().to_vec()
+    }
+
+    fn with_code(diagnostics: &[JsonValue], code: &str) -> Vec<JsonValue> {
+        diagnostics
+            .iter()
+            .filter(|d| d.get("code").and_then(JsonValue::as_str) == Some(code))
+            .cloned()
+            .collect()
+    }
+
+    /// Applies each offered fix for `code`. Returns `(title, preferred, fixed source)`.
+    fn fixes(source: &str, code: &str) -> Vec<(String, bool, String)> {
+        let mut server = open(source);
+        let diagnostics = with_code(&published(&mut server), code);
+        assert!(!diagnostics.is_empty(), "no {code} diagnostic");
+        let context = JsonValue::obj(vec![("diagnostics", JsonValue::Array(diagnostics))]);
+        let actions = server.handle_code_action(&params(vec![("context", context)]));
+        let file = SourceFile::new(PathBuf::from("doc"), source.to_string());
+        let offset = |position: &JsonValue| {
+            file.byte_offset_at_lsp(
+                position.get("line").unwrap().as_u32().unwrap(),
+                position.get("character").unwrap().as_u32().unwrap(),
+            )
+        };
+        let applied = actions.as_array().unwrap().iter().map(|action| {
+            assert_eq!(action.get("kind").unwrap().as_str(), Some("quickfix"));
+            let changes = action.get("edit").unwrap().get("changes").unwrap();
+            let edit = &changes.get(URI).unwrap().as_array().unwrap()[0];
+            let range = edit.get("range").unwrap();
+            let mut fixed = source.to_string();
+            fixed.replace_range(
+                offset(range.get("start").unwrap())..offset(range.get("end").unwrap()),
+                edit.get("newText").unwrap().as_str().unwrap(),
+            );
+            (
+                action.get("title").unwrap().as_str().unwrap().to_string(),
+                action.get("isPreferred") == Some(&JsonValue::Bool(true)),
+                fixed,
+            )
+        });
+        applied.collect()
+    }
+
+    #[test]
+    fn initialize_advertises_code_lenses() {
+        let result = LspServer::new().handle_initialize();
+        let provider = result.get("capabilities").unwrap().get("codeLensProvider");
+        assert_eq!(
+            provider.unwrap().get("resolveProvider"),
+            Some(&JsonValue::Bool(false))
+        );
+    }
+
+    #[test]
+    fn lenses_show_proved_contracts_termination_and_budgets() {
+        let source = r#"pure function countdown(n: Integer) returns Integer
+    require n >= 0
+    ensure result == 0
+    decreases n
+    budget { max allocs: 0 max stack: 1 }
+{
+    if n <= 0 {
+        return 0
+    }
+    return countdown(n - 1)
+}
+pure function plain(n: Integer) returns Integer {
+    return n
+}
+function main() {
+    print("{plain(1)}")
+}
+"#;
+        let lenses = lenses(source);
+        assert_eq!(lenses.len(), 1, "{lenses:?}");
+        let (line, title) = &lenses[0];
+        assert_eq!(*line, 0);
+        assert!(title.starts_with("✓ Proved ("), "{title}");
+        assert!(title.ends_with("terminates, 0 allocs, O(1) stack)"), "{title}");
+    }
+
+    #[test]
+    fn lenses_show_failures_and_model_verdicts() {
+        let source = r#"pure function wrong(n: Integer) returns Integer
+    ensure result > n
+{
+    return n
+}
+pure function pair(n: Integer) returns List of Integer
+    budget { max allocs: 0 }
+{
+    return [n, n]
+}
+model Light {
+    state { on: Boolean = false }
+    always "valid": on or not on
+    transition flip { set on to not on }
+}
+model Broken {
+    state { on: Boolean = false }
+    always "stays off": not on
+    transition flip { set on to not on }
+}
+function main() {
+    print("{wrong(1)} {size of pair(1)}")
+}
+"#;
+        let expected = [
+            (0, "✗ Verification failed (1 counterexample)"),
+            (5, "✗ Verification failed (1 budget exceeded)"),
+            (10, "✓ Model proved (2 states)"),
+            (15, "✗ Model violated (stays off)"),
+        ];
+        assert_eq!(lenses(source), expected.map(|(line, t)| (line, t.to_string())));
+    }
+
+    #[test]
+    fn division_fix_adds_a_precondition_that_proves_the_divisor() {
+        let source = r#"pure function ratio(a: Integer, b: Integer) returns Integer
+    ensure result == result
+{
+    return a / (b - 1)
+}
+function main() {
+    print("ok")
+}
+"#;
+        let fixes = fixes(source, "E605");
+        assert_eq!(fixes.len(), 1);
+        let (title, preferred, fixed) = &fixes[0];
+        assert_eq!(title, "Add precondition 'require (b - 1) != 0'");
+        assert!(preferred);
+        assert!(
+            fixed.starts_with(
+                "pure function ratio(a: Integer, b: Integer) returns Integer\n    require (b - 1) != 0\n    ensure result == result\n{\n"
+            ),
+            "{fixed}"
+        );
+        assert!(published(&mut open(fixed)).is_empty());
+    }
+
+    #[test]
+    fn contract_fix_adds_a_precondition_from_the_counterexample() {
+        let source = r#"capability Audit {
+    function note(text: Text) returns Text
+}
+pure function keep(n: Integer) returns Integer
+    ensure result == n
+{
+    return n
+}
+function store(n: Integer) returns Integer uses { Audit } {
+    prove n >= 0
+    return n
+}
+function main() {
+    print("ok")
+}
+"#;
+        let fixes = fixes(source, "E604");
+        assert_eq!(fixes.len(), 1);
+        let (title, preferred, fixed) = &fixes[0];
+        assert_eq!(title, "Add precondition 'require n >= 0'");
+        assert!(preferred);
+        assert!(
+            fixed.contains("uses { Audit }\n    require n >= 0\n{\n    prove n >= 0"),
+            "{fixed}"
+        );
+        assert!(published(&mut open(fixed)).is_empty());
+    }
+
+    #[test]
+    fn no_fix_is_offered_when_the_precondition_cannot_be_written() {
+        // A precondition cannot name the local `d`.
+        let source = r#"pure function ratio(a: Integer, b: Integer) returns Integer
+    ensure result == result
+{
+    let d = b - 1
+    return a / d
+}
+function main() {
+    print("ok")
+}
+"#;
+        assert_eq!(fixes(source, "E605"), []);
+    }
+
+    #[test]
+    fn divisor_source_keeps_parentheses_and_skips_constants() {
+        for (expression, divisor) in [
+            ("a / b", Some("b")),
+            ("a / (b - 1", Some("(b - 1)")),
+            ("a + c) / b", Some("b")),
+            ("a % size of xs", Some("size of xs")),
+            ("a / d", Some("d")),
+            ("a / 0", None),
+            ("a * b", None),
+        ] {
+            assert_eq!(divisor_source(expression).as_deref(), divisor, "{expression}");
+        }
+    }
+
+    #[test]
+    fn counterexample_conditions_exclude_the_value() {
+        let message = "Failed (counterexample: len(xs) = 0, n = -5, ok = true)\nHint: none";
+        assert_eq!(
+            counterexample_values(message),
+            [("len(xs)", "0"), ("n", "-5"), ("ok", "true")]
+        );
+        assert_eq!(
+            preconditions_against("len(xs)", "0"),
+            ["size of xs > 0", "size of xs != 0"]
+        );
+        assert_eq!(preconditions_against("n", "-5"), ["n >= 0", "n > 0", "n != -5"]);
+        assert_eq!(preconditions_against("n", "7"), ["n < 7", "n != 7"]);
+        assert_eq!(preconditions_against("ok", "true"), ["not ok"]);
+    }
 }

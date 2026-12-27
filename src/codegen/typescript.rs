@@ -37,6 +37,8 @@ pub fn generate_in_place_modules(
             module,
             is_entry,
             mode: TsEmitMode::InPlace { auto_run_main },
+            in_test: false,
+            in_async: false,
             tmp_counter: 0,
             out: String::new(),
             line_spans: BTreeMap::new(),
@@ -97,16 +99,19 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
 
     for (idx, module) in program.modules.iter().enumerate() {
         let is_entry = idx == program.entry_module_index;
-        let filename = if is_entry && program.has_main() {
-            "src/main.ts".to_string()
+        let module_stem = if is_entry && program.has_main() {
+            "main".to_string()
         } else {
-            format!("src/{}.ts", module.name)
+            module.name.clone()
         };
+        let filename = format!("src/{}.ts", module_stem);
         let mut emitter = TsModuleEmitter {
             program,
             module,
             is_entry,
             mode: TsEmitMode::ProjectBuild,
+            in_test: false,
+            in_async: false,
             tmp_counter: 0,
             out: String::new(),
             line_spans: BTreeMap::new(),
@@ -117,6 +122,26 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             content: emitter.out,
             line_spans: emitter.line_spans,
         });
+
+        if !module.tests.is_empty() {
+            let mut test_emitter = TsModuleEmitter {
+                program,
+                module,
+                is_entry,
+                mode: TsEmitMode::ProjectBuild,
+                in_test: true,
+                in_async: false,
+                tmp_counter: 0,
+                out: String::new(),
+                line_spans: BTreeMap::new(),
+            };
+            test_emitter.emit_test_module(&module_stem);
+            files.push(GeneratedFile {
+                relative_path: PathBuf::from(format!("src/{}.test.ts", module_stem)),
+                content: test_emitter.out,
+                line_spans: test_emitter.line_spans,
+            });
+        }
     }
 
     GeneratedProject {
@@ -163,8 +188,12 @@ fn emit_package_json(program: &CheckedProgram) -> String {
     ));
     out.push_str("  \"private\": true,\n");
     out.push_str("  \"type\": \"module\",\n");
+    let has_tests = program.modules.iter().any(|m| !m.tests.is_empty());
     out.push_str("  \"scripts\": {\n");
     out.push_str("    \"build\": \"tsc\",\n");
+    if has_tests {
+        out.push_str("    \"test\": \"tsc && node --test dist/*.test.js\",\n");
+    }
     if program.has_main() {
         out.push_str("    \"start\": \"node dist/main.js\"\n");
     } else {
@@ -532,6 +561,8 @@ struct TsModuleEmitter<'a> {
     module: &'a CheckedModule,
     is_entry: bool,
     mode: TsEmitMode,
+    in_test: bool,
+    in_async: bool,
     tmp_counter: usize,
     out: String,
     line_spans: BTreeMap<usize, Span>,
@@ -638,8 +669,12 @@ impl<'a> TsModuleEmitter<'a> {
         let mut already_imported: BTreeSet<(usize, String)> = BTreeSet::new();
         for imp in &self.module.local_imports {
             if imp.kind != ImportedSymbolKind::TypeAlias {
-                let is_type =
-                    matches!(imp.kind, ImportedSymbolKind::Record | ImportedSymbolKind::Choice);
+                let is_type = matches!(
+                    imp.kind,
+                    ImportedSymbolKind::Record
+                        | ImportedSymbolKind::Choice
+                        | ImportedSymbolKind::Capability
+                );
                 already_imported.insert((imp.source_module_id, imp.symbol_name.clone()));
                 by_src.entry(imp.source_module_id).or_default().push((
                     imp.symbol_name.clone(),
@@ -684,13 +719,28 @@ impl<'a> TsModuleEmitter<'a> {
             }
         }
 
+        let export_for_tests =
+            !self.module.tests.is_empty() && matches!(self.mode, TsEmitMode::ProjectBuild);
+        if export_for_tests && self.is_entry && self.program.has_main() {
+            self.out.push_str(
+                "import { pathToFileURL as __clarityPathToFileUrl } from \"node:url\";\n",
+            );
+            self.out.push_str(
+                "import { resolve as __clarityResolvePath } from \"node:path\";\n",
+            );
+        }
+
         // External TypeScript package imports.
         self.emit_external_imports_and_wrappers();
 
         // Type aliases (including generic aliases & template literal types)
         for alias in &self.module.type_aliases {
             self.out.push('\n');
-            let kw = if alias.public { "export type" } else { "type" };
+            let kw = if alias.public || export_for_tests {
+                "export type"
+            } else {
+                "type"
+            };
             let tparams = format_ts_type_params(&alias.type_params);
             self.out.push_str(&format!(
                 "{} {}{} = {};\n",
@@ -704,7 +754,11 @@ impl<'a> TsModuleEmitter<'a> {
         // Records
         for rec in &self.module.records {
             self.out.push('\n');
-            let kw = if rec.public { "export interface" } else { "interface" };
+            let kw = if rec.public || export_for_tests {
+                "export interface"
+            } else {
+                "interface"
+            };
             let tparams = format_ts_type_params(&rec.type_params);
             self.out.push_str(&format!(
                 "{} {}{} {{\n",
@@ -725,7 +779,11 @@ impl<'a> TsModuleEmitter<'a> {
         // Choices (discriminated unions)
         for ch in &self.module.choices {
             self.out.push('\n');
-            let kw = if ch.public { "export type" } else { "type" };
+            let kw = if ch.public || export_for_tests {
+                "export type"
+            } else {
+                "type"
+            };
             let tparams = format_ts_type_params(&ch.type_params);
             self.out.push_str(&format!(
                 "{} {}{} =\n",
@@ -757,7 +815,11 @@ impl<'a> TsModuleEmitter<'a> {
                 self.out.push_str(&format!("{}\n", d));
             }
             self.mark_span(cls.span);
-            let kw = if cls.public { "export class" } else { "class" };
+            let kw = if cls.public || export_for_tests {
+                "export class"
+            } else {
+                "class"
+            };
             let tparams = format_ts_type_params(&cls.type_params);
             self.out
                 .push_str(&format!("{} {}{} {{\n", kw, ts_ident(&cls.name), tparams));
@@ -854,19 +916,170 @@ impl<'a> TsModuleEmitter<'a> {
             self.out.push_str("}\n");
         }
 
+        // Declarative verified state-machine models
+        for model in &self.module.models {
+            self.out.push('\n');
+            self.mark_span(model.span);
+            let kw = if model.public || export_for_tests {
+                "export "
+            } else {
+                ""
+            };
+            let mname = crate::codegen::to_pascal_case(&model.name);
+            let state_ty = format!("{}State", mname);
+            let action_ty = format!("{}Action", mname);
+            self.out.push_str(&format!("{}interface {} {{\n", kw, state_ty));
+            for sf in &model.state_fields {
+                self.out.push_str(&format!(
+                    "  {}: {};\n",
+                    ts_ident(&sf.name),
+                    self.ts_type(&sf.ty)
+                ));
+            }
+            self.out.push_str("}\n");
+            let actions = if model.transitions.is_empty() {
+                "never".to_string()
+            } else {
+                model
+                    .transitions
+                    .iter()
+                    .map(|t| format!("{:?}", t.name))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            self.out
+                .push_str(&format!("{}type {} = {};\n", kw, action_ty, actions));
+            self.out.push_str(&format!(
+                "{}function create{}(): {} {{\n",
+                kw, mname, state_ty
+            ));
+            let mut init_pre = Vec::new();
+            let mut fields_str = Vec::new();
+            for sf in &model.state_fields {
+                let expr = self.emit_expr(&sf.initial, &mut init_pre);
+                fields_str.push(format!("{}: {}", ts_ident(&sf.name), expr));
+            }
+            self.emit_prelude(&init_pre, 1);
+            self.out
+                .push_str(&format!("  return {{ {} }};\n}}\n", fields_str.join(", ")));
+            self.out.push_str(&format!(
+                "{}function step{}(state: {}, action: {}): Result<{}, string> {{\n",
+                kw, mname, state_ty, action_ty, state_ty
+            ));
+            for sf in &model.state_fields {
+                let n = ts_ident(&sf.name);
+                self.out
+                    .push_str(&format!("  let {n} = state.{n};\n"));
+            }
+            self.out.push_str("  switch (action) {\n");
+            for tr in &model.transitions {
+                self.out.push_str(&format!("    case {:?}: {{\n", tr.name));
+                if let Some(guard) = &tr.guard {
+                    let mut gpre = Vec::new();
+                    let gexpr = self.emit_expr(guard, &mut gpre);
+                    self.emit_prelude(&gpre, 3);
+                    self.out.push_str(&format!(
+                        "      if (!({})) {{ return err({:?}); }}\n",
+                        gexpr,
+                        format!("Guard failed for transition '{}'", tr.name)
+                    ));
+                }
+                self.emit_stmts(&tr.body, 3);
+                let ret_fields = model
+                    .state_fields
+                    .iter()
+                    .map(|sf| ts_ident(&sf.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.out
+                    .push_str(&format!("      return ok({{ {} }});\n    }}\n", ret_fields));
+            }
+            self.out.push_str("  }\n}\n");
+        }
+
+        // Capabilities (typed runtime effect handler interfaces)
+        let handled_caps = crate::codegen::program_handled_caps(self.program);
+        for cap in &self.module.capabilities {
+            if cap.methods.is_empty() {
+                continue;
+            }
+            self.out.push('\n');
+            self.mark_span(cap.span);
+            let kw = if cap.public || export_for_tests {
+                "export "
+            } else {
+                ""
+            };
+            self.out
+                .push_str(&format!("{}interface {} {{\n", kw, ts_ident(&cap.name)));
+            for m in &cap.methods {
+                let ps = m
+                    .params
+                    .iter()
+                    .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.out.push_str(&format!(
+                    "  {}({}): {};\n",
+                    ts_ident(&m.name),
+                    ps,
+                    self.ts_type(&m.return_type)
+                ));
+            }
+            self.out.push_str("}\n");
+
+            if handled_caps.contains(&cap.name) {
+                self.out.push_str(&format!(
+                    "{}interface {}__EffectHandler<__R> {{\n",
+                    kw,
+                    ts_ident(&cap.name)
+                ));
+                for m in &cap.methods {
+                    let mut ps: Vec<String> = m
+                        .params
+                        .iter()
+                        .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                        .collect();
+                    let resume_arg = if m.return_type == Type::Nothing {
+                        "__resume: () => __R".to_string()
+                    } else {
+                        format!("__resume: (__v: {}) => __R", self.ts_type(&m.return_type))
+                    };
+                    ps.push(resume_arg);
+                    self.out.push_str(&format!(
+                        "  {}({}): __R;\n",
+                        ts_ident(&m.name),
+                        ps.join(", ")
+                    ));
+                }
+                self.out.push_str("}\n");
+            }
+        }
+
         // Functions
         for func in &self.module.functions {
             self.out.push('\n');
             self.mark_span(func.span);
-            let kw = if func.public { "export " } else { "" };
+            let kw = if func.public || export_for_tests {
+                "export "
+            } else {
+                ""
+            };
             let async_kw = if func.is_async { "async " } else { "" };
             let gen_star = if func.is_generator { "*" } else { "" };
-            let params = func
+            let mut param_list: Vec<String> = func
                 .params
                 .iter()
                 .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect();
+            for (cap_name, _) in &func.runtime_caps {
+                param_list.push(format!(
+                    "__cap_{}: {}",
+                    cap_name.to_ascii_lowercase(),
+                    ts_ident(cap_name)
+                ));
+            }
+            let params = param_list.join(", ");
             let ret_ann = if func.is_generator {
                 let item_ty = match &func.return_type {
                     Type::Stream(t) => t.as_ref(),
@@ -897,8 +1110,65 @@ impl<'a> TsModuleEmitter<'a> {
                     map.get(&Target::TypeScript).expect("ts target checked")
                 }
             };
+            let prev_async = self.in_async;
+            self.in_async = func.is_async;
             self.emit_stmts(stmts, 1);
+            self.in_async = prev_async;
             self.out.push_str("}\n");
+
+            if !func.is_async
+                && !func.is_generator
+                && func
+                    .runtime_caps
+                    .iter()
+                    .any(|(c, _)| handled_caps.contains(c))
+            {
+                let mut cps_params: Vec<String> = func
+                    .params
+                    .iter()
+                    .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                    .collect();
+                for (cap_name, _) in &func.runtime_caps {
+                    let cap_ty = if handled_caps.contains(cap_name) {
+                        format!("{}__EffectHandler<__R>", ts_ident(cap_name))
+                    } else {
+                        ts_ident(cap_name)
+                    };
+                    cps_params.push(format!(
+                        "__cap_{}: {}",
+                        cap_name.to_ascii_lowercase(),
+                        cap_ty
+                    ));
+                }
+                let k_param = if func.return_type == Type::Nothing {
+                    "__k: () => __R".to_string()
+                } else {
+                    format!("__k: (__v: {}) => __R", self.ts_type(&func.return_type))
+                };
+                cps_params.push(k_param);
+                let cps_tparams = if func.type_params.is_empty() {
+                    "<__R>".to_string()
+                } else {
+                    let inner: Vec<String> = func.type_params.iter().map(|t| ts_ident(t)).collect();
+                    format!("<{}, __R>", inner.join(", "))
+                };
+                self.out.push_str(&format!(
+                    "\n{}function {}__cps{}({}): __R {{\n",
+                    kw,
+                    ts_ident(&func.name),
+                    cps_tparams,
+                    cps_params.join(", ")
+                ));
+                let body_code = self.emit_cps_stmts_ts(
+                    stmts,
+                    &handled_caps,
+                    "__k",
+                    func.return_type == Type::Nothing,
+                    false,
+                );
+                self.out.push_str(&format!("  {}\n", body_code));
+                self.out.push_str("}\n");
+            }
         }
 
         let should_auto_run_main = match self.mode {
@@ -911,11 +1181,132 @@ impl<'a> TsModuleEmitter<'a> {
                 .functions
                 .iter()
                 .any(|f| f.name == "main" && f.is_async);
-            if main_is_async {
+            if export_for_tests {
+                let call = if main_is_async { "void main();" } else { "main();" };
+                self.out.push_str(&format!(
+                    "\nif (process.argv[1] && import.meta.url === __clarityPathToFileUrl(__clarityResolvePath(process.argv[1])).href) {{\n  {call}\n}}\n"
+                ));
+            } else if main_is_async {
                 self.out.push_str("\nvoid main();\n");
             } else {
                 self.out.push_str("\nmain();\n");
             }
+        }
+    }
+
+    fn emit_test_module(&mut self, module_stem: &str) {
+        self.out
+            .push_str("import { test as __clarityTest } from \"node:test\";\n");
+        self.out.push_str(
+            "import {\n  ok,\n  err,\n  Result,\n  fromThrowable,\n  type ClarityOption,\n  claritySome,\n  clarityNone,\n  clarityOptionMap,\n  clarityOptionAndThen,\n  clarityOptionUnwrapOr,\n  clarityOptionOkOr,\n  clarityIntDiv,\n  claritySafeDivide,\n  clarityParseWhole,\n  clarityParseDecimal,\n  clarityItemAt,\n  clarityValueAt,\n  clarityTextLength,\n  clarityContainsList,\n  clarityKeysOf,\n  clarityCloneList,\n  clarityCloneMap,\n  clarityEquals,\n  clarityFormatError,\n  clarityResolveDefault,\n} from \"./_clarity_runtime.js\";\n",
+        );
+
+        let mut by_src: BTreeMap<usize, Vec<(String, String, bool)>> = BTreeMap::new();
+        let mut already_imported: BTreeSet<(usize, String)> = BTreeSet::new();
+        for imp in &self.module.local_imports {
+            if imp.kind != ImportedSymbolKind::TypeAlias {
+                let is_type = matches!(
+                    imp.kind,
+                    ImportedSymbolKind::Record
+                        | ImportedSymbolKind::Choice
+                        | ImportedSymbolKind::Capability
+                );
+                already_imported.insert((imp.source_module_id, imp.symbol_name.clone()));
+                by_src.entry(imp.source_module_id).or_default().push((
+                    imp.symbol_name.clone(),
+                    imp.local_name.clone(),
+                    is_type,
+                ));
+            }
+        }
+        let mut transitive_types: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        collect_module_external_local_types(self.module, &mut transitive_types);
+        for (src_id, names) in transitive_types {
+            for name in names {
+                if !already_imported.contains(&(src_id, name.clone())) {
+                    already_imported.insert((src_id, name.clone()));
+                    by_src
+                        .entry(src_id)
+                        .or_default()
+                        .push((name.clone(), name, true));
+                }
+            }
+        }
+        for (src_id, imps) in by_src {
+            let src_mod = &self.program.modules[src_id];
+            let mut specifiers = Vec::new();
+            for (sym_raw, local_raw, is_type) in imps {
+                let sym = ts_ident(&sym_raw);
+                let local = ts_ident(&local_raw);
+                let prefix = if is_type { "type " } else { "" };
+                if sym == local {
+                    specifiers.push(format!("{}{}", prefix, sym));
+                } else {
+                    specifiers.push(format!("{}{} as {}", prefix, sym, local));
+                }
+            }
+            if !specifiers.is_empty() {
+                let mod_spec = self.resolve_clarity_module_specifier(src_mod);
+                self.out.push_str(&format!(
+                    "import {{ {} }} from {};\n",
+                    specifiers.join(", "),
+                    escape_string_literal(&mod_spec)
+                ));
+            }
+        }
+
+        // Import all symbols declared in the tested module itself.
+        let mut self_specs = Vec::new();
+        for alias in &self.module.type_aliases {
+            self_specs.push(format!("type {}", ts_ident(&alias.name)));
+        }
+        for rec in &self.module.records {
+            self_specs.push(format!("type {}", ts_ident(&rec.name)));
+        }
+        for ch in &self.module.choices {
+            self_specs.push(format!("type {}", ts_ident(&ch.name)));
+        }
+        for cls in &self.module.classes {
+            self_specs.push(ts_ident(&cls.name));
+        }
+        for model in &self.module.models {
+            let mname = crate::codegen::to_pascal_case(&model.name);
+            self_specs.push(format!("type {}State", mname));
+            self_specs.push(format!("type {}Action", mname));
+            self_specs.push(format!("create{}", mname));
+            self_specs.push(format!("step{}", mname));
+        }
+        for cap in &self.module.capabilities {
+            if !cap.methods.is_empty() {
+                self_specs.push(format!("type {}", ts_ident(&cap.name)));
+            }
+        }
+        for func in &self.module.functions {
+            self_specs.push(ts_ident(&func.name));
+        }
+        if !self_specs.is_empty() {
+            self.out.push_str(&format!(
+                "import {{ {} }} from {};\n",
+                self_specs.join(", "),
+                escape_string_literal(&format!("./{}.js", module_stem))
+            ));
+        }
+
+        self.emit_external_imports_and_wrappers();
+
+        for test in &self.module.tests {
+            self.out.push('\n');
+            self.mark_span(test.span);
+            let name_lit = escape_string_literal(&test.name);
+            if test.skip {
+                self.out
+                    .push_str(&format!("__clarityTest({name_lit}, {{ skip: true }}, () => {{\n"));
+            } else {
+                self.out
+                    .push_str(&format!("__clarityTest({name_lit}, () => {{\n"));
+            }
+            self.emit_stmts(&test.body, 1);
+            self.out.push_str("});\n");
         }
     }
 
@@ -1278,6 +1669,15 @@ impl<'a> TsModuleEmitter<'a> {
             values.push(tmp);
         }
         let function = ts_ident(self.resolve_local_fn_name(*module_id, name));
+        if let Some(target_fn) = self.program.modules[*module_id]
+            .functions
+            .iter()
+            .find(|f| f.name == *name)
+        {
+            for (cap_name, _) in &target_fn.runtime_caps {
+                values.push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+            }
+        }
         format!("{function}({})", values.join(", "))
     }
 
@@ -1326,19 +1726,23 @@ impl<'a> TsModuleEmitter<'a> {
                 let mut val = self.emit_expr(value, &mut prelude);
                 val = self.clone_if_collection(val, ty);
                 self.emit_prelude(&prelude, indent);
-                let kw = if *mutable { "let" } else { "const" };
-                if matches!(ty, Type::Host { .. }) {
-                    self.out
-                        .push_str(&format!("{}{} {} = {};\n", pad, kw, ts_ident(name), val));
+                if name == "_" {
+                    self.out.push_str(&format!("{}void ({});\n", pad, val));
                 } else {
-                    self.out.push_str(&format!(
-                        "{}{} {}: {} = {};\n",
-                        pad,
-                        kw,
-                        ts_ident(name),
-                        self.ts_type(ty),
-                        val
-                    ));
+                    let kw = if *mutable { "let" } else { "const" };
+                    if matches!(ty, Type::Host { .. }) {
+                        self.out
+                            .push_str(&format!("{}{} {} = {};\n", pad, kw, ts_ident(name), val));
+                    } else {
+                        self.out.push_str(&format!(
+                            "{}{} {}: {} = {};\n",
+                            pad,
+                            kw,
+                            ts_ident(name),
+                            self.ts_type(ty),
+                            val
+                        ));
+                    }
                 }
             }
             CheckedStmtKind::LetMatch {
@@ -1421,18 +1825,32 @@ impl<'a> TsModuleEmitter<'a> {
                     .push_str(&format!("{}{}.push({});\n", pad, ts_ident(target), val));
             }
             CheckedStmtKind::Put {
-                value, key, target, ..
+                value,
+                key,
+                target,
+                is_list,
+                ..
             } => {
                 let k = self.emit_expr(key, &mut prelude);
                 let v = self.emit_expr(value, &mut prelude);
                 self.emit_prelude(&prelude, indent);
-                self.out.push_str(&format!(
-                    "{}{}.set({}, {});\n",
-                    pad,
-                    ts_ident(target),
-                    k,
-                    v
-                ));
+                if *is_list {
+                    self.out.push_str(&format!(
+                        "{}{}[{}] = {};\n",
+                        pad,
+                        ts_ident(target),
+                        k,
+                        v
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}{}.set({}, {});\n",
+                        pad,
+                        ts_ident(target),
+                        k,
+                        v
+                    ));
+                }
             }
             CheckedStmtKind::Remove { key, target, .. } => {
                 let k = self.emit_expr(key, &mut prelude);
@@ -1503,6 +1921,7 @@ impl<'a> TsModuleEmitter<'a> {
                 end,
                 inclusive,
                 body,
+                ..
             } => {
                 let s = self.emit_expr(start, &mut prelude);
                 let e = self.emit_expr(end, &mut prelude);
@@ -1533,7 +1952,9 @@ impl<'a> TsModuleEmitter<'a> {
                 self.emit_stmts(body, indent + 1);
                 self.out.push_str(&format!("{}}}\n", pad));
             }
-            CheckedStmtKind::While { condition, body } => {
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
                 let cond = self.emit_expr(condition, &mut prelude);
                 self.emit_prelude(&prelude, indent);
                 self.out.push_str(&format!("{}while ({}) {{\n", pad, cond));
@@ -1612,6 +2033,52 @@ impl<'a> TsModuleEmitter<'a> {
                 self.out.push_str(&format!("{}continue;\n", pad));
             }
             CheckedStmtKind::Always(_) => unreachable!("handled by emit_stmts"),
+            CheckedStmtKind::Prove(e) => {
+                if self.in_test {
+                    let cond = self.emit_expr(e, &mut prelude);
+                    self.emit_prelude(&prelude, indent);
+                    self.out.push_str(&format!(
+                        "{}if (!({})) {{ throw new Error(\"prove assertion failed\"); }}\n",
+                        pad, cond
+                    ));
+                }
+            }
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                self.out.push_str(&format!("{}{{\n", pad));
+                let inner_pad = "  ".repeat(indent + 1);
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    self.out.push_str(&format!(
+                        "{}const __cap_{}: {} = {{\n",
+                        inner_pad,
+                        binding.capability.to_ascii_lowercase(),
+                        ts_ident(&binding.capability)
+                    ));
+                    let method_pad = "  ".repeat(indent + 2);
+                    for h in &binding.handlers {
+                        let ps = h
+                            .params
+                            .iter()
+                            .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.out.push_str(&format!(
+                            "{}{}({}): {} {{\n",
+                            method_pad,
+                            ts_ident(&h.name),
+                            ps,
+                            self.ts_type(&h.return_type)
+                        ));
+                        self.emit_stmts(&h.body, indent + 3);
+                        self.out.push_str(&format!("{}}},\n", method_pad));
+                    }
+                    self.out.push_str(&format!("{}}};\n", inner_pad));
+                }
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
             CheckedStmtKind::Together(tasks) => {
                 let calls = tasks
                     .iter()
@@ -1638,7 +2105,50 @@ impl<'a> TsModuleEmitter<'a> {
                 self.out
                     .push_str(&format!("{pad}const [{names}] = [{values}] as const;\n"));
             }
-            CheckedStmtKind::Discard(e) => {
+            CheckedStmtKind::Race {
+                name,
+                mutable,
+                ty,
+                branches,
+            } => {
+                let kw = if *mutable { "let" } else { "const" };
+                let ts_ty = self.ts_type(ty);
+                let has_futures = branches.iter().any(|(_, e)| matches!(e.ty, Type::Future(_)));
+                let mut rendered = Vec::with_capacity(branches.len());
+                for (_, expr) in branches {
+                    let mut bp = Vec::new();
+                    let val = self.emit_expr(expr, &mut bp);
+                    let code = if bp.is_empty() {
+                        val
+                    } else {
+                        format!("(() => {{ {}; return {}; }})()", bp.join("; "), val)
+                    };
+                    rendered.push(code);
+                }
+                if self.in_async && has_futures {
+                    let promises = rendered
+                        .iter()
+                        .map(|c| format!("Promise.resolve().then(() => {c})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.out.push_str(&format!(
+                        "{pad}{kw} {}: {ts_ty} = await Promise.race([{promises}]);\n",
+                        ts_ident(name)
+                    ));
+                } else {
+                    let thunks = rendered
+                        .iter()
+                        .map(|c| format!("() => {c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let first = rendered.first().cloned().unwrap_or_else(|| "undefined as any".to_string());
+                    self.out.push_str(&format!(
+                        "{pad}{kw} {}: {ts_ty} = ((): {ts_ty} => {{ const __st = (globalThis as any).__clarityAsyncState; if (__st && __st.det) {{ const __t0: number = __st.clock; let __bestD = Infinity; let __bestV!: {ts_ty}; for (const __fn of [{thunks}]) {{ __st.clock = __t0; const __v = __fn(); const __d = __st.clock - __t0; if (__d < __bestD) {{ __bestD = __d; __bestV = __v; }} }} __st.clock = __t0 + __bestD; return __bestV; }} return {first}; }})();\n",
+                        ts_ident(name)
+                    ));
+                }
+            }
+            CheckedStmtKind::Discard(e) | CheckedStmtKind::Consume(e) => {
                 let val = self.emit_expr(e, &mut prelude);
                 self.emit_prelude(&prelude, indent);
                 self.out.push_str(&format!("{}void ({});\n", pad, val));
@@ -2047,18 +2557,53 @@ impl<'a> TsModuleEmitter<'a> {
             CheckedExprKind::FieldAccess { target, field } => {
                 format!("{}.{}", self.emit_expr(target, prelude), ts_ident(field))
             }
-            CheckedExprKind::Call { callee, args } => {
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
                 let rendered_args: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, prelude))
+                    .collect();
+                format!(
+                    "__cap_{}.{}({})",
+                    capability.to_ascii_lowercase(),
+                    ts_ident(method),
+                    rendered_args.join(", ")
+                )
+            }
+            CheckedExprKind::Call { callee, args } => {
+                let mut rendered_args: Vec<String> = args
                     .iter()
                     .map(|a| self.emit_expr(a, prelude))
                     .collect();
                 match callee {
                     CallTarget::ModuleFunc { module_id, name } => {
                         let call_name = self.resolve_local_fn_name(*module_id, name);
+                        if let Some(target_fn) = self.program.modules[*module_id]
+                            .functions
+                            .iter()
+                            .find(|f| f.name == *name)
+                        {
+                            for (cap_name, _) in &target_fn.runtime_caps {
+                                rendered_args
+                                    .push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+                            }
+                        }
                         format!("{}({})", ts_ident(call_name), rendered_args.join(", "))
                     }
                     CallTarget::External { name, .. } => {
                         format!("__clarity_ext_{}({})", ts_ident(name), rendered_args.join(", "))
+                    }
+                    CallTarget::CExtern {
+                        library, symbol, ..
+                    } => {
+                        format!(
+                            "(() => {{ throw new Error('C FFI {}::{} requires clarity compile'); }})()",
+                            library, symbol
+                        )
                     }
                     CallTarget::Indirect(e) => {
                         let f = self.emit_expr(e, prelude);
@@ -2066,7 +2611,35 @@ impl<'a> TsModuleEmitter<'a> {
                     }
                     CallTarget::Builtin(b) => match b {
                         BuiltinFunc::Print => format!("console.log({})", rendered_args[0]),
+                        BuiltinFunc::ReadFile => format!(
+                            "((p: string) => {{ try {{ return require('node:fs').readFileSync(p, 'utf8'); }} catch {{ return ''; }} }})({})",
+                            rendered_args[0]
+                        ),
+                        BuiltinFunc::WriteFile => format!(
+                            "require('node:fs').writeFileSync({}, {}, 'utf8')",
+                            rendered_args[0], rendered_args[1]
+                        ),
+                        BuiltinFunc::ClockMs => "Date.now()".to_string(),
+                        BuiltinFunc::ServeHttpOnce => format!(
+                            "((port: number, body: string) => {{ const net = require('node:net'); const resp = `HTTP/1.1 200 OK\\r\\nContent-Length: ${{Buffer.byteLength(body)}}\\r\\nConnection: close\\r\\n\\r\\n${{body}}`; const srv = net.createServer((sock: any) => {{ sock.once('data', () => {{ sock.end(resp, () => srv.close()); }}); }}); srv.listen(port, '127.0.0.1'); return Buffer.byteLength(resp); }})({}, {})",
+                            rendered_args[0], rendered_args[1]
+                        ),
+                        BuiltinFunc::CReadI64
+                        | BuiltinFunc::CWriteI64
+                        | BuiltinFunc::CReadF64
+                        | BuiltinFunc::CWriteF64
+                        | BuiltinFunc::CReadU8
+                        | BuiltinFunc::CWriteU8
+                        | BuiltinFunc::CReadCStr => {
+                            "(() => { throw new Error('C memory intrinsics require clarity compile'); })()".to_string()
+                        }
                         BuiltinFunc::ToText => format!("String({})", rendered_args[0]),
+                        BuiltinFunc::JsonEscape => {
+                            format!("JSON.stringify({})", rendered_args[0])
+                        }
+                        BuiltinFunc::SqlEscape => {
+                            format!("(\"'\" + String({}).replace(/'/g, \"''\") + \"'\")", rendered_args[0])
+                        }
                         BuiltinFunc::ParseWhole => {
                             format!("clarityParseWhole({})", rendered_args[0])
                         }
@@ -2560,7 +3133,425 @@ impl<'a> TsModuleEmitter<'a> {
                     s
                 )
             }
+            CheckedExprKind::Resume(arg) => {
+                let a = self.emit_expr(arg, prelude);
+                format!("__resume({})", a)
+            }
+            CheckedExprKind::Handle {
+                capabilities,
+                bindings,
+                body,
+            } => {
+                let handled_caps: std::collections::BTreeSet<String> =
+                    capabilities.iter().cloned().collect();
+                let res_ty = self.ts_type(&expr.ty);
+                let mut code = format!("((): {} => {{\n", res_ty);
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    code.push_str(&format!(
+                        "  const __cap_{}: {}__EffectHandler<{}> = {{\n",
+                        binding.capability.to_ascii_lowercase(),
+                        ts_ident(&binding.capability),
+                        res_ty
+                    ));
+                    let cap_def = binding
+                        .module_id
+                        .and_then(|mid| {
+                            self.program.modules[mid]
+                                .capabilities
+                                .iter()
+                                .find(|c| c.name == binding.capability)
+                        });
+                    for h in &binding.handlers {
+                        let op_ret = cap_def
+                            .and_then(|c| c.methods.iter().find(|m| m.name == h.name))
+                            .map(|m| m.return_type.clone())
+                            .unwrap_or(Type::Unknown);
+                        let mut ps: Vec<String> = h
+                            .params
+                            .iter()
+                            .map(|(n, t)| format!("{}: {}", ts_ident(n), self.ts_type(t)))
+                            .collect();
+                        if op_ret == Type::Nothing {
+                            ps.push(format!("__resume: () => {}", res_ty));
+                        } else {
+                            ps.push(format!(
+                                "__resume: (__v: {}) => {}",
+                                self.ts_type(&op_ret),
+                                res_ty
+                            ));
+                        }
+                        let saved_out = std::mem::take(&mut self.out);
+                        self.emit_stmts(&h.body, 2);
+                        let hbody_str = std::mem::replace(&mut self.out, saved_out);
+                        code.push_str(&format!(
+                            "    {}({}): {} {{\n{}    }},\n",
+                            ts_ident(&h.name),
+                            ps.join(", "),
+                            res_ty,
+                            hbody_str
+                        ));
+                    }
+                    code.push_str("  };\n");
+                }
+                let id_k = if expr.ty == Type::Nothing {
+                    "() => {}".to_string()
+                } else {
+                    format!("(__v: {}) => __v", res_ty)
+                };
+                let body_cps = self.emit_cps_stmts_ts(
+                    body,
+                    &handled_caps,
+                    &id_k,
+                    expr.ty == Type::Nothing,
+                    true,
+                );
+                code.push_str(&format!("  {}\n}})()", body_cps));
+                code
+            }
         }
+    }
+
+    fn emit_cps_stmts_ts(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        ret_is_void: bool,
+        allow_tail_expr: bool,
+    ) -> String {
+        if stmts.is_empty() {
+            return if ret_is_void {
+                format!("return ({})();", k_expr)
+            } else {
+                format!("return ({})(undefined as never);", k_expr)
+            };
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_ts(e, handled_caps, &|_, v| {
+                format!("return ({})({});", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("return ({})();", k_expr),
+            CheckedStmtKind::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let kw = if *mutable { "let" } else { "const" };
+                let is_discard = name == "_";
+                let ident = ts_ident(name);
+                self.emit_cps_expr_ts(value, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_ts(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    if is_discard {
+                        format!("void ({}); {}", v, tail)
+                    } else {
+                        format!("{} {} = {}; {}", kw, ident, v, tail)
+                    }
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = ts_ident(name);
+                self.emit_cps_expr_ts(value, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_ts(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    format!("{} = {}; {}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => self.emit_cps_expr_ts(condition, handled_caps, &|this, c| {
+                if rest.is_empty() {
+                    let t = this.emit_cps_stmts_ts(
+                        then_stmts,
+                        handled_caps,
+                        k_expr,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    if let Some(es) = else_stmts {
+                        let e = this.emit_cps_stmts_ts(
+                            es,
+                            handled_caps,
+                            k_expr,
+                            ret_is_void,
+                            allow_tail_expr,
+                        );
+                        format!("if ({}) {{ {} }} else {{ {} }}", c, t, e)
+                    } else {
+                        format!("if ({}) {{ {} }}", c, t)
+                    }
+                } else {
+                    let join = this.fresh_tmp("join");
+                    let tail = this.emit_cps_stmts_ts(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    let t_cont = if crate::codegen::stmts_always_return(then_stmts) {
+                        this.emit_cps_stmts_ts(then_stmts, handled_caps, k_expr, ret_is_void, false)
+                    } else {
+                        let mut merged = then_stmts.to_vec();
+                        let _ = &mut merged;
+                        this.emit_cps_branch_with_join_ts(
+                            then_stmts,
+                            handled_caps,
+                            k_expr,
+                            &join,
+                        )
+                    };
+                    let e_cont = if let Some(es) = else_stmts {
+                        if crate::codegen::stmts_always_return(es) {
+                            this.emit_cps_stmts_ts(es, handled_caps, k_expr, ret_is_void, false)
+                        } else {
+                            this.emit_cps_branch_with_join_ts(es, handled_caps, k_expr, &join)
+                        }
+                    } else {
+                        format!("return {}();", join)
+                    };
+                    format!(
+                        "const {} = () => {{ {} }}; if ({}) {{ {} }} else {{ {} }}",
+                        join, tail, c, t_cont, e_cont
+                    )
+                }
+            }),
+            CheckedStmtKind::Expr(e) if rest.is_empty() && allow_tail_expr && !ret_is_void => {
+                self.emit_cps_expr_ts(e, handled_caps, &|_, v| {
+                    format!("return ({})({});", k_expr, v)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_ts(e, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_ts(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    format!("void ({}); {}", v, tail)
+                })
+            }
+            _ => {
+                let saved_out = std::mem::take(&mut self.out);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.out, saved_out);
+                let tail =
+                    self.emit_cps_stmts_ts(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                format!("{} {}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_branch_with_join_ts(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        join_fn: &str,
+    ) -> String {
+        if stmts.is_empty() {
+            return format!("return {}();", join_fn);
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_ts(e, handled_caps, &|_, v| {
+                format!("return ({})({});", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("return ({})();", k_expr),
+            CheckedStmtKind::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let kw = if *mutable { "let" } else { "const" };
+                let is_discard = name == "_";
+                let ident = ts_ident(name);
+                self.emit_cps_expr_ts(value, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_ts(rest, handled_caps, k_expr, join_fn);
+                    if is_discard {
+                        format!("void ({}); {}", v, tail)
+                    } else {
+                        format!("{} {} = {}; {}", kw, ident, v, tail)
+                    }
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = ts_ident(name);
+                self.emit_cps_expr_ts(value, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_ts(rest, handled_caps, k_expr, join_fn);
+                    format!("{} = {}; {}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_ts(e, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_ts(rest, handled_caps, k_expr, join_fn);
+                    format!("void ({}); {}", v, tail)
+                })
+            }
+            _ => {
+                let saved_out = std::mem::take(&mut self.out);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.out, saved_out);
+                let tail = self.emit_cps_branch_with_join_ts(rest, handled_caps, k_expr, join_fn);
+                format!("{} {}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_expr_ts(
+        &mut self,
+        expr: &CheckedExpr,
+        handled_caps: &std::collections::BTreeSet<String>,
+        cont: &dyn Fn(&mut Self, String) -> String,
+    ) -> String {
+        if !crate::codegen::expr_needs_cps(self.program, expr, handled_caps) {
+            let mut pre = Vec::new();
+            let v = self.emit_expr(expr, &mut pre);
+            let pre_s = if pre.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", pre.join(" "))
+            };
+            return format!("{}{}", pre_s, cont(self, v));
+        }
+        match &expr.kind {
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
+                let cap_lower = capability.to_ascii_lowercase();
+                let mname = ts_ident(method);
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.ts_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_ts(args, handled_caps, Vec::new(), &|this, mut vals| {
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("() => {{ {} }}", cont_body)
+                    } else {
+                        format!("({}: {}) => {{ {} }}", res_var, res_ty, cont_body)
+                    };
+                    vals.push(k_cb);
+                    format!("return __cap_{}.{}({});", cap_lower, mname, vals.join(", "))
+                })
+            }
+            CheckedExprKind::Call {
+                callee: CallTarget::ModuleFunc { module_id, name },
+                args,
+            } => {
+                let call_name = self.resolve_local_fn_name(*module_id, name).to_string();
+                let runtime_caps: Vec<String> = self.program.modules[*module_id]
+                    .functions
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.runtime_caps.iter().map(|(c, _)| c.clone()).collect())
+                    .unwrap_or_default();
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.ts_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_ts(args, handled_caps, Vec::new(), &|this, mut vals| {
+                    for c in &runtime_caps {
+                        vals.push(format!("__cap_{}", c.to_ascii_lowercase()));
+                    }
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("() => {{ {} }}", cont_body)
+                    } else {
+                        format!("({}: {}) => {{ {} }}", res_var, res_ty, cont_body)
+                    };
+                    vals.push(k_cb);
+                    format!("return {}__cps({});", ts_ident(&call_name), vals.join(", "))
+                })
+            }
+            CheckedExprKind::Binary { op, left, right } => {
+                let op = *op;
+                self.emit_cps_expr_ts(left, handled_caps, &|this, lhs| match op {
+                    BinaryOp::And => {
+                        let r_code = this.emit_cps_expr_ts(right, handled_caps, cont);
+                        let f_code = cont(this, "false".to_string());
+                        format!("if ({}) {{ {} }} else {{ {} }}", lhs, r_code, f_code)
+                    }
+                    BinaryOp::Or => {
+                        let t_code = cont(this, "true".to_string());
+                        let r_code = this.emit_cps_expr_ts(right, handled_caps, cont);
+                        format!("if ({}) {{ {} }} else {{ {} }}", lhs, t_code, r_code)
+                    }
+                    _ => this.emit_cps_expr_ts(right, handled_caps, &|this2, rhs| {
+                        let combined = match op {
+                            BinaryOp::Add | BinaryOp::JoinText => format!("({} + {})", lhs, rhs),
+                            BinaryOp::Sub => format!("({} - {})", lhs, rhs),
+                            BinaryOp::Mul => format!("({} * {})", lhs, rhs),
+                            BinaryOp::Div => format!("Math.trunc({} / {})", lhs, rhs),
+                            BinaryOp::Mod => format!("({} % {})", lhs, rhs),
+                            BinaryOp::Eq => format!("({} === {})", lhs, rhs),
+                            BinaryOp::Neq => format!("({} !== {})", lhs, rhs),
+                            BinaryOp::Lt => format!("({} < {})", lhs, rhs),
+                            BinaryOp::Lte => format!("({} <= {})", lhs, rhs),
+                            BinaryOp::Gt => format!("({} > {})", lhs, rhs),
+                            BinaryOp::Gte => format!("({} >= {})", lhs, rhs),
+                            BinaryOp::And | BinaryOp::Or => unreachable!(),
+                        };
+                        cont(this2, combined)
+                    }),
+                })
+            }
+            CheckedExprKind::Unary { op, expr: inner } => {
+                let op = *op;
+                self.emit_cps_expr_ts(inner, handled_caps, &|this, v| {
+                    let combined = match op {
+                        UnaryOp::Neg => format!("(-({}))", v),
+                        UnaryOp::Not => format!("(!({}))", v),
+                    };
+                    cont(this, combined)
+                })
+            }
+            CheckedExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.emit_cps_expr_ts(condition, handled_caps, &|this, cond| {
+                let t = this.emit_cps_expr_ts(then_expr, handled_caps, cont);
+                let e = this.emit_cps_expr_ts(else_expr, handled_caps, cont);
+                format!("if ({}) {{ {} }} else {{ {} }}", cond, t, e)
+            }),
+            _ => {
+                let mut pre = Vec::new();
+                let v = self.emit_expr(expr, &mut pre);
+                cont(self, v)
+            }
+        }
+    }
+
+    fn emit_cps_args_ts(
+        &mut self,
+        args: &[CheckedExpr],
+        handled_caps: &std::collections::BTreeSet<String>,
+        acc: Vec<String>,
+        cont: &dyn Fn(&mut Self, Vec<String>) -> String,
+    ) -> String {
+        if args.is_empty() {
+            return cont(self, acc);
+        }
+        let first = &args[0];
+        let rest = &args[1..];
+        self.emit_cps_expr_ts(first, handled_caps, &|this, v| {
+            let mut next = acc.clone();
+            next.push(v);
+            this.emit_cps_args_ts(rest, handled_caps, next, cont)
+        })
     }
 }
 
@@ -2593,9 +3584,24 @@ fn collect_module_external_local_types(
             collect_local_types_in_stmts(&m.body, self_id, out);
         }
     }
+    for cap in &module.capabilities {
+        for m in &cap.methods {
+            for (_, t) in &m.params {
+                collect_local_types_in_type(t, self_id, out);
+            }
+            collect_local_types_in_type(&m.return_type, self_id, out);
+        }
+    }
     for func in &module.functions {
         for (_, t) in &func.params {
             collect_local_types_in_type(t, self_id, out);
+        }
+        for (cap_name, cap_mod_id) in &func.runtime_caps {
+            if *cap_mod_id != self_id {
+                out.entry(*cap_mod_id)
+                    .or_default()
+                    .insert(cap_name.clone());
+            }
         }
         collect_local_types_in_type(&func.return_type, self_id, out);
         match &func.body {
@@ -2606,6 +3612,9 @@ fn collect_module_external_local_types(
                 }
             }
         }
+    }
+    for test in &module.tests {
+        collect_local_types_in_stmts(&test.body, self_id, out);
     }
 }
 
@@ -2682,6 +3691,12 @@ fn collect_local_types_in_stmts(
                     collect_local_types_in_expr(e, self_id, out);
                 }
             }
+            CheckedStmtKind::Race { ty, branches, .. } => {
+                collect_local_types_in_type(ty, self_id, out);
+                for (_, e) in branches {
+                    collect_local_types_in_expr(e, self_id, out);
+                }
+            }
             CheckedStmtKind::LetOrReturn {
                 ty, expr, fallback, ..
             } => {
@@ -2697,8 +3712,30 @@ fn collect_local_types_in_stmts(
             CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Append { value, .. }
             | CheckedStmtKind::Always(value)
+            | CheckedStmtKind::Prove(value)
             | CheckedStmtKind::Discard(value)
+            | CheckedStmtKind::Consume(value)
             | CheckedStmtKind::Expr(value) => collect_local_types_in_expr(value, self_id, out),
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                for b in bindings {
+                    if !b.handlers.is_empty()
+                        && let Some(cap_mod_id) = b.module_id
+                        && cap_mod_id != self_id
+                    {
+                        out.entry(cap_mod_id)
+                            .or_default()
+                            .insert(b.capability.clone());
+                    }
+                    for h in &b.handlers {
+                        for (_, t) in &h.params {
+                            collect_local_types_in_type(t, self_id, out);
+                        }
+                        collect_local_types_in_type(&h.return_type, self_id, out);
+                        collect_local_types_in_stmts(&h.body, self_id, out);
+                    }
+                }
+                collect_local_types_in_stmts(body, self_id, out);
+            }
             CheckedStmtKind::Put { value, key, .. } => {
                 collect_local_types_in_expr(value, self_id, out);
                 collect_local_types_in_expr(key, self_id, out);
@@ -2730,7 +3767,9 @@ fn collect_local_types_in_stmts(
                 collect_local_types_in_expr(end, self_id, out);
                 collect_local_types_in_stmts(body, self_id, out);
             }
-            CheckedStmtKind::While { condition, body } => {
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
                 collect_local_types_in_expr(condition, self_id, out);
                 collect_local_types_in_stmts(body, self_id, out);
             }
@@ -2781,6 +3820,7 @@ fn collect_local_types_in_expr(
             }
         }
         CheckedExprKind::Call { args, .. }
+        | CheckedExprKind::CapabilityCall { args, .. }
         | CheckedExprKind::HostCall { args, .. }
         | CheckedExprKind::HostNew { args, .. } => {
             for a in args {
@@ -2899,6 +3939,17 @@ fn collect_local_types_in_expr(
             }
             collect_local_types_in_expr(then_expr, self_id, out);
             collect_local_types_in_expr(else_expr, self_id, out);
+        }
+        CheckedExprKind::Resume(arg) => {
+            collect_local_types_in_expr(arg, self_id, out);
+        }
+        CheckedExprKind::Handle { bindings, body, .. } => {
+            for b in bindings {
+                for h in &b.handlers {
+                    collect_local_types_in_stmts(&h.body, self_id, out);
+                }
+            }
+            collect_local_types_in_stmts(body, self_id, out);
         }
         CheckedExprKind::Binary { left, right, .. } => {
             collect_local_types_in_expr(left, self_id, out);

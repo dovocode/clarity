@@ -116,6 +116,7 @@ pub fn generate_in_place_modules(
             runtime_import_path: layout.runtime_import_path.clone(),
             in_place_layout: Some(layout),
             skip_main: layout.skip_main,
+            in_test: false,
             tmp_counter: 0,
             imports: BTreeMap::new(),
             ext_pkg_aliases: BTreeMap::new(),
@@ -209,6 +210,7 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             continue;
         }
 
+        let pkg_name_for_tests = pkg_name.clone();
         let mut emitter = GoModuleEmitter {
             program,
             module,
@@ -218,6 +220,7 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             runtime_import_path: format!("{}/clarityrt", program.config.go_module),
             in_place_layout: None,
             skip_main: false,
+            in_test: false,
             tmp_counter: 0,
             imports: BTreeMap::new(),
             ext_pkg_aliases: BTreeMap::new(),
@@ -227,10 +230,43 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
         emitter.emit_module();
         let (content, line_spans) = emitter.finish();
         files.push(GeneratedFile {
-            relative_path: rel_path,
+            relative_path: rel_path.clone(),
             content,
             line_spans,
         });
+
+        if !module.tests.is_empty() {
+            let test_rel_path = if is_entry && program.has_main() {
+                PathBuf::from("main_clarity_test.go")
+            } else if is_entry {
+                PathBuf::from(format!("{}_clarity_test.go", module.name))
+            } else {
+                PathBuf::from(format!("{}/{}_clarity_test.go", module.name, module.name))
+            };
+            let mut test_emitter = GoModuleEmitter {
+                program,
+                module,
+                is_entry,
+                pkg_name: pkg_name_for_tests,
+                current_import_path: None,
+                runtime_import_path: format!("{}/clarityrt", program.config.go_module),
+                in_place_layout: None,
+                skip_main: false,
+                in_test: true,
+                tmp_counter: 0,
+                imports: BTreeMap::new(),
+                ext_pkg_aliases: BTreeMap::new(),
+                body: String::new(),
+                body_line_spans: BTreeMap::new(),
+            };
+            test_emitter.emit_test_module();
+            let (t_content, t_spans) = test_emitter.finish();
+            files.push(GeneratedFile {
+                relative_path: test_rel_path,
+                content: t_content,
+                line_spans: t_spans,
+            });
+        }
     }
 
     GeneratedProject {
@@ -276,10 +312,14 @@ const RUNTIME_GO: &str = r#"package clarityrt
 
 import (
 	"fmt"
+	"net"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -482,6 +522,71 @@ func ToText(v any) string {
 	return fmt.Sprintf("%v", v)
 }
 
+func JsonEscape(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString("\\\"")
+		case '\\':
+			b.WriteString("\\\\")
+		case '\n':
+			b.WriteString("\\n")
+		case '\r':
+			b.WriteString("\\r")
+		case '\t':
+			b.WriteString("\\t")
+		default:
+			if r < 0x20 {
+				b.WriteString(fmt.Sprintf("\\u%04x", r))
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func SqlEscape(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func ReadFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func WriteFile(path, content string) {
+	_ = os.WriteFile(path, []byte(content), 0644)
+}
+
+func ClockMs() int64 {
+	return time.Now().UnixMilli()
+}
+
+func ServeHttpOnce(port int64, body string) int64 {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return -1
+	}
+	defer ln.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		return -1
+	}
+	defer conn.Close()
+	buf := make([]byte, 4096)
+	_, _ = conn.Read(buf)
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	n, _ := conn.Write([]byte(resp))
+	return int64(n)
+}
+
 func Equals(a, b any) bool {
 	return reflect.DeepEqual(a, b)
 }
@@ -501,6 +606,39 @@ func CloneMap[K comparable, V any](m map[K]V) map[K]V {
 }
 
 type Stream[T any] func(yield func(T) bool)
+
+var (
+	httpBridgeMu sync.RWMutex
+	httpBridge   any
+	sqlBridgeMu  sync.RWMutex
+	sqlBridge    any
+)
+
+func RegisterHTTPBridge(b any) {
+	httpBridgeMu.Lock()
+	httpBridge = b
+	httpBridgeMu.Unlock()
+}
+
+func HTTPBridge() any {
+	httpBridgeMu.RLock()
+	b := httpBridge
+	httpBridgeMu.RUnlock()
+	return b
+}
+
+func RegisterSQLBridge(b any) {
+	sqlBridgeMu.Lock()
+	sqlBridge = b
+	sqlBridgeMu.Unlock()
+}
+
+func SQLBridge() any {
+	sqlBridgeMu.RLock()
+	b := sqlBridge
+	sqlBridgeMu.RUnlock()
+	return b
+}
 "#;
 
 struct GoModuleEmitter<'a> {
@@ -512,6 +650,7 @@ struct GoModuleEmitter<'a> {
     runtime_import_path: String,
     in_place_layout: Option<&'a GoInPlaceLayout>,
     skip_main: bool,
+    in_test: bool,
     tmp_counter: usize,
     /// import_path -> optional explicit alias
     imports: BTreeMap<String, Option<String>>,
@@ -623,6 +762,40 @@ impl<'a> GoModuleEmitter<'a> {
         (out, line_spans)
     }
 
+    fn emit_test_module(&mut self) {
+        self.imports.insert("testing".to_string(), None);
+        for (idx, test) in self.module.tests.iter().enumerate() {
+            self.mark_span(test.span);
+            let mut clean = String::new();
+            for ch in test.name.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    clean.push(ch);
+                } else if !clean.ends_with('_') {
+                    clean.push('_');
+                }
+            }
+            let clean = clean.trim_matches('_');
+            let fn_name = if clean.is_empty() {
+                format!("TestClarity_{}", idx)
+            } else {
+                format!("TestClarity_{}_{}", idx, clean)
+            };
+            self.body
+                .push_str(&format!("func {}(t *testing.T) {{\n", fn_name));
+            if test.skip {
+                self.body.push_str(&format!(
+                    "\tt.Skip({})\n",
+                    escape_string_literal(&format!("skipped: {}", test.name))
+                ));
+            }
+            self.body.push_str(
+                "\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tt.Fatalf(\"%v\", r)\n\t\t}\n\t}()\n",
+            );
+            self.emit_stmts(&test.body, 1);
+            self.body.push_str("}\n\n");
+        }
+    }
+
     fn emit_module(&mut self) {
         // External Go package wrappers
         self.emit_external_wrappers();
@@ -682,6 +855,144 @@ impl<'a> GoModuleEmitter<'a> {
             }
         }
 
+        // Declarative verified state-machine models
+        for model in &self.module.models {
+            self.mark_span(model.span);
+            self.imports.insert("errors".into(), None);
+            let mname = to_pascal_case(&model.name);
+            let state_ty = go_type_ident(&format!("{}State", mname), model.public);
+            let action_ty = go_type_ident(&format!("{}Action", mname), model.public);
+            let create_fn = go_func_ident(&format!("create{}", mname), model.public);
+            let step_fn = go_func_ident(&format!("step{}", mname), model.public);
+
+            self.body.push_str(&format!("type {} struct {{\n", state_ty));
+            for sf in &model.state_fields {
+                let gty = self.go_type(&sf.ty);
+                self.body.push_str(&format!(
+                    "\t{} {}\n",
+                    to_pascal_case(&sf.name),
+                    gty
+                ));
+            }
+            self.body.push_str("}\n\n");
+            self.body.push_str(&format!("type {} string\n", action_ty));
+            if !model.transitions.is_empty() {
+                self.body.push_str("const (\n");
+                for tr in &model.transitions {
+                    let cname = format!("{}{}", action_ty, to_pascal_case(&tr.name));
+                    self.body.push_str(&format!(
+                        "\t{} {} = {:?}\n",
+                        cname, action_ty, tr.name
+                    ));
+                }
+                self.body.push_str(")\n\n");
+            }
+
+            self.body
+                .push_str(&format!("func {}() {} {{\n", create_fn, state_ty));
+            let mut init_pre = Vec::new();
+            let mut inits = Vec::new();
+            for sf in &model.state_fields {
+                let expr = self.emit_expr(&sf.initial, &mut init_pre);
+                inits.push(format!("\t\t{}: {},", to_pascal_case(&sf.name), expr));
+            }
+            self.emit_prelude(&init_pre, 1);
+            self.body.push_str(&format!(
+                "\treturn {}{{\n{}\n\t}}\n}}\n\n",
+                state_ty,
+                inits.join("\n")
+            ));
+
+            self.body.push_str(&format!(
+                "func {}(state {}, action {}) ({}, error) {{\n",
+                step_fn, state_ty, action_ty, state_ty
+            ));
+            for sf in &model.state_fields {
+                let local = go_local_ident(&sf.name);
+                let field = to_pascal_case(&sf.name);
+                self.body
+                    .push_str(&format!("\t{local} := state.{field}\n\t_ = {local}\n"));
+            }
+            self.body.push_str("\tswitch action {\n");
+            for tr in &model.transitions {
+                let cname = format!("{}{}", action_ty, to_pascal_case(&tr.name));
+                self.body.push_str(&format!("\tcase {}:\n", cname));
+                if let Some(guard) = &tr.guard {
+                    let mut gpre = Vec::new();
+                    let gexpr = self.emit_expr(guard, &mut gpre);
+                    self.emit_prelude(&gpre, 2);
+                    self.body.push_str(&format!(
+                        "\t\tif !({}) {{\n\t\t\treturn state, errors.New({:?})\n\t\t}}\n",
+                        gexpr,
+                        format!("Guard failed for transition '{}'", tr.name)
+                    ));
+                }
+                self.emit_stmts(&tr.body, 2);
+                let assigns = model
+                    .state_fields
+                    .iter()
+                    .map(|sf| format!("{}: {}", to_pascal_case(&sf.name), go_local_ident(&sf.name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.body
+                    .push_str(&format!("\t\treturn {}{{{}}}, nil\n", state_ty, assigns));
+            }
+            self.body.push_str(
+                "\tdefault:\n\t\treturn state, errors.New(\"Unknown model action\")\n\t}\n}\n\n",
+            );
+        }
+
+        // Capabilities (typed runtime effect handler structs)
+        let handled_caps = crate::codegen::program_handled_caps(self.program);
+        for cap in &self.module.capabilities {
+            if cap.methods.is_empty() {
+                continue;
+            }
+            self.mark_span(cap.span);
+            let cname = go_type_ident(&cap.name, cap.public);
+            self.body.push_str(&format!("type {} struct {{\n", cname));
+            for m in &cap.methods {
+                let mut ps = Vec::new();
+                for (pname, pty) in &m.params {
+                    ps.push(format!("{} {}", go_local_ident(pname), self.go_type(pty)));
+                }
+                let ret_sig = if m.return_type == Type::Nothing {
+                    String::new()
+                } else {
+                    format!(" {}", self.go_type(&m.return_type))
+                };
+                self.body.push_str(&format!(
+                    "\t{} func({}){}\n",
+                    to_pascal_case(&m.name),
+                    ps.join(", "),
+                    ret_sig
+                ));
+            }
+            self.body.push_str("}\n\n");
+
+            if handled_caps.contains(&cap.name) {
+                self.body
+                    .push_str(&format!("type {}__EffectHandler[__R any] struct {{\n", cname));
+                for m in &cap.methods {
+                    let mut ps = Vec::new();
+                    for (pname, pty) in &m.params {
+                        ps.push(format!("{} {}", go_local_ident(pname), self.go_type(pty)));
+                    }
+                    if m.return_type == Type::Nothing {
+                        ps.push("__resume func() __R".to_string());
+                    } else {
+                        ps.push(format!("__resume func({}) __R", self.go_type(&m.return_type)));
+                    }
+                    self.body.push_str(&format!(
+                        "\t{} func({}) __R\n",
+                        to_pascal_case(&m.name),
+                        ps.join(", ")
+                    ));
+                }
+                self.body.push_str("}\n\n");
+            }
+        }
+
         // Functions
         for func in &self.module.functions {
             if self.skip_main && self.is_entry && func.name == "main" {
@@ -698,6 +1009,14 @@ impl<'a> GoModuleEmitter<'a> {
             for (pname, pty) in &func.params {
                 let gty = self.go_type(pty);
                 params.push(format!("{} {}", go_local_ident(pname), gty));
+            }
+            for (cap_name, cap_mod_id) in &func.runtime_caps {
+                let cap_ty = self.go_capability_type(*cap_mod_id, cap_name);
+                params.push(format!(
+                    "__cap_{} {}",
+                    cap_name.to_ascii_lowercase(),
+                    cap_ty
+                ));
             }
             let ret_sig = if func.return_type == Type::Nothing {
                 String::new()
@@ -733,6 +1052,69 @@ impl<'a> GoModuleEmitter<'a> {
                 self.emit_stmts(stmts, 1);
             }
             self.body.push_str("}\n\n");
+
+            if !func.is_async
+                && !func.is_generator
+                && func
+                    .runtime_caps
+                    .iter()
+                    .any(|(c, _)| handled_caps.contains(c))
+            {
+                let cps_tparams = if func.type_params.is_empty() {
+                    "[__R any]".to_string()
+                } else {
+                    let inner: Vec<String> = func
+                        .type_params
+                        .iter()
+                        .map(|t| format!("{} any", to_pascal_case(t)))
+                        .collect();
+                    format!("[{}, __R any]", inner.join(", "))
+                };
+                let mut cps_params = Vec::new();
+                for (pname, pty) in &func.params {
+                    cps_params.push(format!("{} {}", go_local_ident(pname), self.go_type(pty)));
+                }
+                for (cap_name, cap_mod_id) in &func.runtime_caps {
+                    let base_ty = self.go_capability_type(*cap_mod_id, cap_name);
+                    let cap_ty = if handled_caps.contains(cap_name) {
+                        format!("{}__EffectHandler[__R]", base_ty)
+                    } else {
+                        base_ty
+                    };
+                    cps_params.push(format!(
+                        "__cap_{} {}",
+                        cap_name.to_ascii_lowercase(),
+                        cap_ty
+                    ));
+                }
+                if func.return_type == Type::Nothing {
+                    cps_params.push("__k func() __R".to_string());
+                } else {
+                    cps_params.push(format!("__k func({}) __R", self.go_type(&func.return_type)));
+                }
+                self.body.push_str(&format!(
+                    "func {}__cps{}({}) __R {{\n",
+                    fn_name,
+                    cps_tparams,
+                    cps_params.join(", ")
+                ));
+                for (cap_name, _) in &func.runtime_caps {
+                    self.body.push_str(&format!(
+                        "\t_ = __cap_{}\n",
+                        cap_name.to_ascii_lowercase()
+                    ));
+                }
+                let body_code = self.emit_cps_stmts_go(
+                    stmts,
+                    &handled_caps,
+                    "__k",
+                    "__R",
+                    func.return_type == Type::Nothing,
+                    false,
+                );
+                self.body.push_str(&format!("\t{}\n", body_code));
+                self.body.push_str("}\n\n");
+            }
         }
     }
 
@@ -1014,7 +1396,31 @@ impl<'a> GoModuleEmitter<'a> {
             values.push(tmp);
         }
         let function = self.qualified_func_name(*module_id, name);
+        if let Some(target_fn) = self.program.modules[*module_id]
+            .functions
+            .iter()
+            .find(|f| f.name == *name)
+        {
+            for (cap_name, _) in &target_fn.runtime_caps {
+                values.push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+            }
+        }
         format!("{function}({})", values.join(", "))
+    }
+
+    fn go_capability_type(&mut self, module_id: usize, name: &str) -> String {
+        let public = self
+            .program
+            .capability_def(module_id, name)
+            .map(|c| c.public)
+            .unwrap_or(true);
+        let gname = go_type_ident(name, public);
+        if self.is_same_go_package(module_id) {
+            gname
+        } else {
+            let alias = self.use_local_module(module_id);
+            format!("{}.{}", alias, gname)
+        }
     }
 
     fn emit_stmts(&mut self, stmts: &[CheckedStmt], indent: usize) {
@@ -1042,16 +1448,20 @@ impl<'a> GoModuleEmitter<'a> {
             } => {
                 let mut val = self.emit_expr(value, &mut prelude);
                 val = self.clone_if_collection(val, ty);
-                let gname = go_local_ident(name);
                 self.emit_prelude(&prelude, indent);
-                if matches!(ty, Type::Host { go_type: None, .. }) {
-                    self.body.push_str(&format!("{}{} := {}\n", pad, gname, val));
+                if name == "_" {
+                    self.body.push_str(&format!("{}_ = {}\n", pad, val));
                 } else {
-                    let gty = self.go_type(ty);
-                    self.body
-                        .push_str(&format!("{}var {} {} = {}\n", pad, gname, gty, val));
+                    let gname = go_local_ident(name);
+                    if matches!(ty, Type::Host { go_type: None, .. }) {
+                        self.body.push_str(&format!("{}{} := {}\n", pad, gname, val));
+                    } else {
+                        let gty = self.go_type(ty);
+                        self.body
+                            .push_str(&format!("{}var {} {} = {}\n", pad, gname, gty, val));
+                    }
+                    self.body.push_str(&format!("{}_ = {}\n", pad, gname));
                 }
-                self.body.push_str(&format!("{}_ = {}\n", pad, gname));
             }
             CheckedStmtKind::LetMatch {
                 name,
@@ -1209,6 +1619,7 @@ impl<'a> GoModuleEmitter<'a> {
                 end,
                 inclusive,
                 body,
+                ..
             } => {
                 let s = self.emit_expr(start, &mut prelude);
                 let e = self.emit_expr(end, &mut prelude);
@@ -1238,7 +1649,9 @@ impl<'a> GoModuleEmitter<'a> {
                 self.emit_stmts(body, indent + 1);
                 self.body.push_str(&format!("{}}}\n", pad));
             }
-            CheckedStmtKind::While { condition, body } => {
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
                 let cond = self.emit_expr(condition, &mut prelude);
                 self.emit_prelude(&prelude, indent);
                 self.body.push_str(&format!("{}for {} {{\n", pad, cond));
@@ -1321,6 +1734,56 @@ impl<'a> GoModuleEmitter<'a> {
                 self.emit_prelude(&prelude, indent);
                 self.body.push_str(&format!("{pad}defer {action}\n"));
             }
+            CheckedStmtKind::Prove(e) => {
+                if self.in_test {
+                    let cond = self.emit_expr(e, &mut prelude);
+                    self.emit_prelude(&prelude, indent);
+                    self.body.push_str(&format!(
+                        "{}if !({}) {{\n{}\tpanic(\"prove assertion failed\")\n{}}}\n",
+                        pad, cond, pad, pad
+                    ));
+                }
+            }
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                self.body.push_str(&format!("{}{{\n", pad));
+                let inner_pad = "\t".repeat(indent + 1);
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    let cap_mod_id = binding.module_id.unwrap_or(self.module.id);
+                    let cap_ty = self.go_capability_type(cap_mod_id, &binding.capability);
+                    let cap_var = format!("__cap_{}", binding.capability.to_ascii_lowercase());
+                    self.body
+                        .push_str(&format!("{}{} := {}{{\n", inner_pad, cap_var, cap_ty));
+                    let method_pad = "\t".repeat(indent + 2);
+                    for h in &binding.handlers {
+                        let mut ps = Vec::new();
+                        for (pname, pty) in &h.params {
+                            ps.push(format!("{} {}", go_local_ident(pname), self.go_type(pty)));
+                        }
+                        let ret_sig = if h.return_type == Type::Nothing {
+                            String::new()
+                        } else {
+                            format!(" {}", self.go_type(&h.return_type))
+                        };
+                        self.body.push_str(&format!(
+                            "{}{}: func({}){} {{\n",
+                            method_pad,
+                            to_pascal_case(&h.name),
+                            ps.join(", "),
+                            ret_sig
+                        ));
+                        self.emit_stmts(&h.body, indent + 3);
+                        self.body.push_str(&format!("{}}},\n", method_pad));
+                    }
+                    self.body.push_str(&format!("{}}}\n", inner_pad));
+                    self.body
+                        .push_str(&format!("{}_ = {}\n", inner_pad, cap_var));
+                }
+                self.emit_stmts(body, indent + 1);
+                self.body.push_str(&format!("{}}}\n", pad));
+            }
             CheckedStmtKind::Together(tasks) => {
                 self.imports.insert("sync".into(), None);
                 let wg = self.fresh_tmp("group");
@@ -1340,7 +1803,79 @@ impl<'a> GoModuleEmitter<'a> {
                     tasks.len()
                 ));
             }
-            CheckedStmtKind::Discard(e) => {
+            CheckedStmtKind::Race {
+                name,
+                ty,
+                branches,
+                ..
+            } => {
+                let n = go_local_ident(name);
+                let gty = self.go_type(ty);
+                let async_mod_id = self
+                    .program
+                    .modules
+                    .iter()
+                    .position(|m| m.node_builtin.as_deref() == Some("clarity:async"));
+                let mut branch_codes = Vec::with_capacity(branches.len());
+                for (_, expr) in branches {
+                    let mut bp = Vec::new();
+                    let val = self.emit_expr(expr, &mut bp);
+                    let body = if bp.is_empty() {
+                        format!("return {val}")
+                    } else {
+                        format!("{}; return {val}", bp.join("; "))
+                    };
+                    branch_codes.push(body);
+                }
+                self.body.push_str(&format!("{pad}var {n} {gty}\n"));
+                if let Some(mid) = async_mod_id {
+                    let alias = self.use_local_module(mid);
+                    let fns_lit = branch_codes
+                        .iter()
+                        .map(|b| format!("func() {gty} {{ {b} }}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ch = self.fresh_tmp("raceCh");
+                    let t0 = self.fresh_tmp("t0");
+                    let best = self.fresh_tmp("bestD");
+                    let fnv = self.fresh_tmp("fn");
+                    self.body.push_str(&format!(
+                        "{pad}if {alias}.IsDeterministic() {{\n\
+                         {pad}\t{t0} := {alias}.NowMs()\n\
+                         {pad}\t{best} := int64(1 << 62)\n\
+                         {pad}\tfor _, {fnv} := range []func() {gty}{{ {fns_lit} }} {{\n\
+                         {pad}\t\t{alias}.SetClockMs({t0})\n\
+                         {pad}\t\t__v := {fnv}()\n\
+                         {pad}\t\t__d := {alias}.NowMs() - {t0}\n\
+                         {pad}\t\tif __d < {best} {{ {best} = __d; {n} = __v }}\n\
+                         {pad}\t}}\n\
+                         {pad}\t{alias}.SetClockMs({t0} + {best})\n\
+                         {pad}}} else {{\n\
+                         {pad}\t{ch} := make(chan {gty}, {})\n",
+                        branches.len()
+                    ));
+                    for b in &branch_codes {
+                        self.body.push_str(&format!(
+                            "{pad}\tgo func() {{ {ch} <- func() {gty} {{ {b} }}() }}()\n"
+                        ));
+                    }
+                    self.body.push_str(&format!("{pad}\t{n} = <-{ch}\n{pad}}}\n"));
+                } else {
+                    let ch = self.fresh_tmp("raceCh");
+                    self.body.push_str(&format!(
+                        "{pad}{ch} := make(chan {gty}, {})\n",
+                        branches.len()
+                    ));
+                    for b in &branch_codes {
+                        self.body.push_str(&format!(
+                            "{pad}go func() {{ {ch} <- func() {gty} {{ {b} }}() }}()\n"
+                        ));
+                    }
+                    self.body.push_str(&format!("{pad}{n} = <-{ch}\n"));
+                }
+                self.body.push_str(&format!("{pad}_ = {n}\n"));
+            }
+            CheckedStmtKind::Discard(e) | CheckedStmtKind::Consume(e) => {
                 let val = self.emit_expr(e, &mut prelude);
                 self.emit_prelude(&prelude, indent);
                 self.body.push_str(&format!("{}_ = {}\n", pad, val));
@@ -1885,18 +2420,53 @@ impl<'a> GoModuleEmitter<'a> {
             CheckedExprKind::FieldAccess { target, field } => {
                 format!("{}.{}", self.emit_expr(target, prelude), to_pascal_case(field))
             }
-            CheckedExprKind::Call { callee, args } => {
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
                 let rendered_args: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, prelude))
+                    .collect();
+                format!(
+                    "__cap_{}.{}({})",
+                    capability.to_ascii_lowercase(),
+                    to_pascal_case(method),
+                    rendered_args.join(", ")
+                )
+            }
+            CheckedExprKind::Call { callee, args } => {
+                let mut rendered_args: Vec<String> = args
                     .iter()
                     .map(|a| self.emit_expr(a, prelude))
                     .collect();
                 match callee {
                     CallTarget::ModuleFunc { module_id, name } => {
                         let fname = self.qualified_func_name(*module_id, name);
+                        if let Some(target_fn) = self.program.modules[*module_id]
+                            .functions
+                            .iter()
+                            .find(|f| f.name == *name)
+                        {
+                            for (cap_name, _) in &target_fn.runtime_caps {
+                                rendered_args
+                                    .push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+                            }
+                        }
                         format!("{}({})", fname, rendered_args.join(", "))
                     }
                     CallTarget::External { name, .. } => {
                         format!("clarityExt_{}({})", name, rendered_args.join(", "))
+                    }
+                    CallTarget::CExtern {
+                        library, symbol, ..
+                    } => {
+                        format!(
+                            "func() any {{ panic(\"C FFI {}::{} requires clarity compile\") }}()",
+                            library, symbol
+                        )
                     }
                     CallTarget::Indirect(e) => {
                         let f = self.emit_expr(e, prelude);
@@ -1907,9 +2477,46 @@ impl<'a> GoModuleEmitter<'a> {
                             self.use_fmt();
                             format!("fmt.Println({})", rendered_args[0])
                         }
+                        BuiltinFunc::ReadFile => {
+                            let rt = self.use_rt();
+                            format!("{}.ReadFile({})", rt, rendered_args[0])
+                        }
+                        BuiltinFunc::WriteFile => {
+                            let rt = self.use_rt();
+                            format!("{}.WriteFile({}, {})", rt, rendered_args[0], rendered_args[1])
+                        }
+                        BuiltinFunc::ClockMs => {
+                            let rt = self.use_rt();
+                            format!("{}.ClockMs()", rt)
+                        }
+                        BuiltinFunc::ServeHttpOnce => {
+                            let rt = self.use_rt();
+                            format!(
+                                "{}.ServeHttpOnce({}, {})",
+                                rt, rendered_args[0], rendered_args[1]
+                            )
+                        }
+                        BuiltinFunc::CReadI64
+                        | BuiltinFunc::CWriteI64
+                        | BuiltinFunc::CReadF64
+                        | BuiltinFunc::CWriteF64
+                        | BuiltinFunc::CReadU8
+                        | BuiltinFunc::CWriteU8
+                        | BuiltinFunc::CReadCStr => {
+                            "func() any { panic(\"C memory intrinsics require clarity compile\") }()"
+                                .to_string()
+                        }
                         BuiltinFunc::ToText => {
                             let rt = self.use_rt();
                             format!("{}.ToText({})", rt, rendered_args[0])
+                        }
+                        BuiltinFunc::JsonEscape => {
+                            let rt = self.use_rt();
+                            format!("{}.JsonEscape({})", rt, rendered_args[0])
+                        }
+                        BuiltinFunc::SqlEscape => {
+                            let rt = self.use_rt();
+                            format!("{}.SqlEscape({})", rt, rendered_args[0])
                         }
                         BuiltinFunc::ParseWhole => {
                             let rt = self.use_rt();
@@ -2403,7 +3010,7 @@ impl<'a> GoModuleEmitter<'a> {
                     "func() []{out_gty} {{ __src := ({l}); __out := make([]{out_gty}, 0, len(__src)); for _, {v} := range __src {{ _ = {v}; {pre}__out = append(__out, {tr}) }}; return __out }}()"
                 )
             }
-            CheckedExprKind::SumOf { list, is_float } => {
+            CheckedExprKind::SumOf { list, is_float, .. } => {
                 let l = self.emit_expr(list, prelude);
                 let gty = if *is_float { "float64" } else { "int64" };
                 format!(
@@ -2472,7 +3079,449 @@ impl<'a> GoModuleEmitter<'a> {
                     "func() {gty} {{ __s := {s}; if {check_cond} {{ {b} := __s.Value(); _ = {b}; {inner_then} }}; {e_pre_s}return {e} }}()"
                 )
             }
+            CheckedExprKind::Resume(arg) => {
+                let a = self.emit_expr(arg, prelude);
+                format!("__resume({})", a)
+            }
+            CheckedExprKind::Handle {
+                capabilities,
+                bindings,
+                body,
+            } => {
+                let handled_caps: std::collections::BTreeSet<String> =
+                    capabilities.iter().cloned().collect();
+                let res_ty = self.go_type(&expr.ty);
+                let ret_sig = if expr.ty == Type::Nothing {
+                    "struct{}".to_string()
+                } else {
+                    res_ty.clone()
+                };
+                let mut code = format!("func() {} {{\n", ret_sig);
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    let cap_mod_id = binding.module_id.unwrap_or(self.module.id);
+                    let base_ty = self.go_capability_type(cap_mod_id, &binding.capability);
+                    let cap_var = format!("__cap_{}", binding.capability.to_ascii_lowercase());
+                    code.push_str(&format!(
+                        "\t{} := {}__EffectHandler[{}]{{\n",
+                        cap_var, base_ty, ret_sig
+                    ));
+                    let cap_def = binding.module_id.and_then(|mid| {
+                        self.program.modules[mid]
+                            .capabilities
+                            .iter()
+                            .find(|c| c.name == binding.capability)
+                    });
+                    for h in &binding.handlers {
+                        let op_ret = cap_def
+                            .and_then(|c| c.methods.iter().find(|m| m.name == h.name))
+                            .map(|m| m.return_type.clone())
+                            .unwrap_or(Type::Unknown);
+                        let mut ps: Vec<String> = h
+                            .params
+                            .iter()
+                            .map(|(n, t)| format!("{} {}", go_local_ident(n), self.go_type(t)))
+                            .collect();
+                        if op_ret == Type::Nothing {
+                            ps.push(format!("__resume func() {}", ret_sig));
+                        } else {
+                            ps.push(format!(
+                                "__resume func({}) {}",
+                                self.go_type(&op_ret),
+                                ret_sig
+                            ));
+                        }
+                        let saved_body = std::mem::take(&mut self.body);
+                        self.emit_stmts(&h.body, 2);
+                        let hbody_str = std::mem::replace(&mut self.body, saved_body);
+                        code.push_str(&format!(
+                            "\t\t{}: func({}) {} {{\n\t\t\t_ = __resume\n{}\t\t}},\n",
+                            to_pascal_case(&h.name),
+                            ps.join(", "),
+                            ret_sig,
+                            hbody_str
+                        ));
+                    }
+                    code.push_str("\t}\n");
+                    code.push_str(&format!("\t_ = {}\n", cap_var));
+                }
+                let id_k = if expr.ty == Type::Nothing {
+                    "func() struct{} { return struct{}{} }".to_string()
+                } else {
+                    format!("func(__v {}) {} {{ return __v }}", ret_sig, ret_sig)
+                };
+                let body_cps = self.emit_cps_stmts_go(
+                    body,
+                    &handled_caps,
+                    &id_k,
+                    &ret_sig,
+                    expr.ty == Type::Nothing,
+                    true,
+                );
+                code.push_str(&format!("\t{}\n}}()", body_cps));
+                code
+            }
         }
+    }
+
+    fn emit_cps_stmts_go(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        r_ty: &str,
+        ret_is_void: bool,
+        allow_tail_expr: bool,
+    ) -> String {
+        if stmts.is_empty() {
+            return if ret_is_void {
+                format!("return ({})()", k_expr)
+            } else {
+                format!("var __zero {}; return __zero", r_ty)
+            };
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_go(e, handled_caps, r_ty, &|_, v| {
+                format!("return ({})({})", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("return ({})()", k_expr),
+            CheckedStmtKind::Let { name, value, .. } => {
+                let is_discard = name == "_";
+                let ident = go_local_ident(name);
+                self.emit_cps_expr_go(value, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_stmts_go(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        r_ty,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    if is_discard {
+                        format!("_ = {}; {}", v, tail)
+                    } else {
+                        format!("{} := {}; _ = {}; {}", ident, v, ident, tail)
+                    }
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = go_local_ident(name);
+                self.emit_cps_expr_go(value, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_stmts_go(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        r_ty,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    format!("{} = {}; {}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => self.emit_cps_expr_go(condition, handled_caps, r_ty, &|this, c| {
+                if rest.is_empty() {
+                    let t = this.emit_cps_stmts_go(
+                        then_stmts,
+                        handled_caps,
+                        k_expr,
+                        r_ty,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    if let Some(es) = else_stmts {
+                        let e = this.emit_cps_stmts_go(
+                            es,
+                            handled_caps,
+                            k_expr,
+                            r_ty,
+                            ret_is_void,
+                            allow_tail_expr,
+                        );
+                        format!("if {} {{ {} }} else {{ {} }}", c, t, e)
+                    } else {
+                        format!("if {} {{ {} }}; var __zero {}; return __zero", c, t, r_ty)
+                    }
+                } else {
+                    let join = this.fresh_tmp("join");
+                    let tail = this.emit_cps_stmts_go(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        r_ty,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    let t_cont = if crate::codegen::stmts_always_return(then_stmts) {
+                        this.emit_cps_stmts_go(then_stmts, handled_caps, k_expr, r_ty, ret_is_void, false)
+                    } else {
+                        this.emit_cps_branch_with_join_go(then_stmts, handled_caps, k_expr, r_ty, &join)
+                    };
+                    let e_cont = if let Some(es) = else_stmts {
+                        if crate::codegen::stmts_always_return(es) {
+                            this.emit_cps_stmts_go(es, handled_caps, k_expr, r_ty, ret_is_void, false)
+                        } else {
+                            this.emit_cps_branch_with_join_go(es, handled_caps, k_expr, r_ty, &join)
+                        }
+                    } else {
+                        format!("return {}()", join)
+                    };
+                    format!(
+                        "{} := func() {} {{ {} }}; if {} {{ {} }} else {{ {} }}",
+                        join, r_ty, tail, c, t_cont, e_cont
+                    )
+                }
+            }),
+            CheckedStmtKind::Expr(e) if rest.is_empty() && allow_tail_expr && !ret_is_void => {
+                self.emit_cps_expr_go(e, handled_caps, r_ty, &|_, v| {
+                    format!("return ({})({})", k_expr, v)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_go(e, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_stmts_go(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        r_ty,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    format!("_ = {}; {}", v, tail)
+                })
+            }
+            _ => {
+                let saved_body = std::mem::take(&mut self.body);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.body, saved_body);
+                let tail = self.emit_cps_stmts_go(
+                    rest,
+                    handled_caps,
+                    k_expr,
+                    r_ty,
+                    ret_is_void,
+                    allow_tail_expr,
+                );
+                format!("{} {}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_branch_with_join_go(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        r_ty: &str,
+        join_fn: &str,
+    ) -> String {
+        if stmts.is_empty() {
+            return format!("return {}()", join_fn);
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_go(e, handled_caps, r_ty, &|_, v| {
+                format!("return ({})({})", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("return ({})()", k_expr),
+            CheckedStmtKind::Let { name, value, .. } => {
+                let is_discard = name == "_";
+                let ident = go_local_ident(name);
+                self.emit_cps_expr_go(value, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_go(rest, handled_caps, k_expr, r_ty, join_fn);
+                    if is_discard {
+                        format!("_ = {}; {}", v, tail)
+                    } else {
+                        format!("{} := {}; _ = {}; {}", ident, v, ident, tail)
+                    }
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = go_local_ident(name);
+                self.emit_cps_expr_go(value, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_go(rest, handled_caps, k_expr, r_ty, join_fn);
+                    format!("{} = {}; {}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_go(e, handled_caps, r_ty, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_go(rest, handled_caps, k_expr, r_ty, join_fn);
+                    format!("_ = {}; {}", v, tail)
+                })
+            }
+            _ => {
+                let saved_body = std::mem::take(&mut self.body);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.body, saved_body);
+                let tail = self.emit_cps_branch_with_join_go(rest, handled_caps, k_expr, r_ty, join_fn);
+                format!("{} {}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_expr_go(
+        &mut self,
+        expr: &CheckedExpr,
+        handled_caps: &std::collections::BTreeSet<String>,
+        r_ty: &str,
+        cont: &dyn Fn(&mut Self, String) -> String,
+    ) -> String {
+        if !crate::codegen::expr_needs_cps(self.program, expr, handled_caps) {
+            let mut pre = Vec::new();
+            let v = self.emit_expr(expr, &mut pre);
+            let pre_s = if pre.is_empty() {
+                String::new()
+            } else {
+                format!("{}; ", pre.join("; "))
+            };
+            return format!("{}{}", pre_s, cont(self, v));
+        }
+        match &expr.kind {
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
+                let cap_lower = capability.to_ascii_lowercase();
+                let mname = to_pascal_case(method);
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.go_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_go(args, handled_caps, r_ty, Vec::new(), &|this, mut vals| {
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("func() {} {{ {} }}", r_ty, cont_body)
+                    } else {
+                        format!(
+                            "func({} {}) {} {{ _ = {}; {} }}",
+                            res_var, res_ty, r_ty, res_var, cont_body
+                        )
+                    };
+                    vals.push(k_cb);
+                    format!("return __cap_{}.{}({})", cap_lower, mname, vals.join(", "))
+                })
+            }
+            CheckedExprKind::Call {
+                callee: CallTarget::ModuleFunc { module_id, name },
+                args,
+            } => {
+                let fname = self.qualified_func_name(*module_id, name);
+                let runtime_caps: Vec<String> = self.program.modules[*module_id]
+                    .functions
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.runtime_caps.iter().map(|(c, _)| c.clone()).collect())
+                    .unwrap_or_default();
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.go_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_go(args, handled_caps, r_ty, Vec::new(), &|this, mut vals| {
+                    for c in &runtime_caps {
+                        vals.push(format!("__cap_{}", c.to_ascii_lowercase()));
+                    }
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("func() {} {{ {} }}", r_ty, cont_body)
+                    } else {
+                        format!(
+                            "func({} {}) {} {{ _ = {}; {} }}",
+                            res_var, res_ty, r_ty, res_var, cont_body
+                        )
+                    };
+                    vals.push(k_cb);
+                    format!("return {}__cps[{}]({})", fname, r_ty, vals.join(", "))
+                })
+            }
+            CheckedExprKind::Binary { op, left, right } => {
+                let op = *op;
+                self.emit_cps_expr_go(left, handled_caps, r_ty, &|this, lhs| match op {
+                    BinaryOp::And => {
+                        let r_code = this.emit_cps_expr_go(right, handled_caps, r_ty, cont);
+                        let f_code = cont(this, "false".to_string());
+                        format!("if {} {{ {} }} else {{ {} }}", lhs, r_code, f_code)
+                    }
+                    BinaryOp::Or => {
+                        let t_code = cont(this, "true".to_string());
+                        let r_code = this.emit_cps_expr_go(right, handled_caps, r_ty, cont);
+                        format!("if {} {{ {} }} else {{ {} }}", lhs, t_code, r_code)
+                    }
+                    _ => this.emit_cps_expr_go(right, handled_caps, r_ty, &|this2, rhs| {
+                        let combined = match op {
+                            BinaryOp::Add | BinaryOp::JoinText => format!("({} + {})", lhs, rhs),
+                            BinaryOp::Sub => format!("({} - {})", lhs, rhs),
+                            BinaryOp::Mul => format!("({} * {})", lhs, rhs),
+                            BinaryOp::Div => format!("({} / {})", lhs, rhs),
+                            BinaryOp::Mod => format!("({} % {})", lhs, rhs),
+                            BinaryOp::Eq => format!("({} == {})", lhs, rhs),
+                            BinaryOp::Neq => format!("({} != {})", lhs, rhs),
+                            BinaryOp::Lt => format!("({} < {})", lhs, rhs),
+                            BinaryOp::Lte => format!("({} <= {})", lhs, rhs),
+                            BinaryOp::Gt => format!("({} > {})", lhs, rhs),
+                            BinaryOp::Gte => format!("({} >= {})", lhs, rhs),
+                            BinaryOp::And | BinaryOp::Or => unreachable!(),
+                        };
+                        cont(this2, combined)
+                    }),
+                })
+            }
+            CheckedExprKind::Unary { op, expr: inner } => {
+                let op = *op;
+                self.emit_cps_expr_go(inner, handled_caps, r_ty, &|this, v| {
+                    let combined = match op {
+                        UnaryOp::Neg => format!("(-({}))", v),
+                        UnaryOp::Not => format!("(!({}))", v),
+                    };
+                    cont(this, combined)
+                })
+            }
+            CheckedExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.emit_cps_expr_go(condition, handled_caps, r_ty, &|this, cond| {
+                let t = this.emit_cps_expr_go(then_expr, handled_caps, r_ty, cont);
+                let e = this.emit_cps_expr_go(else_expr, handled_caps, r_ty, cont);
+                format!("if {} {{ {} }} else {{ {} }}", cond, t, e)
+            }),
+            _ => {
+                let mut pre = Vec::new();
+                let v = self.emit_expr(expr, &mut pre);
+                cont(self, v)
+            }
+        }
+    }
+
+    fn emit_cps_args_go(
+        &mut self,
+        args: &[CheckedExpr],
+        handled_caps: &std::collections::BTreeSet<String>,
+        r_ty: &str,
+        acc: Vec<String>,
+        cont: &dyn Fn(&mut Self, Vec<String>) -> String,
+    ) -> String {
+        if args.is_empty() {
+            return cont(self, acc);
+        }
+        let first = &args[0];
+        let rest = &args[1..];
+        self.emit_cps_expr_go(first, handled_caps, r_ty, &|this, v| {
+            let mut next = acc.clone();
+            next.push(v);
+            this.emit_cps_args_go(rest, handled_caps, r_ty, next, cont)
+        })
     }
 
     fn qualified_func_name(&mut self, module_id: usize, name: &str) -> String {

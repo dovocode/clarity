@@ -1,0 +1,13 @@
+[project]
+name = "batteries-showcase"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/batteries-showcase"
+
+[targets.typescript]
+package_name = "batteries-showcase"
+
+[targets.rust]
+crate_name = "batteries_showcase"

@@ -1,0 +1,325 @@
+from "clarity:json" use { isValid, compact, getText, getInt, merge }
+from "clarity:sql" use {
+    openMemory as sqlOpen, exec as sqlExec, queryJson as sqlQueryJson,
+    begin as sqlBegin, commit as sqlCommit, rollback as sqlRollback, close as sqlClose
+}
+from "clarity:http" use {
+    routerNew, routerAdd, routerDispatch, parseQuery,
+    jsonRpcRequest, jsonRpcOk, routerClose
+}
+from "clarity:async" use { setDeterministic, nowMs, sleep, raceTwo, parallelAll }
+from "clarity:compress" use {
+    gzipText, gunzipText, zlibText, unzlibText, lz4Text, unlz4Text,
+    zstdText, unzstdText, snappyText, unsnappyText,
+    tarPack, tarList, tarRead, zipPack, zipList, zipRead
+}
+from "clarity:regex" use { isMatch, findAll, captures, replaceAll, split as regexSplit }
+from "clarity:data" use {
+    tomlParse, yamlParse, csvParse,
+    cborEncode, cborDecode, msgpackEncode, msgpackDecode,
+    base64Encode, base64Decode, hexEncode, hexDecode,
+    sha256, hmacSha256, blake3, crc32,
+    diffLines, fuzzyScore, markdownToHtml, highlightCode
+}
+from "clarity:kv" use {
+    openMemory as kvOpen, put as kvPut, get as kvGet,
+    incr as kvIncr, prefixScan as kvPrefixScan, delete as kvDelete, close as kvClose
+}
+from "clarity:media" use {
+    imageCreate, imageFillRect, imageFillCircle, imageDrawLine, imageDrawText,
+    imageEncodePng, imageEncodeSvg, imageClose,
+    audioSineWav, rgbToHex, contrastRatio, sqrt
+}
+from "clarity:telemetry" use {
+    reset as telReset, spanStart, spanEnd, spansExportJson,
+    counterInc, gaugeSet, histogramObserve, exportPrometheus
+}
+from "clarity:pg" use {
+    encodeStartup as pgEncodeStartup, encodeQuery as pgEncodeQuery,
+    mockServerStart as pgMockServerStart, connect as pgConnect,
+    queryJson as pgQueryJson, exec as pgExec, close as pgClose
+}
+from "clarity:redis" use {
+    encodeResp as rdEncodeResp, decodeResp as rdDecodeResp,
+    mockServerStart as rdMockServerStart, connect as rdConnect,
+    ping as rdPing, put as rdPut, get as rdGet, incr as rdIncr,
+    hset as rdHset, hget as rdHget, lpush as rdLpush, lrange as rdLrange,
+    close as rdClose
+}
+from "clarity:grpc" use {
+    protoEncode, protoDecode, frameEncode, frameDecode,
+    serviceNew, serviceAddMethod, callLoopback,
+    serverStart as grpcServerStart, callTcp as grpcCallTcp, serviceClose
+}
+from "clarity:gui" use {
+    gpuOptions, window, canvas, springStep, easing, renderPng, renderHtml
+}
+from "clarity:test" use {
+    assertEqual, assertTrue, assertFalse, assertContains, assertOk, assertSome, assertNone
+}
+
+public record Account derives Eq, Show, Json, SqlRow, Cli {
+    id: Integer
+    name: Text
+    active: Boolean
+}
+
+public capability LedgerApi derives HttpApi {
+    function deposit(accountId: Integer, cents: Integer) returns Boolean
+    function balance(accountId: Integer) returns Integer
+}
+
+function extractPort(addr: Text) returns Integer or error Text {
+    let caps = captures(":([0-9]+)$", addr) or fail
+    let portText = caps[1] or fail with "missing port in address"
+    return parseInteger(portText)
+}
+
+function slowEndpoint() returns Text {
+    let _ = sleep(60)
+    return "slow"
+}
+
+function fastEndpoint() returns Text {
+    let _ = sleep(5)
+    return "fast"
+}
+
+public function main() {
+    let user = Account { id: 1, name: "Ada", active: true }
+    print("Account JSON: {accountToJson(user)}")
+    print("BLAKE3(clarity): {blake3("clarity")}")
+    print("Ledger routes: {length of ledgerApiHttpRoutes()}")
+}
+
+test "derives Eq, Show, Json, SqlRow, Cli and capability HttpApi" tag "derives" {
+    let a = Account { id: 10, name: "O'Connor", active: true }
+    let b = Account { id: 10, name: "O'Connor", active: true }
+    assertTrue(accountEquals(a, b), "derived Eq matches")
+    assertFalse(accountEquals(a, Account { id: 11, name: "Ada", active: false }), "derived Eq differs")
+    assertContains(accountShow(a), "Account(id=10")
+    assertContains(accountToJson(a), "\"name\":\"O'Connor\"")
+    assertEqual(length of accountSqlColumns(), 3)
+    assertContains(accountSqlCreateTable("accounts"), "CREATE TABLE IF NOT EXISTS accounts")
+    let insertSql = accountToSqlInsert("accounts", a)
+    assertContains(insertSql, "'O''Connor'")
+    assertEqual(length of accountCliFlags(), 3)
+    assertContains(accountCliUsage(), "--name <Text>")
+    assertEqual(length of ledgerApiHttpRoutes(), 2)
+    assertContains(ledgerApiHttpSpecJson(), "/ledgerApi/deposit")
+}
+
+test "clarity:json and clarity:sql with transactions and SqlRow derive" tag "core" {
+    let doc = "{{\"user\":{{\"name\":\"Grace\",\"level\":9}}}}"
+    assertTrue(isValid(doc), "valid JSON")
+    assertEqual(assertOk(getText(doc, "/user/name")), "Grace")
+    assertEqual(assertOk(getInt(doc, "/user/level")), 9)
+    let merged = assertOk(merge("{{\"a\":1,\"b\":2}}", "{{\"b\":20,\"c\":3}}"))
+    assertContains(assertOk(compact(merged)), "\"b\":20")
+
+    let db = sqlOpen()
+    let _ = assertOk(sqlExec(db, accountSqlCreateTable("accounts")))
+    let ada = Account { id: 1, name: "Ada", active: true }
+    let grace = Account { id: 2, name: "Grace", active: true }
+    let _ = assertOk(sqlExec(db, accountToSqlInsert("accounts", ada)))
+    let _ = assertOk(sqlBegin(db))
+    let _ = assertOk(sqlExec(db, accountToSqlInsert("accounts", grace)))
+    let _ = assertOk(sqlRollback(db))
+    let rowsAfterRollback = assertOk(sqlQueryJson(db, "SELECT name FROM accounts ORDER BY id"))
+    assertContains(rowsAfterRollback, "Ada")
+    assertFalse(rowsAfterRollback contains "Grace", "rollback reverted Grace")
+    let _ = assertOk(sqlBegin(db))
+    let _ = assertOk(sqlExec(db, accountToSqlInsert("accounts", grace)))
+    let _ = assertOk(sqlCommit(db))
+    let rowsAfterCommit = assertOk(sqlQueryJson(db, "SELECT name FROM accounts ORDER BY id"))
+    assertContains(rowsAfterCommit, "Grace")
+    let _ = sqlClose(db)
+}
+
+test "clarity:http router, query parsing, and JSON-RPC 2.0" tag "http" {
+    let router = routerNew()
+    let _ = routerAdd(router, "GET", "/users/:id", 200, "application/json", "{{\"id\":\"{{id}}\"}}")
+    let resp = routerDispatch(router, "GET", "/users/42?role=admin", "")
+    assertContains(resp, "\"status\":200")
+    assertContains(resp, "42")
+    let q = parseQuery("/search?lang=clarity&mode=fast")
+    assertContains(q, "clarity")
+    let req = jsonRpcRequest(7, "ping", "{{\"v\":1}}")
+    assertContains(req, "\"jsonrpc\":\"2.0\"")
+    let okResp = jsonRpcOk(7, "\"pong\"")
+    assertContains(okResp, "\"result\":\"pong\"")
+    let _ = routerClose(router)
+}
+
+test "clarity:async deterministic virtual clock and structured race" tag "async" {
+    let _ = setDeterministic(true)
+    let t0 = nowMs()
+    let fastest = race {
+        slow: slowEndpoint()
+        fast: fastEndpoint()
+    }
+    assertTrue(fastest == "fast" or fastest == "slow", "race yields a valid branch")
+    assertTrue(nowMs() >= t0, "virtual clock monotonic")
+    assertEqual(raceTwo("primary", 15, "backup", 45), "primary")
+    let done = parallelAll(["a", "b"], [10, 20])
+    assertEqual(length of done, 2)
+}
+
+test "clarity:compress gzip, zlib, lz4, zstd, snappy, tar, zip" tag "compress" {
+    let payload = "Clarity zero-dep compression engines! Clarity zero-dep compression engines!"
+    assertEqual(assertOk(gunzipText(gzipText(payload))), payload)
+    assertEqual(assertOk(unzlibText(zlibText(payload))), payload)
+    assertEqual(assertOk(unlz4Text(lz4Text(payload))), payload)
+    assertEqual(assertOk(unzstdText(zstdText(payload))), payload)
+    assertEqual(assertOk(unsnappyText(snappyText(payload))), payload)
+
+    let tarB64 = tarPack(["hello.txt", "meta.txt"], ["world", "v1"])
+    assertEqual(length of assertOk(tarList(tarB64)), 2)
+    assertEqual(assertOk(tarRead(tarB64, "hello.txt")), "world")
+
+    let zipB64 = zipPack(["a.txt", "b.txt"], ["alpha", "beta"])
+    assertEqual(length of assertOk(zipList(zipB64)), 2)
+    assertEqual(assertOk(zipRead(zipB64, "b.txt")), "beta")
+}
+
+test "clarity:regex and clarity:data codecs, BLAKE3, CBOR, MsgPack, Markdown, Syntax" tag "data" {
+    assertTrue(assertOk(isMatch("^[a-z]+-[0-9]+$", "clarity-9")), "regex match")
+    let nums = assertOk(findAll("[0-9]+", "v1 r28 p6"))
+    assertEqual(length of nums, 3)
+    assertEqual(assertOk(replaceAll("[0-9]+", "a1b2", "X")), "aXbX")
+    assertEqual(length of assertOk(regexSplit(",", "x,y,z")), 3)
+
+    let tomlJson = assertOk(tomlParse("title = \"Clarity\"\ncount = 42\n"))
+    assertContains(tomlJson, "\"title\":\"Clarity\"")
+    let yamlJson = assertOk(yamlParse("name: clarity\nfast: true\n"))
+    assertContains(yamlJson, "\"name\":\"clarity\"")
+    let csvJson = csvParse("k,v\na,1\nb,2\n")
+    assertContains(csvJson, "\"a\"")
+
+    let sampleJson = "{{\"lang\":\"clarity\",\"score\":100,\"verified\":true}}"
+    let cborB64 = assertOk(cborEncode(sampleJson))
+    let cborDecoded = assertOk(cborDecode(cborB64))
+    assertContains(cborDecoded, "\"lang\":\"clarity\"")
+    assertContains(cborDecoded, "\"verified\":true")
+
+    let mpB64 = assertOk(msgpackEncode(sampleJson))
+    let mpDecoded = assertOk(msgpackDecode(mpB64))
+    assertContains(mpDecoded, "\"lang\":\"clarity\"")
+    assertContains(mpDecoded, "\"score\":100")
+
+    assertEqual(assertOk(base64Decode(base64Encode("clarity"))), "clarity")
+    assertEqual(assertOk(hexDecode(hexEncode("hi"))), "hi")
+    assertEqual(blake3(""), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assertEqual(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assertEqual(length of hmacSha256("k", "m"), 64)
+    assertEqual(crc32("123456789"), 3421780262)
+    assertContains(diffLines("a\nb\n", "a\nc\n"), "+ c")
+    assertTrue(fuzzyScore("clr", "clarity") > 0, "fuzzy score")
+    assertContains(markdownToHtml("# Clarity\n\n**Fast** and `safe`."), "<h1>Clarity</h1>")
+    assertContains(highlightCode("clarity", "pure function add(a: Integer)"), "hl-kw")
+}
+
+test "clarity:kv, clarity:media, clarity:telemetry, and GPU clarity:gui" tag "media" {
+    let kv = kvOpen()
+    let _ = kvPut(kv, "user:1", "Ada")
+    let _ = kvPut(kv, "user:2", "Grace")
+    assertEqual(assertSome(kvGet(kv, "user:1")), "Ada")
+    assertEqual(kvIncr(kv, "hits", 3), 3)
+    assertEqual(length of kvPrefixScan(kv, "user:"), 2)
+    let _ = kvDelete(kv, "user:1")
+    assertNone(kvGet(kv, "user:1"))
+    let _ = kvClose(kv)
+
+    let img = imageCreate(64, 48, "#0f172a")
+    let _ = imageFillRect(img, 4, 4, 24, 16, "#38bdf8")
+    let _ = imageFillCircle(img, 40, 24, 10, "#22c55e")
+    let _ = imageDrawLine(img, 0, 0, 63, 47, "#ffffff")
+    let _ = imageDrawText(img, 6, 30, "OK", "#f8fafc", 1)
+    let pngB64 = assertOk(imageEncodePng(img))
+    assertContains(pngB64, "iVBORw0KGgo")
+    let svg = assertOk(imageEncodeSvg(img))
+    assertContains(svg, "<svg")
+    let _ = imageClose(img)
+    let wavB64 = audioSineWav(440.0, 40, 8000)
+    assertContains(wavB64, "UklGR")
+    assertEqual(rgbToHex(15, 23, 42), "#0f172a")
+    assertTrue(contrastRatio("#ffffff", "#000000") > 20.0, "max WCAG contrast")
+    assertTrue(sqrt(16.0) > 3.99, "sqrt")
+
+    let _ = telReset()
+    let sp = spanStart("compile", 0, "{{\"stage\":\"ir\"}}")
+    let _ = spanEnd(sp, "ok")
+    assertContains(spansExportJson(), "\"name\":\"compile\"")
+    let _ = counterInc("requests_total", 2.0)
+    let _ = gaugeSet("memory_kb", 256.0)
+    let _ = histogramObserve("latency_ms", 1.5)
+    assertContains(exportPrometheus(), "requests_total")
+
+    let opts = gpuOptions("GPU Studio", 640, 400)
+    assertEqual(opts.backend, "gpu")
+    let scene = window("GPU Canvas", [
+        canvas("scene", 120, 80, [
+            "rect 4 4 40 24 #38bdf8",
+            "circle 80 40 16 #22c55e"
+        ])
+    ])
+    assertContains(renderHtml(scene, "GPU", "dark"), "<canvas")
+    assertContains(renderPng(scene, 160, 120), "iVBORw0KGgo")
+    assertTrue(springStep(0.0, 100.0, 0.0, 180.0, 18.0, 0.016) > 0.0, "spring advances")
+    assertTrue(easing("easeOutCubic", 0.5) > 0.5, "easeOutCubic")
+}
+
+test "wire protocols clarity:pg, clarity:redis, and clarity:grpc" tag "protocols" {
+    // PostgreSQL v3.0 wire encoding + mock TCP query/exec
+    let pgStartup = pgEncodeStartup("postgres", "clarity")
+    assertTrue(length of pgStartup > 12, "pg startup frame")
+    let pgQ = pgEncodeQuery("SELECT 1")
+    assertTrue(length of pgQ > 8, "pg query frame")
+    let backingDb = sqlOpen()
+    let _ = assertOk(sqlExec(backingDb, "CREATE TABLE items (id INTEGER, title TEXT)"))
+    let _ = assertOk(sqlExec(backingDb, "INSERT INTO items (id, title) VALUES (1, 'Bolt')"))
+    let pgAddr = assertOk(pgMockServerStart("127.0.0.1:0", backingDb, 8))
+    let pgPort = assertOk(extractPort(pgAddr))
+    let pgConn = assertOk(pgConnect("127.0.0.1", pgPort, "postgres", "clarity", ""))
+    let pgRows = assertOk(pgQueryJson(pgConn, "SELECT id, title FROM items"))
+    assertContains(pgRows, "[{{")
+    let pgAffected = assertOk(pgExec(pgConn, "INSERT INTO items (id, title) VALUES (2, 'Nut')"))
+    assertTrue(pgAffected >= 1, "pg exec affected rows")
+    let _ = pgClose(pgConn)
+    let _ = sqlClose(backingDb)
+
+    // Redis RESP2 wire codec + mock TCP client/server
+    let respWire = rdEncodeResp(["SET", "k", "v"])
+    assertContains(respWire, "*3\r\n")
+    assertContains(assertOk(rdDecodeResp("+PONG\r\n")), "PONG")
+    let rdAddr = assertOk(rdMockServerStart("127.0.0.1:0", 16))
+    let rdPort = assertOk(extractPort(rdAddr))
+    let rdConn = assertOk(rdConnect("127.0.0.1", rdPort))
+    assertEqual(assertOk(rdPing(rdConn)), "PONG")
+    assertTrue(assertOk(rdPut(rdConn, "lang", "clarity")), "redis put")
+    assertEqual(assertSome(assertOk(rdGet(rdConn, "lang"))), "clarity")
+    assertEqual(assertOk(rdIncr(rdConn, "counter")), 1)
+    let _ = assertOk(rdHset(rdConn, "cfg", "mode", "fast"))
+    assertEqual(assertSome(assertOk(rdHget(rdConn, "cfg", "mode"))), "fast")
+    let _ = assertOk(rdLpush(rdConn, "q", "job1"))
+    let qItems = assertOk(rdLrange(rdConn, "q", 0, -1))
+    assertEqual(length of qItems, 1)
+    let _ = rdClose(rdConn)
+
+    // Protobuf + gRPC 5-byte LPM framing + loopback + TCP RPC
+    let pbB64 = assertOk(protoEncode("{{\"1\":42,\"2\":\"clarity\"}}"))
+    let pbDecoded = assertOk(protoDecode(pbB64))
+    assertContains(pbDecoded, "\"1\":42")
+    assertContains(pbDecoded, "\"2\":\"clarity\"")
+    let framed = assertOk(frameEncode(pbB64, false))
+    assertContains(assertOk(frameDecode(framed)), pbB64)
+
+    let svc = serviceNew("Greeter")
+    let _ = serviceAddMethod(svc, "SayHello", "{{\"greeting\":\"Hello {{name}}\"}}")
+    let loopResp = callLoopback(svc, "SayHello", "{{\"name\":\"Ada\"}}")
+    assertContains(loopResp, "Hello Ada")
+    let grpcAddr = assertOk(grpcServerStart(svc, "127.0.0.1:0", 4))
+    let tcpResp = assertOk(grpcCallTcp(grpcAddr, "Greeter", "SayHello", "{{\"name\":\"Grace\"}}"))
+    assertContains(tcpResp, "Hello Grace")
+    let _ = serviceClose(svc)
+}

@@ -1,0 +1,13 @@
+[project]
+name = "gui-studio"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/gui-studio"
+
+[targets.typescript]
+package_name = "gui-studio"
+
+[targets.rust]
+crate_name = "gui_studio"

@@ -1,0 +1,11 @@
+id = "clarity"
+name = "Clarity"
+description = "Clarity language support with syntax highlighting and clarity lsp integration."
+version = "0.1.0"
+schema_version = 1
+authors = ["DovoCode"]
+repository = "https://github.com/dovocode/clarity"
+
+[language_servers.clarity-lsp]
+name = "Clarity Language Server"
+languages = ["Clarity"]

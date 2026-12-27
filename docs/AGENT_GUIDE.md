@@ -247,8 +247,15 @@ function extractHost(raw: Text) returns Text or error Text {
 | `E318` | Mutating a `List` or `Map` while iterating over it |
 | `E319` | `await` / `await for` outside `async function` / `stream function` |
 | `E320` / `E321` | `emit` outside `stream function`, or returning a value inside `stream function` |
+| `E325` / `E326` | Missing capability (`uses` / `provide` / `handle`), or effectful/async/external call inside a `pure` function |
+| `E327` | `resume(...)` called outside a `handle` effect handler |
 | `E401` / `E402` | Missing target binding / conflicting cross-target binding signature |
 | `E501` | Host type-checker error (`tsc`, `go build`/`go vet`, `cargo check`) mapped back to `.clarity` line |
+| `E601` / `E602` | Disproved `ensure` postcondition / return refinement (`E601`) or call `require` / parameter refinement (`E602`) with minimal counterexample |
+| `E603` / `E604` | Disproved record `invariant` (`E603`) or inline `prove` assertion (`E604`) |
+| `E605` / `E606` | Possible division/modulo by zero (`E605`) or JavaScript safe-integer overflow (`E606` with `--check-js-safe-int`) |
+| `E607` / `E608` | Model property violation with shortest finite or lasso counterexample (`E607`), or model state bound reached (`E608`) |
+| `E609` | Property test failure with shrunk counterexample and deterministic `clr1_...` replay token |
 
 ---
 
@@ -293,3 +300,221 @@ git difftool -y -x 'clarity diff'
 - For a single recognized integer comparison, the compact view shows outcomes around the boundary. They describe the comparison alone. Native changes to percentage rates, row limits and concurrency limits also get concrete summaries.
 - If the translations are identical, an edit involves TypeScript null or undefined, or translation warnings make the change uncertain, inspect the original lines. Translation is heuristic. The original source remains authoritative.
 - **Output formats**: `text` (auto-colored in terminals, `--no-color` to disable), `markdown` (GitHub PR comment ready), and self-contained `html` (`--out <file>`).
+- **Formal semantic diff (`--prove`)**: Pass `--prove` (optionally with `--solver dvc4|auto|z3|cvc5`) to prove per-function refactor equivalence (`PROVED EQUIVALENT`) or produce exact minimal counterexample inputs with `before` and `after` outputs (`BEHAVIOR CHANGED`).
+
+---
+
+## 10. Formal Verification & `dvc4` (`clarity verify`)
+
+Clarity ships with its own zero-dependency, `#![forbid(unsafe_code)]` CDCL(T) + exact rational Simplex + array/sequence (`QF_ALIA`) theorem prover named **`dvc4`** (Dovo Verification Core 4), available both in-process inside `clarity verify` / `clarity lsp` / `clarity diff --prove` and as a standalone SMT-LIB2 CLI binary (`dvc4`). Optional external SMT-LIB2 solvers (`z3`, `cvc5`) are also supported via `--solver auto|dvc4|z3|cvc5`.
+
+```bash
+# Verify contracts, refinements, loop invariants, models, and property tests with dvc4
+clarity verify examples/formal-verification --solver dvc4
+clarity verify examples/formal-verification --emit-smtlib --check-js-safe-int --mermaid ./diagrams --conformance ./conformance --format json
+
+# Replay a shrunk property failure deterministically
+clarity verify src/main.clarity --replay clr1_...
+
+# Run the standalone dvc4 SMT-LIB2 solver binary
+dvc4 query.smt2
+dvc4 --in < query.smt2
+```
+
+### Refinements, Contracts, Invariants, and Capabilities
+
+```clarity
+public type Percentage = Integer where value is between 0 and 100
+public type PositiveCents = Integer where value is positive
+public type Month = Integer where value is between 1 and 12
+
+public record PriceQuote {
+    subtotal: PositiveCents
+    discount: Percentage
+    total: Integer
+    invariant total is at least 0
+    invariant total is at most subtotal
+}
+
+public pure function applyDiscount(cents: PositiveCents, discount: Percentage) returns Integer
+    ensure result is at least 0
+    ensure result is at most cents
+{
+    return cents minus discount percent rounded to nearest
+}
+
+public capability Audit {
+    function formatTag(label: Text) returns Text
+}
+
+public pure function countSteps(n: Integer) returns Integer
+    require n is at least 0
+    ensure result == n
+{
+    mutable total = 0
+    for each i from 0 to n invariant total == i and i is at least 0 {
+        set total to total + 1
+    }
+    prove total == n
+    return total
+}
+
+public function formatReceipt(cents: PositiveCents, discount: Percentage) returns Text
+    uses { Audit }
+{
+    let tag = Audit.formatTag("quote")
+    return "{tag} total={applyDiscount(cents, discount)}"
+}
+```
+
+- **Refinement-aware Maranget exhaustiveness**: matching on a bounded refined integer type such as `Month` (`1..=12`) is statically exhaustive when all 12 values are covered, with no catch-all arm needed. Missing any value reports the exact missing integer in `E310`.
+- **Loop invariants and array/list theory**: attach `invariant <expr>` clauses to `while` and `for each` loops (`E610` verifies both entry base case and inductive step). `dvc4` natively models `List` lengths (`size of`), `append`, `from ... take`, and `item ... of ... or default` using `QF_ALIA` read-over-write and length axioms.
+- **Runtime capability handlers**: declare typed effect interfaces with `[public] capability Name { function method(...) returns T }`. `pure function` bans `async`, `uses`, `print`, capability method calls, external host calls, and `provide` (`E326`). Effectful functions declare `uses { Name }`, call `Name.method(...)`, and callers either propagate `uses { Name }` or supply a concrete lexical handler via `provide { Name: { function method(...) { ... } } } { ... }` (`E325`), compiled to idiomatic typed interfaces/structs across TypeScript, Go, and Rust.
+
+### Declarative State-Machine Models (`model`)
+
+```clarity
+public model Airlock {
+    state {
+        outerOpen: Boolean = false
+        innerOpen: Boolean = false
+        pressurized: Boolean = true
+    }
+
+    always "doors never both open": not (outerOpen and innerOpen)
+    always eventually "can return to pressurized": pressurized
+    when outerOpen leads to not outerOpen
+    no deadlock
+    fairness strong
+
+    transition openOuter when not innerOpen and not pressurized { set outerOpen to true }
+    transition closeOuter when outerOpen { set outerOpen to false }
+    transition depressurize when not outerOpen and not innerOpen and pressurized { set pressurized to false }
+    transition repressurize when not outerOpen and not innerOpen and not pressurized { set pressurized to true }
+}
+```
+
+- `clarity verify` exhaustively explores the state graph with BFS (shortest finite counterexamples for `always` and `no deadlock`) and iterative Tarjan SCC liveness checking (`eventually`, `always eventually`, `when ... leads to ...` under `fairness none|weak|strong`, producing exact lasso counterexamples).
+- `clarity build` compiles verified `model` declarations directly into production TypeScript, Go, and Rust state-machine types and step functions (`<Name>State`, `<Name>Action`, `create<Name>`/`create_<snake>`, `step<Name>`/`step_<snake>`).
+- `clarity verify <path> --conformance <dir>` generates runnable TypeScript (`tsc --strict` + `node`), Go (`go test`), and Rust (`cargo test`) conformance suites that test every reachable state, enabled transition, and disabled guard against the generated production code.
+
+### Deterministic Shrinking Property Tests (`property`)
+
+```clarity
+property "clampPercent stays in range" trials 200 seed 42 for (raw: Integer in -500..=500) {
+    let pct = clampPercent(raw)
+    prove pct is between 0 and 100
+}
+```
+
+Supports `Integer`, `Boolean`, `Text`, `List of T`, `optional T`, `record`, and `choice` generators with structural delta/binary shrinking. Any failing trial is shrunk to a minimal counterexample and emits a deterministic `clr1_...` replay token for `clarity verify <path> --replay <token>`.
+
+---
+
+## 11. Native Compiler, Proof-Carrying Binaries & Resumable Algebraic Effects
+
+### Direct Native Linux x86_64 ELF64 & WebAssembly 1.0 (`clarity compile` / `clarity inspect`)
+
+Clarity compiles directly from typed SSA MIR to standalone Linux `x86_64` ELF64 executables and WebAssembly 1.0 (`.wasm`) modules with zero external dependencies (no LLVM, no `cc`, no `as`, no `ld`, no `libc`).
+
+```bash
+# Verify, optimize with dvc4 proof-guided passes + translation validation, and emit proof-carrying ELF64 + Wasm
+clarity compile examples/formal-verification -o ./fv-native --emit-wasm ./fv.wasm --verify-opt
+
+# Execute directly or run via clarity run
+./fv-native
+clarity run examples/formal-verification --target native
+clarity run examples/formal-verification --target wasm
+
+# Verify embedded BLAKE3 Merkle proof certificate offline (fails on any tamper)
+clarity inspect ./fv-native
+clarity inspect ./fv.wasm
+```
+
+- **Proof-Carrying Optimization (`ir::opt`)**: Uses `dvc4` to eliminate statically proved `AssertNonZero` / `AssertInBounds` runtime checks and prune impossible branches, while preserving runtime traps on unproved paths.
+- **Alive2-Style Translation Validation (`--verify-opt` / `--cert`)**: Proves pre-optimization and post-optimization IR equivalence for pure integer/boolean functions with `dvc4`, failing compilation if any mismatch occurs.
+- **BLAKE3 Content-Addressed Proof Certificates (`formal::cas`)**: Embeds a tamper-evident BLAKE3 Merkle certificate (canonical AST hash, canonical IR hash, per-function hashes, contract/model/check/TV counts) into an ELF `PT_NOTE` (`CLARITY`) segment and a Wasm `clarity.proof` custom section.
+
+### Resumable Algebraic Effects (`handle` / `resume`)
+
+In addition to lexical `provide` handlers, `handle` gives effect handlers a first-class delimited continuation `resume(...)` across TypeScript, Go, Rust (`#![forbid(unsafe_code)]`), native Linux `x86_64` ELF64, and WebAssembly 1.0:
+
+```clarity
+public capability Flip {
+    function coin() returns Boolean
+}
+
+function chooseSum() returns Integer uses Flip {
+    let a = if Flip.coin() { 10 } else { 20 }
+    let b = if Flip.coin() { 1 } else { 2 }
+    return a + b
+}
+
+function main() {
+    let total = handle {
+        Flip: {
+            function coin() returns Integer {
+                let t = resume(true)
+                let f = resume(false)
+                return t + f
+            }
+        }
+    } {
+        return chooseSum()
+    }
+    print("total={total}") // total=66
+}
+```
+
+- **Zero-shot abort**: Return from the handler without calling `resume(...)` to short-circuit the computation.
+- **One-shot intercept/transform**: Call `resume(value)` once to supply or transform the effect result.
+- **Multi-shot resume**: Call `resume(...)` multiple times to branch and combine multiple execution paths (nondeterminism, search, backtracking).
+- **Zero overhead when unused**: Selective CPS lowering only transforms functions whose runtime capabilities are handled by a `handle` block.
+
+---
+
+## 12. Built-In Testing Framework, TUI/GUI Libraries, Bundled Docs & `clarity learn`
+
+### First-Class Unit Tests (`test "..."` + `clarity:test`)
+
+```clarity
+from "clarity:test" use { assertEqual, assertSnapshot, assertOk }
+
+test "adds numbers" tag "unit" {
+    assertEqual(2 + 2, 4)
+}
+
+skip test "pending hook" tag "slow" {
+    assertEqual(1, 2)
+}
+```
+
+- Run unit tests together with SMT contracts, models, properties, and static budgets via `clarity test <path>` (incrementally cached by BLAKE3).
+- Run across host target test frameworks with `--target ts` (`node:test`), `--target go` (`go test`), `--target rust` (`cargo test`), or `--target all`.
+- Filter by name or tag with `-k <query>` / `-k "#tag"` and export CI XML with `--junit <file>`.
+
+### Terminal UI (`clarity:tui`) and Graphical UI (`clarity:gui`)
+
+- **`clarity:tui`**: Zero-dependency ANSI/Unicode widgets (`panel`, `column`, `row`, `heading`, `badge`, `progress`, `list`, `tabs`, `table`, `inputBox`, `keyHints`), raw TTY event loop (`runApp`), and deterministic headless testing (`stepApp`, `renderText`, `renderAnsi`) across Clarity, TypeScript, Go, and Rust.
+- **`clarity:gui`**: Zero-dependency declarative desktop and local-web UI (`window`, `card`, `column`, `row`, `heading`, `text`, `badge`, `button`, `input`, `checkbox`, `select`, `slider`, `progress`, `table`, `tabs`, `modal`, `barChart`).
+  - Default backend (`defaultOptions`): native OS GUI bindings (Linux GTK3 with Tk fallback, macOS Cocoa/AppKit via JXA, Windows WinForms via PowerShell).
+  - Opt-in web-engine shells: `chromiumOptions(...)` launches host Chromium/Chrome/Edge/Brave in frameless `--app=` mode; `electronOptions(...)` launches a hardened Electron `BrowserWindow` over a token-authenticated `127.0.0.1` loopback bridge.
+  - Headless & deterministic tests: `headlessOptions(...)`, `CLARITY_GUI_HEADLESS=1`, `detectBackends()`, `stepApp`, `renderTree`, and `renderHtml`.
+
+### Bundled Offline Docs and Interactive Curriculum
+
+- `clarity docs [topic|E-code] [--list] [--search <query>] [--all] [--format text|markdown|html] [--out <file>]` (`clarity guide` alias): Offline documentation covering all guide topics, embedded repo guides, and every diagnostic from `E101` to `E615`.
+- `clarity learn [list|start|check|hint|solution|reset] [lesson|--all] [--apply] [--dir <path>]`: Interactive 15-lesson curriculum (TUI on TTY, scriptable CLI in scripts) verified live by the real Clarity compiler, unit test runner, property engine, and `dvc4` SMT/model checker.
+
+---
+
+## 13. Batteries-Included Stdlib, Zero-Linker C FFI, Derives, `race`, Self-Hosting Compiler & Multi-Editor Support
+
+- **14 zero-dependency battery modules** (17 total `clarity:*` modules): `clarity:json`, `clarity:sql` (B-Tree and `UNIQUE` secondary indexes, `EXPLAIN`, `UPDATE`, `DELETE`, `JOIN`/`LEFT JOIN`, `GROUP BY` aggregates, transactions, CRC-32 ACID WAL + `checkpoint` across Rust, TypeScript, and Go), `clarity:http` (HTTP/1.1, chunked HTTPS, RFC 9113 HTTP/2 `h2c` and verified TLS 1.3 `h2s` with ALPN `"h2"` + RFC 7541 Huffman HPACK across Rust, TypeScript `node:http2`, and Go, plus JSON-RPC 2.0), `clarity:tls` (RFC 8446 TLS 1.3 with constant-time bitsliced `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`, branchless GHASH, X25519, HKDF-SHA256/SHA384, bidirectional HelloRetryRequest, Mutual TLS 1.3 `connectMtls`/`httpsFetchMtls`, RFC 5280 X.509 v3 chain verification with Ed25519, ECDSA P-256/P-384, RSA-PSS/PKCS1, `directoryName` constraints, RFC 6960 OCSP + RFC 5280 CRL `checkRevocation`, OS root CAs, ALPN, and full TypeScript/Go target parity including constant-time Go Poly1305), `clarity:async`, `clarity:compress` (Deflate/Zlib/Gzip/full RFC 8878 Zstd compressed-block decoding across Rust, TypeScript, and Go/Snappy/LZ4/TAR/ZIP), `clarity:regex` (linear-time PikeVM), `clarity:data` (TOML/YAML/CSV/CBOR/MessagePack/BLAKE3/SHA-256/diff/fuzzy/Markdown/syntax), `clarity:kv`, `clarity:media` (PNG/SVG/WAV/color/math), `clarity:telemetry`, `clarity:pg` (real TCP PG v3.0 + RFC 5802 SCRAM-SHA-256 + SQL bridge across Rust, TypeScript, and Go), `clarity:redis` (real TCP RESP2 across Rust, TypeScript, and Go), and `clarity:grpc` (Protobuf + LPM + HTTP/2 gRPC with `grpc-status` trailers).
+- **Direct-native & Wasm `clarity:*` execution and uniform exit codes**: `clarity compile` lowers all `clarity:*` and `node:*` built-ins across all five binary targets (Linux x86_64 ELF64, Linux ARM64 ELF64, macOS ARM64 Mach-O, Windows PE32+ including native `WS2_32.dll` `serveHttpOnce`, and WebAssembly `clarity_host.call`) backed by the binary-framed `clarity __native-rt` coprocessor while preserving embedded proof certificates. Returning an `Integer` from `main()` sets the process exit status uniformly across `clarity run` (interpreter, `--target native`, `--target wasm`) and all five standalone binary targets.
+- **Quad-platform zero-linker C FFI (`from c "<lib>"`)**: Declarative `from c "<lib>" { record ...; function ... }` supports signed 32-bit `Int32`/`CInt` (`int32_t`/`int` with sign-extended returns, 4-byte struct packing, and callback parameters), C-layout structs (including nested structs and HFA doubles), W^X AOT C-to-Clarity function-pointer callbacks (named functions and non-capturing lambdas, including `qsort`), variadic C functions (`...`, e.g. `snprintf`), and direct C memory intrinsics (`c_read_i64`, `c_write_i64`, `c_read_f64`, `c_write_f64`, `c_read_u8`, `c_write_u8`, `c_read_cstr`) across zero-linker dynamic ELF64 on Linux x86_64 and ARM64, signed dynamic Mach-O on macOS ARM64 (`__DATA,__got`, `LC_LOAD_DYLIB`, `LC_DYLD_INFO_ONLY`, Apple stack-variadic ABI, `LC_CODE_SIGNATURE`), multi-DLL PE32+ on Windows x64, and Wasm (`memory`, `clarity_alloc`, `__indirect_function_table`, `va_list`), with automatic `Text` <-> C string conversion across System V AMD64, AAPCS64, Microsoft x64, and Wasm32 ABIs.
+- **Compile-time derives**: `record R derives Eq, Show, Json, SqlRow, Cli` generates `<r>Equals`, `<r>Show`, `<r>ToJson`, `<r>SqlColumns`, `<r>SqlCreateTable`, `<r>ToSqlInsert`, `<r>CliFlags`, and `<r>CliUsage`. `capability C derives HttpApi` generates `<c>HttpRoutes` and `<c>HttpSpecJson`.
+- **Structured `race { ... }`**: Evaluates competing branches and binds the winning result across Clarity (deterministic virtual-clock winner when `setDeterministic(true)` is enabled), TypeScript, Go, Rust, and native IR.
+- **`clarity:gui` GPU canvas and motion**: `gpuOptions`, `canvas`, `springStep`, `easing`, and headless `renderPng` work across all targets with automatic headless fallback on display-less Linux hosts.
+- **Self-hosting compiler (`compiler/`)**: Clarity-in-Clarity compiler (`tokenize` -> `parseFunctions` -> `checkFunctions` -> `emitIr` / `emitTypeScript` / `emitGo` / `emitRust` + BLAKE3 hash) with `dvc4` proofs and 4-target test parity.
+- **Editors (`editors/`)**: Packages and configs for VS Code, Zed, Neovim, and Sublime Text wired to `clarity lsp`.

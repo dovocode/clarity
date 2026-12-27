@@ -1,0 +1,110 @@
+from "clarity:gui" use {
+    GuiNode, GuiEvent,
+    defaultOptions, chromiumOptions, electronOptions, headlessOptions,
+    window, card, row, heading, text, badge, divider,
+    button, checkbox, slider, progress, table, barChart,
+    event, detectBackends, renderTree, renderHtml, stepApp, runApp
+}
+from "clarity:test" use { assertContains, assertEqual }
+
+public record StudioState {
+    releaseCount: Integer
+    verifyContracts: Boolean
+    workers: Integer
+}
+
+public function initialStudio() returns StudioState {
+    return StudioState {
+        releaseCount: 2,
+        verifyContracts: true,
+        workers: 4
+    }
+}
+
+public function viewStudio(s: StudioState) returns GuiNode {
+    let modeBadge = if s.verifyContracts { "dvc4 Proved" } else { "Unverified" }
+    let modeTone = if s.verifyContracts { "success" } else { "warning" }
+    return window("Clarity Release Studio", [
+        card("Verification Summary", [
+            heading("Clarity Release Studio"),
+            row([
+                badge(modeBadge, modeTone),
+                text("Shipped builds: {s.releaseCount}"),
+                text("Workers: {s.workers}")
+            ]),
+            divider(),
+            row([
+                button("ship", "Ship Verified Build", "primary"),
+                checkbox("verify", "Require dvc4 proofs", s.verifyContracts)
+            ]),
+            slider("workers", "Parallel Workers", s.workers, 1, 16),
+            progress("Quarterly Target", s.releaseCount, 10)
+        ]),
+        card("Target Matrix", [
+            table(
+                ["Target", "Backend", "Dependencies"],
+                [
+                    ["Clarity Runtime", "Native OS / Chromium / Electron", "0"],
+                    ["TypeScript", "Native OS / Chromium / Electron", "0"],
+                    ["Go", "Native OS / Chromium / Electron", "0"],
+                    ["Rust", "Native OS / Chromium / Electron", "0"]
+                ]
+            ),
+            barChart("Checks Passed", ["Unit", "Contracts", "Models"], [12, 8, 4])
+        ])
+    ])
+}
+
+public function updateStudio(s: StudioState, ev: GuiEvent) returns optional StudioState {
+    if ev.actionId == "ship" {
+        return some(s with { releaseCount: s.releaseCount + 1 })
+    }
+    if ev.actionId == "verify" {
+        return some(s with { verifyContracts: ev.value == "true" })
+    }
+    if ev.actionId == "workers" {
+        let parsed = parseInteger(ev.value) or default s.workers
+        return some(s with { workers: parsed })
+    }
+    return some(s)
+}
+
+public function main() {
+    // Default uses native OS GUI bindings (GTK3/Tk, Cocoa/AppKit, WinForms).
+    // Opt in to Chromium or Electron via chromiumOptions(...) / electronOptions(...)
+    // or CLARITY_GUI_BACKEND=chromium|electron|headless.
+    let opts = defaultOptions("Clarity Release Studio")
+    let res = runApp(opts, initialStudio(), viewStudio, updateStudio)
+    check res {
+        when ok(summary) => print(summary)
+        when error(reason) => print("GUI notice: {reason}")
+    }
+}
+
+test "gui studio supports native default and opt-in chromium or electron" tag "gui" {
+    assertEqual(defaultOptions("Studio").backend, "native")
+    assertEqual(chromiumOptions("Studio", 1024, 720).backend, "chromium")
+    assertEqual(electronOptions("Studio", 1024, 720).backend, "electron")
+    assertEqual(headlessOptions("Studio").backend, "headless")
+    let backends = detectBackends()
+    assertContains(backends.active, "")
+}
+
+test "gui studio event replay updates widget tree and html" tag "gui" {
+    let finalNode = stepApp(
+        initialStudio(),
+        [
+            event("click", "ship", ""),
+            event("slide", "workers", "8")
+        ],
+        viewStudio,
+        updateStudio
+    )
+    let tree = renderTree(finalNode)
+    let html = renderHtml(finalNode, "Clarity Release Studio", "dark")
+    assertContains(tree, "Shipped builds: 3")
+    assertContains(tree, "Workers: 8")
+    assertContains(tree, "Badge[success] \"dvc4 Proved\"")
+    assertContains(html, "Ship Verified Build")
+    assertContains(html, "Target Matrix")
+}

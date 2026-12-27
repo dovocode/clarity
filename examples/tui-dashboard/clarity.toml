@@ -1,0 +1,13 @@
+[project]
+name = "tui-dashboard"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/tui-dashboard"
+
+[targets.typescript]
+package_name = "tui-dashboard"
+
+[targets.rust]
+crate_name = "tui_dashboard"

@@ -1,0 +1,83 @@
+from "clarity:test" use {
+    assertEqual, assertNotEqual, assertTrue, assertFalse,
+    assertContains, assertBetween, assertOk, assertError,
+    assertSome, assertNone, assertSnapshot
+}
+
+public record LineItem {
+    title: Text
+    priceCents: Integer
+    quantity: Integer
+}
+
+public pure function clampDiscount(pct: Integer) returns Integer
+    ensure result is at least 0
+    ensure result is at most 100
+{
+    if pct < 0 { return 0 }
+    if pct > 100 { return 100 }
+    return pct
+}
+
+public function subtotalCents(items: List of LineItem) returns Integer or error Text {
+    require items is not empty otherwise fail with "Cart cannot be empty"
+    return from items
+        sum priceCents * quantity
+}
+
+public function findTitle(items: List of LineItem, index: Integer) returns optional Text {
+    return items[index]?.title
+}
+
+public function formatInvoice(customer: Text, totalCents: Integer) returns Text {
+    return "Customer: {customer}\nTotal: {totalCents} cents"
+}
+
+public function main() {
+    let items = [
+        LineItem { title: "Clarity Handbook", priceCents: 2500, quantity: 2 },
+        LineItem { title: "Sticker Pack", priceCents: 500, quantity: 1 }
+    ]
+    let total = subtotalCents(items) or default 0
+    print(formatInvoice("Dominic", total))
+}
+
+property "clampDiscount always produces 0..=100" trials 150 seed 11 for (raw: Integer in -400..=400) {
+    let bounded = clampDiscount(raw)
+    prove bounded is between 0 and 100
+}
+
+test "subtotal sums items accurately" tag "unit" {
+    let items = [
+        LineItem { title: "A", priceCents: 1200, quantity: 2 },
+        LineItem { title: "B", priceCents: 350, quantity: 3 }
+    ]
+    let total = assertOk(subtotalCents(items))
+    assertEqual(total, 3450)
+    assertNotEqual(total, 0)
+    assertBetween(total, 3000, 4000)
+}
+
+test "empty cart returns typed error" tag "unit" {
+    let empty: List of LineItem = []
+    let msg = assertError(subtotalCents(empty))
+    assertEqual(msg, "Cart cannot be empty")
+}
+
+test "optional lookups handle present and missing indexes" tag "unit" {
+    let items = [LineItem { title: "Keyboard", priceCents: 9900, quantity: 1 }]
+    assertEqual(assertSome(findTitle(items, 0)), "Keyboard")
+    assertNone(findTitle(items, 4))
+    assertTrue(clampDiscount(150) == 100, "upper bound")
+    assertFalse(clampDiscount(-5) < 0, "lower bound")
+}
+
+test "invoice snapshot matches expected layout" tag "snapshot" {
+    let text = formatInvoice("Ada", 5500)
+    assertContains(text, "Ada")
+    assertSnapshot("invoice", text, "Customer: Ada\nTotal: 5500 cents")
+}
+
+skip test "placeholder skipped integration test" tag "slow" {
+    assertTrue(false, "skipped by design")
+}

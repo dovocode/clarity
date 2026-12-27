@@ -1,0 +1,40 @@
+%YAML 1.2
+---
+name: Clarity
+file_extensions: [clarity]
+scope: source.clarity
+
+contexts:
+  main:
+    - match: '//.*$'
+      scope: comment.line.double-slash.clarity
+    - match: '/\*'
+      push: block_comment
+    - match: '"'
+      push: string
+    - match: '\b(public|pub|pure|linear|record|choice|class|type|capability|model|property|test|skip|tag|derives|deriving|function|fn|to|async|stream|from|use|as|transpile|wasm|native)\b'
+      scope: storage.type.clarity
+    - match: '\b(if|then|else|otherwise|match|check|when|where|for|each|in|while|repeat|times|return|continue|break|together|race|provide|with|require|ensure|prove|decreases|budget|uses|let|var|mutable|const|set|append|or|and|not|fail|succeed|default)\b'
+      scope: keyword.control.clarity
+    - match: '\b(Integer|Whole|Decimal|Float|Number|Text|String|Boolean|Flag|Nothing|List|Map|Optional|Result)\b'
+      scope: support.type.clarity
+    - match: '\b(true|false|none|ok|some|error)\b'
+      scope: constant.language.clarity
+    - match: '\b\d+(\.\d+)?\b'
+      scope: constant.numeric.clarity
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: entity.name.type.clarity
+
+  block_comment:
+    - meta_scope: comment.block.clarity
+    - match: '\*/'
+      pop: true
+    - match: '/\*'
+      push: block_comment
+
+  string:
+    - meta_scope: string.quoted.double.clarity
+    - match: '\\[nrt\\"{}]'
+      scope: constant.character.escape.clarity
+    - match: '"'
+      pop: true

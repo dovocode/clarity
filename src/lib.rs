@@ -1,20 +1,34 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod backend;
 pub mod checker;
 pub mod cli;
 pub mod codegen;
 pub mod diagnostics;
+pub mod docs;
+pub mod dvc4;
+pub mod formal;
 pub mod go_runner;
+pub mod gui_host;
 pub mod host_go;
+pub mod ir;
+pub mod learn;
 pub mod lexer;
 pub mod lsp;
 pub mod migrate;
 pub mod native_bridge;
+pub mod native_rt;
 pub mod node_compat;
 pub mod parser;
 pub mod project;
 pub mod review;
+pub mod runtime;
+pub mod std_pkgs;
+pub mod stdlib;
+pub mod stdlib_batteries;
+pub mod store;
+pub mod tui_host;
 pub mod types;
 pub mod verify;
 pub mod wasm_bridge;
@@ -92,4 +106,25 @@ pub fn build_targets(
         .iter()
         .map(|&target| codegen::generate_for_target(program, target))
         .collect()
+}
+
+pub fn verify_path(
+    input_path: &Path,
+    targets: &[Target],
+    options: &formal::FormalVerifyOptions,
+) -> Result<(SourceMap, CheckedProgram, formal::FormalVerifyReport), (SourceMap, Vec<Diagnostic>)> {
+    let (sources, program) = compile_path(input_path, targets)?;
+    let report = formal::verify_program(&program, options);
+    Ok((sources, program, report))
+}
+
+pub fn verify_source(
+    name: &str,
+    source: &str,
+    targets: &[Target],
+    options: &formal::FormalVerifyOptions,
+) -> Result<(SourceMap, CheckedProgram, formal::FormalVerifyReport), (SourceMap, Vec<Diagnostic>)> {
+    let (sources, program) = compile_source(name, source, targets)?;
+    let report = formal::verify_program(&program, options);
+    Ok((sources, program, report))
 }

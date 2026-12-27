@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::ast::{
-    BinaryOp, ExternalCallableKind, StateCheckKind, Target, TsImportStyle, UnaryOp,
+    BinaryOp, ExternalCallableKind, ModelFairness, StateCheckKind, Target, TsImportStyle, UnaryOp,
 };
 use crate::diagnostics::Span;
 use crate::native_bridge::NativeBridgeArtifact;
@@ -229,6 +229,14 @@ impl CheckedProgram {
             .find(|c| c.name == name)
     }
 
+    pub fn capability_def(&self, module_id: usize, name: &str) -> Option<&CheckedCapability> {
+        self.modules
+            .get(module_id)?
+            .capabilities
+            .iter()
+            .find(|c| c.name == name)
+    }
+
     pub fn external_type_def(&self, module_id: usize, name: &str) -> Option<&CheckedExternalType> {
         self.modules.get(module_id)?.external_types.get(name)
     }
@@ -267,6 +275,10 @@ pub struct CheckedModule {
     pub records: Vec<CheckedRecord>,
     pub choices: Vec<CheckedChoice>,
     pub classes: Vec<CheckedClass>,
+    pub capabilities: Vec<CheckedCapability>,
+    pub models: Vec<CheckedModel>,
+    pub properties: Vec<CheckedProperty>,
+    pub tests: Vec<CheckedTest>,
     pub functions: Vec<CheckedFunction>,
 }
 
@@ -295,6 +307,7 @@ pub enum ImportedSymbolKind {
     Record,
     Choice,
     Class,
+    Capability,
     Function,
     TypeAlias,
 }
@@ -357,24 +370,65 @@ pub struct ExternalTargetBinding {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckedRefinement {
+    pub type_name: String,
+    pub binder: String,
+    pub predicate: CheckedExpr,
+    /// Optional closed integer interval `[lo, hi]` inferred statically from the refinement
+    /// (e.g. `value is between 1 and 12` -> `Some((1, 12))`) for refinement-aware exhaustiveness.
+    pub int_bounds: Option<(i64, i64)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedContract {
+    pub label: Option<String>,
+    pub expr: CheckedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedTypeAlias {
     pub public: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub target: Type,
+    pub refinement: Option<CheckedRefinement>,
+}
+
+/// Exact C ABI type descriptor for `IrInst::CCall` and `IrInst::CCallbackPtr`.
+/// Shared single source of truth across Linux x86_64, Linux/macOS ARM64, Windows PE32+, and Wasm.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CAbiType {
+    Void,
+    Int,
+    Int32,
+    Float,
+    Bool,
+    Str,
+    Ptr,
+    Struct(Vec<CAbiType>),
+    Callback {
+        params: Vec<CAbiType>,
+        ret: Box<CAbiType>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct CheckedRecord {
     pub public: bool,
+    pub is_linear: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<(String, Type)>,
+    pub c_field_abi: Option<Vec<CAbiType>>,
+    pub invariants: Vec<CheckedContract>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CheckedChoice {
     pub public: bool,
+    pub is_linear: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<CheckedVariant>,
@@ -435,14 +489,133 @@ pub struct CheckedParam {
 #[derive(Debug, Clone)]
 pub struct CheckedFunction {
     pub public: bool,
+    pub is_pure: bool,
     pub is_async: bool,
     pub is_generator: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<(String, Type)>,
+    pub param_refinements: Vec<Option<CheckedRefinement>>,
     pub return_type: Type,
+    pub return_refinement: Option<CheckedRefinement>,
     pub inferred_return_type: bool,
+    pub uses: Vec<String>,
+    /// Declared typed capabilities in `uses` that carry runtime handler methods: `(name, module_id)`.
+    pub runtime_caps: Vec<(String, usize)>,
+    pub requires: Vec<CheckedContract>,
+    pub ensures: Vec<CheckedContract>,
+    pub decreases: Option<CheckedExpr>,
+    pub budget: Option<crate::ast::BudgetClause>,
     pub body: CheckedFunctionBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedCapability {
+    pub public: bool,
+    pub name: String,
+    pub methods: Vec<CheckedCapabilityMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedCapabilityMethod {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub return_type: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedCapabilityHandlerMethod {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub return_type: Type,
+    pub body: Vec<CheckedStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedProvideBinding {
+    pub capability: String,
+    pub module_id: Option<usize>,
+    pub handlers: Vec<CheckedCapabilityHandlerMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModel {
+    pub public: bool,
+    pub name: String,
+    pub state_fields: Vec<CheckedModelStateField>,
+    pub symmetry_groups: Vec<Vec<String>>,
+    pub properties: Vec<CheckedModelProperty>,
+    pub transitions: Vec<CheckedModelTransition>,
+    pub fairness: ModelFairness,
+    pub max_states: Option<usize>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModelStateField {
+    pub name: String,
+    pub ty: Type,
+    pub initial: CheckedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedModelPropertyKind {
+    Always(CheckedExpr),
+    Eventually(CheckedExpr),
+    AlwaysEventually(CheckedExpr),
+    LeadsTo {
+        trigger: CheckedExpr,
+        target: CheckedExpr,
+    },
+    NoDeadlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModelProperty {
+    pub name: String,
+    pub kind: CheckedModelPropertyKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModelTransition {
+    pub name: String,
+    pub guard: Option<CheckedExpr>,
+    pub body: Vec<CheckedStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedProperty {
+    pub name: String,
+    pub params: Vec<CheckedPropertyParam>,
+    pub trials: Option<usize>,
+    pub seed: Option<u64>,
+    pub body: Vec<CheckedStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedPropertyParam {
+    pub name: String,
+    pub ty: Type,
+    pub refinement: Option<CheckedRefinement>,
+    pub range: Option<(i64, i64, bool)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedTest {
+    pub name: String,
+    pub skip: bool,
+    pub tags: Vec<String>,
+    pub body: Vec<CheckedStmt>,
     pub span: Span,
 }
 
@@ -496,6 +669,7 @@ pub enum CheckedStmtKind {
         target: String,
         key_ty: Type,
         val_ty: Type,
+        is_list: bool,
     },
     Remove {
         key: CheckedExpr,
@@ -511,6 +685,7 @@ pub enum CheckedStmtKind {
         var: String,
         elem_ty: Type,
         list: CheckedExpr,
+        invariants: Vec<CheckedContract>,
         body: Vec<CheckedStmt>,
     },
     ForEachMap {
@@ -526,6 +701,7 @@ pub enum CheckedStmtKind {
         start: CheckedExpr,
         end: CheckedExpr,
         inclusive: bool,
+        invariants: Vec<CheckedContract>,
         body: Vec<CheckedStmt>,
     },
     ForEachAwait {
@@ -536,6 +712,8 @@ pub enum CheckedStmtKind {
     },
     While {
         condition: CheckedExpr,
+        invariants: Vec<CheckedContract>,
+        decreases: Option<CheckedExpr>,
         body: Vec<CheckedStmt>,
     },
     Match {
@@ -549,8 +727,21 @@ pub enum CheckedStmtKind {
     Stop,
     Skip,
     Always(CheckedExpr),
+    Prove(CheckedExpr),
+    Provide {
+        capabilities: Vec<String>,
+        bindings: Vec<CheckedProvideBinding>,
+        body: Vec<CheckedStmt>,
+    },
     Together(Vec<(String, CheckedExpr)>),
+    Race {
+        name: String,
+        mutable: bool,
+        ty: Type,
+        branches: Vec<(Option<String>, CheckedExpr)>,
+    },
     Discard(CheckedExpr),
+    Consume(CheckedExpr),
     Expr(CheckedExpr),
 }
 
@@ -694,6 +885,12 @@ pub enum CheckedExprKind {
         callee: CallTarget,
         args: Vec<CheckedExpr>,
     },
+    CapabilityCall {
+        capability: String,
+        module_id: usize,
+        method: String,
+        args: Vec<CheckedExpr>,
+    },
     Combinator {
         receiver: Box<CheckedExpr>,
         kind: CombinatorKind,
@@ -787,6 +984,7 @@ pub enum CheckedExprKind {
     SumOf {
         list: Box<CheckedExpr>,
         is_float: bool,
+        associative: bool,
     },
     JoinText {
         list: Box<CheckedExpr>,
@@ -813,6 +1011,12 @@ pub enum CheckedExprKind {
         then_expr: Box<CheckedExpr>,
         else_expr: Box<CheckedExpr>,
     },
+    Handle {
+        capabilities: Vec<String>,
+        bindings: Vec<CheckedProvideBinding>,
+        body: Vec<CheckedStmt>,
+    },
+    Resume(Box<CheckedExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +1029,15 @@ pub enum CheckedStringPart {
 pub enum CallTarget {
     ModuleFunc { module_id: usize, name: String },
     External { module_id: usize, name: String },
+    CExtern {
+        library: String,
+        symbol: String,
+        param_types: Vec<Type>,
+        return_type: Type,
+        c_param_types: Vec<CAbiType>,
+        c_return_type: CAbiType,
+        variadic_fixed: Option<usize>,
+    },
     Builtin(BuiltinFunc),
     Indirect(Box<CheckedExpr>),
 }
@@ -832,7 +1045,13 @@ pub enum CallTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinFunc {
     Print,
+    ReadFile,
+    WriteFile,
+    ClockMs,
+    ServeHttpOnce,
     ToText,
+    JsonEscape,
+    SqlEscape,
     ParseWhole,
     ParseDecimal,
     SafeDivide,
@@ -842,6 +1061,13 @@ pub enum BuiltinFunc {
     Ok,
     Error,
     Some,
+    CReadI64,
+    CWriteI64,
+    CReadF64,
+    CWriteF64,
+    CReadU8,
+    CWriteU8,
+    CReadCStr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

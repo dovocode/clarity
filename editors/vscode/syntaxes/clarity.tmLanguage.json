@@ -107,15 +107,16 @@
     "declarations": {
       "patterns": [
         {
-          "match": "^\\s*(?:(pub|public)\\s+)?(record|choice|class|type)\\s+([A-Z][A-Za-z0-9_]*)",
+          "match": "^\\s*(?:(pub|public)\\s+)?(?:(linear)\\s+)?(record|choice|class|type|capability|model)\\s+([A-Z][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
-            "2": { "name": "storage.type.clarity" },
-            "3": { "name": "entity.name.type.clarity" }
+            "2": { "name": "storage.modifier.clarity" },
+            "3": { "name": "storage.type.clarity" },
+            "4": { "name": "entity.name.type.clarity" }
           }
         },
         {
-          "match": "^\\s*(?:(pub|public|private|protected|static)\\s+)*(?:(async|stream)\\s+)?(function|fn|to|method)\\s+([a-zA-Z_][A-Za-z0-9_]*)(?=\\s*(?:<|for\\s+any|\\(|->|returning|returns|emitting|handling|\\{|$))",
+          "match": "^\\s*(?:(pub|public|private|protected|static|pure)\\s+)*(?:(async|stream)\\s+)?(function|fn|to|method)\\s+([a-zA-Z_][A-Za-z0-9_]*)(?=\\s*(?:<|for\\s+any|\\(|->|returning|returns|emitting|handling|\\{|$))",
           "captures": {
             "1": { "name": "storage.modifier.clarity" },
             "2": { "name": "storage.modifier.clarity" },
@@ -124,7 +125,7 @@
           }
         },
         {
-          "match": "\\b(marked\\s+with|handling|needs|using|on\\s+create|extending|implementing|satisfying|borrowed|let|var|variable|mutable|const|constant|pub|public|private|protected|static|readonly|field|async|stream)\\b",
+          "match": "\\b(marked\\s+with|handling|needs|using|uses|on\\s+create|extending|implementing|satisfying|borrowed|derives|deriving|pure|linear|let|var|variable|mutable|const|constant|pub|public|private|protected|static|readonly|field|async|stream)\\b",
           "captures": {
             "1": { "name": "storage.modifier.clarity" }
           }
@@ -139,7 +140,7 @@
         },
         {
           "name": "keyword.control.clarity",
-          "match": "\\b(?:if|then|else|otherwise|require|repeat|times|match|check|when|where|select|order|ascending|descending|take|distinct|sum|first|always|together|retry|retryable|timeout|after|attempts|seconds|milliseconds|once|while|break|continue|return|succeed|fail|throw|emit|await|wait|ignore|returning|returns|emitting|through|via|using|try|catch|finally|expect)\\b"
+          "match": "\\b(?:if|then|else|otherwise|require|ensure|prove|decreases|budget|property|test|skip|tag|repeat|times|match|check|when|where|select|order|ascending|descending|take|distinct|sum|first|always|together|race|provide|retry|retryable|timeout|after|attempts|seconds|milliseconds|once|while|break|continue|return|succeed|fail|throw|emit|await|wait|ignore|returning|returns|emitting|through|via|using|try|catch|finally|expect)\\b"
         }
       ]
     },

@@ -1,0 +1,13 @@
+[project]
+name = "clarity-selfhost"
+version = "0.1.0"
+entry = "src/main.clarity"
+
+[targets.go]
+module = "example.com/clarity-selfhost"
+
+[targets.typescript]
+package_name = "clarity-selfhost"
+
+[targets.rust]
+crate_name = "clarity_selfhost"

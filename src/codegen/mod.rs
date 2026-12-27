@@ -335,3 +335,193 @@ pub fn stmts_always_return(stmts: &[CheckedStmt]) -> bool {
         _ => false,
     })
 }
+
+/// Collects all capability names handled by at least one `handle { ... } { ... }`
+/// expression anywhere in the checked program.
+pub fn program_handled_caps(program: &CheckedProgram) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for m in &program.modules {
+        for f in &m.functions {
+            match &f.body {
+                crate::types::CheckedFunctionBody::Portable(stmts) => {
+                    collect_handled_caps_in_stmts(stmts, &mut out);
+                }
+                crate::types::CheckedFunctionBody::TargetSpecific(map) => {
+                    for stmts in map.values() {
+                        collect_handled_caps_in_stmts(stmts, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_handled_caps_in_stmts(
+    stmts: &[CheckedStmt],
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for s in stmts {
+        match &s.kind {
+            CheckedStmtKind::Let { value, .. }
+            | CheckedStmtKind::Set { value, .. }
+            | CheckedStmtKind::Discard(value)
+            | CheckedStmtKind::Consume(value)
+            | CheckedStmtKind::Expr(value)
+            | CheckedStmtKind::Throw(value)
+            | CheckedStmtKind::Always(value)
+            | CheckedStmtKind::Prove(value) => collect_handled_caps_in_expr(value, out),
+            CheckedStmtKind::Return(Some(e)) => collect_handled_caps_in_expr(e, out),
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => {
+                collect_handled_caps_in_expr(condition, out);
+                collect_handled_caps_in_stmts(then_stmts, out);
+                if let Some(es) = else_stmts {
+                    collect_handled_caps_in_stmts(es, out);
+                }
+            }
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
+                collect_handled_caps_in_expr(condition, out);
+                collect_handled_caps_in_stmts(body, out);
+            }
+            CheckedStmtKind::ForEachList { list, body, .. } => {
+                collect_handled_caps_in_expr(list, out);
+                collect_handled_caps_in_stmts(body, out);
+            }
+            CheckedStmtKind::ForRange {
+                start, end, body, ..
+            } => {
+                collect_handled_caps_in_expr(start, out);
+                collect_handled_caps_in_expr(end, out);
+                collect_handled_caps_in_stmts(body, out);
+            }
+            CheckedStmtKind::Match { subject, arms } => {
+                collect_handled_caps_in_expr(subject, out);
+                for a in arms {
+                    collect_handled_caps_in_stmts(&a.body, out);
+                }
+            }
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                for b in bindings {
+                    for h in &b.handlers {
+                        collect_handled_caps_in_stmts(&h.body, out);
+                    }
+                }
+                collect_handled_caps_in_stmts(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_handled_caps_in_expr(
+    expr: &crate::types::CheckedExpr,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use crate::types::CheckedExprKind;
+    match &expr.kind {
+        CheckedExprKind::Handle {
+            capabilities,
+            bindings,
+            body,
+        } => {
+            for c in capabilities {
+                out.insert(c.clone());
+            }
+            for b in bindings {
+                for h in &b.handlers {
+                    collect_handled_caps_in_stmts(&h.body, out);
+                }
+            }
+            collect_handled_caps_in_stmts(body, out);
+        }
+        CheckedExprKind::Resume(arg)
+        | CheckedExprKind::Unary { expr: arg, .. }
+        | CheckedExprKind::LengthOf(arg)
+        | CheckedExprKind::Await(arg) => collect_handled_caps_in_expr(arg, out),
+        CheckedExprKind::Binary { left, right, .. } => {
+            collect_handled_caps_in_expr(left, out);
+            collect_handled_caps_in_expr(right, out);
+        }
+        CheckedExprKind::Call { args, .. } | CheckedExprKind::CapabilityCall { args, .. } => {
+            for a in args {
+                collect_handled_caps_in_expr(a, out);
+            }
+        }
+        CheckedExprKind::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_handled_caps_in_expr(condition, out);
+            collect_handled_caps_in_expr(then_expr, out);
+            collect_handled_caps_in_expr(else_expr, out);
+        }
+        CheckedExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let crate::types::CheckedStringPart::Expr(e) = p {
+                    collect_handled_caps_in_expr(e, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns true if `expr` invokes a capability operation in `handled_caps` or
+/// calls a module function that uses any capability in `handled_caps`.
+pub fn expr_needs_cps(
+    program: &CheckedProgram,
+    expr: &crate::types::CheckedExpr,
+    handled_caps: &std::collections::BTreeSet<String>,
+) -> bool {
+    use crate::types::{CallTarget, CheckedExprKind};
+    match &expr.kind {
+        CheckedExprKind::CapabilityCall {
+            capability, args, ..
+        } => {
+            handled_caps.contains(capability)
+                || args.iter().any(|a| expr_needs_cps(program, a, handled_caps))
+        }
+        CheckedExprKind::Call { callee, args } => {
+            let callee_cps = match callee {
+                CallTarget::ModuleFunc { module_id, name } => program.modules[*module_id]
+                    .functions
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.runtime_caps.iter().any(|(c, _)| handled_caps.contains(c)))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            callee_cps || args.iter().any(|a| expr_needs_cps(program, a, handled_caps))
+        }
+        CheckedExprKind::Binary { left, right, .. } => {
+            expr_needs_cps(program, left, handled_caps)
+                || expr_needs_cps(program, right, handled_caps)
+        }
+        CheckedExprKind::Unary { expr: e, .. }
+        | CheckedExprKind::LengthOf(e)
+        | CheckedExprKind::FieldAccess { target: e, .. } => {
+            expr_needs_cps(program, e, handled_caps)
+        }
+        CheckedExprKind::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_needs_cps(program, condition, handled_caps)
+                || expr_needs_cps(program, then_expr, handled_caps)
+                || expr_needs_cps(program, else_expr, handled_caps)
+        }
+        CheckedExprKind::InterpolatedString(parts) => parts.iter().any(|p| match p {
+            crate::types::CheckedStringPart::Expr(e) => expr_needs_cps(program, e, handled_caps),
+            crate::types::CheckedStringPart::Literal(_) => false,
+        }),
+        _ => false,
+    }
+}

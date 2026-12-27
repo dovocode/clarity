@@ -36,6 +36,7 @@ pub fn generate_in_place_modules(
             is_entry,
             in_place: true,
             skip_main,
+            in_test: false,
             local_rust_sigs: &local_rust_sigs,
             use_counts: HashMap::new(),
             loop_depth: 0,
@@ -110,6 +111,7 @@ pub fn generate(program: &CheckedProgram) -> GeneratedProject {
             is_entry,
             in_place: false,
             skip_main: false,
+            in_test: false,
             local_rust_sigs: &local_rust_sigs,
             use_counts: HashMap::new(),
             loop_depth: 0,
@@ -224,6 +226,28 @@ pub fn text_len(s: &str) -> i64 {
     s.chars().count() as i64
 }
 
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn sql_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 pub fn item_at<T: Clone>(list: &[T], index: i64) -> Option<T> {
     if index < 0 {
         return None;
@@ -336,6 +360,35 @@ impl<T: Send + 'static> Iterator for Stream<T> {
         }
     }
 }
+
+type SqlQueryHook = fn(i64, &str, &[String]) -> Result<String, String>;
+type SqlExecHook = fn(i64, &str, &[String]) -> Result<i64, String>;
+
+static SQL_HOOKS: std::sync::OnceLock<std::sync::Mutex<Option<(SqlQueryHook, SqlExecHook)>>> =
+    std::sync::OnceLock::new();
+
+pub fn register_sql_hooks(query: SqlQueryHook, exec: SqlExecHook) {
+    let cell = SQL_HOOKS.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((query, exec));
+    }
+}
+
+pub fn sql_query_json_hook(handle: i64, query: &str, params: &[String]) -> Option<Result<String, String>> {
+    let hook = SQL_HOOKS
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|guard| guard.map(|(q, _)| q))?;
+    Some(hook(handle, query, params))
+}
+
+pub fn sql_exec_hook(handle: i64, query: &str, params: &[String]) -> Option<Result<i64, String>> {
+    let hook = SQL_HOOKS
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|guard| guard.map(|(_, e)| e))?;
+    Some(hook(handle, query, params))
+}
 "#;
 
 struct RustModuleEmitter<'a> {
@@ -344,6 +397,7 @@ struct RustModuleEmitter<'a> {
     is_entry: bool,
     in_place: bool,
     skip_main: bool,
+    in_test: bool,
     local_rust_sigs: &'a HashMap<(String, String), LocalRustFnSig>,
     /// Remaining read count per local variable in the current function for last-use move optimization.
     use_counts: HashMap<String, usize>,
@@ -368,29 +422,53 @@ impl<'a> RustModuleEmitter<'a> {
     }
 
     fn type_contains_external(&self, ty: &Type) -> bool {
+        let mut visiting = std::collections::BTreeSet::new();
+        self.type_contains_external_inner(ty, &mut visiting)
+    }
+
+    fn type_contains_external_inner(
+        &self,
+        ty: &Type,
+        visiting: &mut std::collections::BTreeSet<(usize, String)>,
+    ) -> bool {
         match ty {
             Type::External { .. } | Type::Host { .. } | Type::Stream(_) => true,
-            Type::List(t) | Type::Optional(t) => self.type_contains_external(t),
+            Type::List(t) | Type::Optional(t) => self.type_contains_external_inner(t, visiting),
             Type::Map(k, v) | Type::Result(k, v) => {
-                self.type_contains_external(k) || self.type_contains_external(v)
+                self.type_contains_external_inner(k, visiting)
+                    || self.type_contains_external_inner(v, visiting)
             }
             Type::Record { module_id, name, type_args } => {
-                type_args.iter().any(|t| self.type_contains_external(t))
-                    || self
-                        .program
-                        .record_def(*module_id, name)
-                        .is_some_and(|r| r.fields.iter().any(|(_, ft)| self.type_contains_external(ft)))
+                if !visiting.insert((*module_id, name.clone())) {
+                    return false;
+                }
+                let res = type_args
+                    .iter()
+                    .any(|t| self.type_contains_external_inner(t, visiting))
+                    || self.program.record_def(*module_id, name).is_some_and(|r| {
+                        r.fields
+                            .iter()
+                            .any(|(_, ft)| self.type_contains_external_inner(ft, visiting))
+                    });
+                visiting.remove(&(*module_id, name.clone()));
+                res
             }
             Type::Choice { module_id, name, type_args } => {
-                type_args.iter().any(|t| self.type_contains_external(t))
-                    || self
-                        .program
-                        .choice_def(*module_id, name)
-                        .is_some_and(|c| {
-                            c.variants
+                if !visiting.insert((*module_id, name.clone())) {
+                    return false;
+                }
+                let res = type_args
+                    .iter()
+                    .any(|t| self.type_contains_external_inner(t, visiting))
+                    || self.program.choice_def(*module_id, name).is_some_and(|c| {
+                        c.variants.iter().any(|v| {
+                            v.fields
                                 .iter()
-                                .any(|v| v.fields.iter().any(|(_, ft)| self.type_contains_external(ft)))
+                                .any(|(_, ft)| self.type_contains_external_inner(ft, visiting))
                         })
+                    });
+                visiting.remove(&(*module_id, name.clone()));
+                res
             }
             _ => false,
         }
@@ -529,6 +607,140 @@ impl<'a> RustModuleEmitter<'a> {
             self.out.push_str("}\n");
         }
 
+        // Declarative verified state-machine models
+        for model in &self.module.models {
+            self.out.push('\n');
+            self.mark_span(model.span);
+            let vis = if model.public { "pub " } else { "" };
+            let mname = to_pascal_case(&model.name);
+            let msnake = to_snake_case(&model.name);
+            let state_ty = format!("{}State", mname);
+            let action_ty = format!("{}Action", mname);
+            self.out
+                .push_str("#[derive(Debug, Clone, PartialEq)]\n");
+            self.out.push_str(&format!("{}struct {} {{\n", vis, state_ty));
+            for sf in &model.state_fields {
+                self.out.push_str(&format!(
+                    "    {} {}: {},\n",
+                    vis,
+                    rs_ident(&sf.name),
+                    self.rs_type(&sf.ty)
+                ));
+            }
+            self.out.push_str("}\n");
+            self.out
+                .push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+            self.out.push_str(&format!("{}enum {} {{\n", vis, action_ty));
+            for tr in &model.transitions {
+                self.out
+                    .push_str(&format!("    {},\n", to_pascal_case(&tr.name)));
+            }
+            self.out.push_str("}\n");
+            self.out.push_str(&format!(
+                "{}fn create_{}() -> {} {{\n    {} {{\n",
+                vis, msnake, state_ty, state_ty
+            ));
+            for sf in &model.state_fields {
+                let expr = self.emit_expr(&sf.initial);
+                self.out.push_str(&format!(
+                    "        {}: {},\n",
+                    rs_ident(&sf.name),
+                    expr
+                ));
+            }
+            self.out.push_str("    }\n}\n");
+            self.out.push_str(&format!(
+                "{}fn step_{}(state: {}, action: {}) -> Result<{}, String> {{\n",
+                vis, msnake, state_ty, action_ty, state_ty
+            ));
+            for sf in &model.state_fields {
+                let n = rs_ident(&sf.name);
+                self.out
+                    .push_str(&format!("    let mut {n} = state.{n};\n"));
+            }
+            if model.transitions.is_empty() {
+                self.out.push_str("    match action {}\n}\n");
+            } else {
+                self.out.push_str("    match action {\n");
+                for tr in &model.transitions {
+                    let vname = to_pascal_case(&tr.name);
+                    self.out
+                        .push_str(&format!("        {}::{} => {{\n", action_ty, vname));
+                    if let Some(guard) = &tr.guard {
+                        let gexpr = self.emit_expr(guard);
+                        self.out.push_str(&format!(
+                            "            if !({}) {{ return Err({:?}.to_string()); }}\n",
+                            gexpr,
+                            format!("Guard failed for transition '{}'", tr.name)
+                        ));
+                    }
+                    self.emit_stmts(&tr.body, 3);
+                    let ret_fields = model
+                        .state_fields
+                        .iter()
+                        .map(|sf| rs_ident(&sf.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.out.push_str(&format!(
+                        "            Ok({} {{ {} }})\n        }}\n",
+                        state_ty, ret_fields
+                    ));
+                }
+                self.out.push_str("    }\n}\n");
+            }
+        }
+
+        // Capabilities (typed runtime effect handler structs)
+        let handled_caps = crate::codegen::program_handled_caps(self.program);
+        for cap in &self.module.capabilities {
+            if cap.methods.is_empty() {
+                continue;
+            }
+            self.out.push('\n');
+            self.mark_span(cap.span);
+            let vis = if cap.public { "pub " } else { "" };
+            let cname = to_pascal_case(&cap.name);
+            self.out
+                .push_str(&format!("#[derive(Clone)]\n{}struct {} {{\n", vis, cname));
+            for m in &cap.methods {
+                let ps: Vec<String> = m.params.iter().map(|(_, t)| self.rs_type(t)).collect();
+                let ret = if m.return_type == Type::Nothing {
+                    String::new()
+                } else {
+                    format!(" -> {}", self.rs_type(&m.return_type))
+                };
+                self.out.push_str(&format!(
+                    "    pub {}: std::rc::Rc<dyn Fn({}){}>,\n",
+                    rs_ident(&m.name),
+                    ps.join(", "),
+                    ret
+                ));
+            }
+            self.out.push_str("}\n");
+
+            if handled_caps.contains(&cap.name) {
+                self.out.push_str(&format!(
+                    "#[allow(dead_code)]\n{}struct {}__EffectHandler<'a, __R> {{\n",
+                    vis, cname
+                ));
+                for m in &cap.methods {
+                    let mut ps: Vec<String> =
+                        m.params.iter().map(|(_, t)| self.rs_type(t)).collect();
+                    if m.return_type == Type::Nothing {
+                        ps.push("&dyn Fn() -> __R".to_string());
+                    } else {
+                        ps.push(format!("&dyn Fn({}) -> __R", self.rs_type(&m.return_type)));
+                    }
+                    self.out.push_str(&format!(
+                        "    pub {}: &'a dyn Fn({}) -> __R,\n",
+                        rs_ident(&m.name),
+                        ps.join(", ")
+                    ));
+                }
+                self.out.push_str("}\n");
+            }
+        }
+
         // Functions
         for func in &self.module.functions {
             if self.skip_main && func.name == "main" {
@@ -541,12 +753,20 @@ impl<'a> RustModuleEmitter<'a> {
             } else {
                 ""
             };
-            let params = func
+            let mut param_list: Vec<String> = func
                 .params
                 .iter()
                 .map(|(n, t)| format!("{}: {}", rs_ident(n), self.rs_type(t)))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect();
+            for (cap_name, cap_mod_id) in &func.runtime_caps {
+                let cap_ty = self.qualified_type_path(*cap_mod_id, cap_name);
+                param_list.push(format!(
+                    "__cap_{}: &{}",
+                    cap_name.to_ascii_lowercase(),
+                    cap_ty
+                ));
+            }
+            let params = param_list.join(", ");
             let ret = if func.return_type == Type::Nothing {
                 String::new()
             } else {
@@ -578,6 +798,106 @@ impl<'a> RustModuleEmitter<'a> {
             } else {
                 self.emit_stmts(stmts, 1);
             }
+            self.out.push_str("}\n");
+
+            if !func.is_async
+                && !func.is_generator
+                && func
+                    .runtime_caps
+                    .iter()
+                    .any(|(c, _)| handled_caps.contains(c))
+            {
+                let mut cps_params: Vec<String> = func
+                    .params
+                    .iter()
+                    .map(|(n, t)| format!("{}: {}", rs_ident(n), self.rs_type(t)))
+                    .collect();
+                for (cap_name, cap_mod_id) in &func.runtime_caps {
+                    let base_ty = self.qualified_type_path(*cap_mod_id, cap_name);
+                    let cap_ty = if handled_caps.contains(cap_name) {
+                        format!("&{}__EffectHandler<'_, __R>", base_ty)
+                    } else {
+                        format!("&{}", base_ty)
+                    };
+                    cps_params.push(format!(
+                        "__cap_{}: {}",
+                        cap_name.to_ascii_lowercase(),
+                        cap_ty
+                    ));
+                }
+                if func.return_type == Type::Nothing {
+                    cps_params.push("__k: &dyn Fn() -> __R".to_string());
+                } else {
+                    cps_params.push(format!(
+                        "__k: &dyn Fn({}) -> __R",
+                        self.rs_type(&func.return_type)
+                    ));
+                }
+                let cps_tparams = if func.type_params.is_empty() {
+                    "<__R>".to_string()
+                } else {
+                    let inner: Vec<String> = func
+                        .type_params
+                        .iter()
+                        .map(|t| format!("{}: Clone + std::fmt::Debug + PartialEq", to_pascal_case(t)))
+                        .collect();
+                    format!("<{}, __R>", inner.join(", "))
+                };
+                self.out.push_str(&format!(
+                    "\n#[allow(dead_code, unused_variables)]\n{}fn {}__cps{}({}) -> __R {{\n",
+                    vis,
+                    rs_ident(&func.name),
+                    cps_tparams,
+                    cps_params.join(", ")
+                ));
+                self.loop_depth += 1;
+                let body_code = self.emit_cps_stmts_rs(
+                    stmts,
+                    &handled_caps,
+                    "__k",
+                    func.return_type == Type::Nothing,
+                    false,
+                );
+                self.loop_depth -= 1;
+                self.out.push_str(&format!("    {}\n", body_code));
+                self.out.push_str("}\n");
+            }
+        }
+
+        if !self.module.tests.is_empty() {
+            self.out.push_str(
+                "\n#[cfg(test)]\n#[allow(unused_imports, unused_variables, dead_code, unused_mut)]\nmod clarity_tests {\n    use super::*;\n",
+            );
+            self.in_test = true;
+            for (idx, test) in self.module.tests.iter().enumerate() {
+                self.out.push('\n');
+                self.mark_span(test.span);
+                let mut clean = String::new();
+                for ch in test.name.chars() {
+                    if ch.is_ascii_alphanumeric() {
+                        clean.push(ch.to_ascii_lowercase());
+                    } else if !clean.ends_with('_') {
+                        clean.push('_');
+                    }
+                }
+                let clean = clean.trim_matches('_');
+                let fn_name = if clean.is_empty() {
+                    format!("test_{}", idx)
+                } else {
+                    format!("test_{}_{}", idx, clean)
+                };
+                self.out.push_str("    #[test]\n");
+                if test.skip {
+                    self.out.push_str("    #[ignore]\n");
+                }
+                self.out.push_str(&format!("    fn {}() {{\n", fn_name));
+                self.use_counts.clear();
+                count_var_uses_in_stmts(&test.body, &mut self.use_counts);
+                self.loop_depth = 0;
+                self.emit_stmts(&test.body, 2);
+                self.out.push_str("    }\n");
+            }
+            self.in_test = false;
             self.out.push_str("}\n");
         }
     }
@@ -785,6 +1105,15 @@ impl<'a> RustModuleEmitter<'a> {
             });
         }
         let function = self.qualified_func_path(*module_id, name);
+        if let Some(target_fn) = self.program.modules[*module_id]
+            .functions
+            .iter()
+            .find(|f| f.name == *name)
+        {
+            for (cap_name, _) in &target_fn.runtime_caps {
+                values.push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+            }
+        }
         format!("{function}({})", values.join(", "))
     }
 
@@ -915,17 +1244,31 @@ impl<'a> RustModuleEmitter<'a> {
                     .push_str(&format!("{}{}.push({});\n", pad, rs_ident(target), val));
             }
             CheckedStmtKind::Put {
-                value, key, target, ..
+                value,
+                key,
+                target,
+                is_list,
+                ..
             } => {
                 let k = self.emit_expr(key);
                 let v = self.emit_expr(value);
-                self.out.push_str(&format!(
-                    "{}{}.insert({}, {});\n",
-                    pad,
-                    rs_ident(target),
-                    k,
-                    v
-                ));
+                if *is_list {
+                    self.out.push_str(&format!(
+                        "{}{}[({}) as usize] = {};\n",
+                        pad,
+                        rs_ident(target),
+                        k,
+                        v
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "{}{}.insert({}, {});\n",
+                        pad,
+                        rs_ident(target),
+                        k,
+                        v
+                    ));
+                }
             }
             CheckedStmtKind::Remove { key, target, .. } => {
                 let k = self.emit_expr(key);
@@ -983,6 +1326,7 @@ impl<'a> RustModuleEmitter<'a> {
                 end,
                 inclusive,
                 body,
+                ..
             } => {
                 let s = self.emit_expr(start);
                 let e = self.emit_expr(end);
@@ -1011,7 +1355,9 @@ impl<'a> RustModuleEmitter<'a> {
                 self.loop_depth -= 1;
                 self.out.push_str(&format!("{}}}\n", pad));
             }
-            CheckedStmtKind::While { condition, body } => {
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
                 self.loop_depth += 1;
                 let cond = self.emit_expr(condition);
                 self.out.push_str(&format!("{}while {} {{\n", pad, cond));
@@ -1097,6 +1443,63 @@ impl<'a> RustModuleEmitter<'a> {
                 let guard = self.fresh_tmp("cleanup");
                 self.out.push_str(&format!("{pad}{} let {guard} = {{ struct Cleanup<F:FnOnce()>(Option<F>); impl<F:FnOnce()> Drop for Cleanup<F> {{ fn drop(&mut self) {{ if let Some(cleanup)=self.0.take() {{cleanup()}} }} }} Cleanup(Some(move || {{ {action}; }})) }};\n",prelude.join(" ")));
             }
+            CheckedStmtKind::Prove(e) => {
+                if self.in_test {
+                    let cond = self.emit_expr(e);
+                    self.out.push_str(&format!(
+                        "{}assert!({}, \"prove assertion failed\");\n",
+                        pad, cond
+                    ));
+                }
+            }
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                self.out.push_str(&format!("{}{{\n", pad));
+                let inner_pad = "    ".repeat(indent + 1);
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    let cap_mod_id = binding.module_id.unwrap_or(self.module.id);
+                    let cap_ty = self.qualified_type_path(cap_mod_id, &binding.capability);
+                    let cap_var = format!("__cap_{}", binding.capability.to_ascii_lowercase());
+                    self.out.push_str(&format!(
+                        "{}let {}_val = {} {{\n",
+                        inner_pad, cap_var, cap_ty
+                    ));
+                    let method_pad = "    ".repeat(indent + 2);
+                    for h in &binding.handlers {
+                        let ps = h
+                            .params
+                            .iter()
+                            .map(|(n, t)| format!("{}: {}", rs_ident(n), self.rs_type(t)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ret = if h.return_type == Type::Nothing {
+                            String::new()
+                        } else {
+                            format!(" -> {}", self.rs_type(&h.return_type))
+                        };
+                        self.out.push_str(&format!(
+                            "{}{}: std::rc::Rc::new(move |{}|{} {{\n",
+                            method_pad,
+                            rs_ident(&h.name),
+                            ps,
+                            ret
+                        ));
+                        self.loop_depth += 1;
+                        self.emit_stmts(&h.body, indent + 3);
+                        self.loop_depth -= 1;
+                        self.out.push_str(&format!("{}}}),\n", method_pad));
+                    }
+                    self.out.push_str(&format!("{}}};\n", inner_pad));
+                    self.out.push_str(&format!(
+                        "{}let {} = &{}_val;\n",
+                        inner_pad, cap_var, cap_var
+                    ));
+                }
+                self.emit_stmts(body, indent + 1);
+                self.out.push_str(&format!("{}}}\n", pad));
+            }
             CheckedStmtKind::Together(tasks) => {
                 let mut pre = vec![];
                 let mut workers = vec![];
@@ -1119,7 +1522,49 @@ impl<'a> RustModuleEmitter<'a> {
                     values.join(", ")
                 ));
             }
-            CheckedStmtKind::Discard(e) => {
+            CheckedStmtKind::Race {
+                name,
+                mutable,
+                ty,
+                branches,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let rty = self.rs_type(ty);
+                let rendered: Vec<String> = branches.iter().map(|(_, e)| self.emit_expr(e)).collect();
+                let async_mod = self
+                    .program
+                    .modules
+                    .iter()
+                    .find(|m| m.node_builtin.as_deref() == Some("clarity:async"))
+                    .map(|m| rs_ident(&m.name));
+                let mut spawn_code = String::new();
+                for expr_code in &rendered {
+                    spawn_code.push_str(&format!(
+                        "__scope.spawn(|| {{ let __v: {rty} = {expr_code}; let mut __g = __winner.lock().unwrap(); if __g.is_none() {{ *__g = Some(__v); __notify.notify_all(); }} }}); "
+                    ));
+                }
+                let parallel_block = format!(
+                    "{{ let __winner: std::sync::Mutex<Option<{rty}>> = std::sync::Mutex::new(None); let __notify = std::sync::Condvar::new(); std::thread::scope(|__scope| {{ {spawn_code} let mut __g = __winner.lock().unwrap(); while __g.is_none() {{ __g = __notify.wait(__g).unwrap(); }} __g.take().unwrap() }}) }}"
+                );
+                if let Some(am) = async_mod {
+                    let mut det_arms = String::new();
+                    for expr_code in &rendered {
+                        det_arms.push_str(&format!(
+                            "crate::{am}::set_clock_ms(__t0); let __v: {rty} = {expr_code}; let __d = crate::{am}::now_ms().saturating_sub(__t0); if __best.as_ref().is_none_or(|(bd, _)| __d < *bd) {{ __best = Some((__d, __v)); }} "
+                        ));
+                    }
+                    self.out.push_str(&format!(
+                        "{pad}let {mut_kw}{}: {rty} = if crate::{am}::is_deterministic() {{ let __t0 = crate::{am}::now_ms(); let mut __best: Option<(i64, {rty})> = None; {det_arms} let (__bd, __bv) = __best.unwrap(); crate::{am}::set_clock_ms(__t0.saturating_add(__bd)); __bv }} else {parallel_block};\n",
+                        rs_ident(name)
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "{pad}let {mut_kw}{}: {rty} = {parallel_block};\n",
+                        rs_ident(name)
+                    ));
+                }
+            }
+            CheckedStmtKind::Discard(e) | CheckedStmtKind::Consume(e) => {
                 let val = self.emit_expr(e);
                 self.out.push_str(&format!("{}let _ = {};\n", pad, val));
             }
@@ -1626,10 +2071,33 @@ impl<'a> RustModuleEmitter<'a> {
                     format!("{}.{}.clone()", t, rs_ident(field))
                 }
             }
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
+                let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                format!(
+                    "(__cap_{}.{})({})",
+                    capability.to_ascii_lowercase(),
+                    rs_ident(method),
+                    ra.join(", ")
+                )
+            }
             CheckedExprKind::Call { callee, args } => match callee {
                 CallTarget::ModuleFunc { module_id, name } => {
                     let fname = self.qualified_func_path(*module_id, name);
-                    let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                    let mut ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                    if let Some(target_fn) = self.program.modules[*module_id]
+                        .functions
+                        .iter()
+                        .find(|f| f.name == *name)
+                    {
+                        for (cap_name, _) in &target_fn.runtime_caps {
+                            ra.push(format!("__cap_{}", cap_name.to_ascii_lowercase()));
+                        }
+                    }
                     format!("{}({})", fname, ra.join(", "))
                 }
                 CallTarget::External { module_id, name } => {
@@ -1660,6 +2128,14 @@ impl<'a> RustModuleEmitter<'a> {
                         .collect();
                     format!("__clarity_ext_{}({})", name, ra.join(", "))
                 }
+                CallTarget::CExtern {
+                    library, symbol, ..
+                } => {
+                    format!(
+                        "panic!(\"C FFI {}::{} requires clarity compile\")",
+                        library, symbol
+                    )
+                }
                 CallTarget::Indirect(e) => {
                     let f = self.emit_expr(e);
                     let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
@@ -1669,7 +2145,35 @@ impl<'a> RustModuleEmitter<'a> {
                     let ra: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
                     match b {
                         BuiltinFunc::Print => format!("println!(\"{{}}\", {})", ra[0]),
+                        BuiltinFunc::ReadFile => {
+                            format!("std::fs::read_to_string(&({})).unwrap_or_default()", ra[0])
+                        }
+                        BuiltinFunc::WriteFile => {
+                            format!("{{ let _ = std::fs::write(&({}), &({})); }}", ra[0], ra[1])
+                        }
+                        BuiltinFunc::ClockMs => {
+                            "(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0))".to_string()
+                        }
+                        BuiltinFunc::ServeHttpOnce => format!(
+                            "{{ use std::io::{{Read, Write}}; if let Ok(ln) = std::net::TcpListener::bind(format!(\"127.0.0.1:{{}}\", {})) {{ if let Ok((mut s, _)) = ln.accept() {{ let mut buf = [0u8; 4096]; let _ = s.read(&mut buf); let body = {}; let resp = format!(\"HTTP/1.1 200 OK\\r\\nContent-Length: {{}}\\r\\nConnection: close\\r\\n\\r\\n{{}}\", body.len(), body); s.write_all(resp.as_bytes()).map(|_| resp.len() as i64).unwrap_or(-1) }} else {{ -1 }} }} else {{ -1 }} }}",
+                            ra[0], ra[1]
+                        ),
+                        BuiltinFunc::CReadI64
+                        | BuiltinFunc::CWriteI64
+                        | BuiltinFunc::CReadF64
+                        | BuiltinFunc::CWriteF64
+                        | BuiltinFunc::CReadU8
+                        | BuiltinFunc::CWriteU8
+                        | BuiltinFunc::CReadCStr => {
+                            "panic!(\"C memory intrinsics require clarity compile\")".to_string()
+                        }
                         BuiltinFunc::ToText => format!("format!(\"{{}}\", {})", ra[0]),
+                        BuiltinFunc::JsonEscape => {
+                            format!("crate::clarity_runtime::json_escape(&({}))", ra[0])
+                        }
+                        BuiltinFunc::SqlEscape => {
+                            format!("crate::clarity_runtime::sql_escape(&({}))", ra[0])
+                        }
                         BuiltinFunc::ParseWhole => {
                             format!("crate::clarity_runtime::parse_whole(&({}))", ra[0])
                         }
@@ -2051,7 +2555,7 @@ impl<'a> RustModuleEmitter<'a> {
                     l, v, tr
                 )
             }
-            CheckedExprKind::SumOf { list, is_float } => {
+            CheckedExprKind::SumOf { list, is_float, .. } => {
                 let l = self.emit_expr(list);
                 let rty = if *is_float { "f64" } else { "i64" };
                 format!("(({}).into_iter().sum::<{}>())", l, rty)
@@ -2098,7 +2602,417 @@ impl<'a> RustModuleEmitter<'a> {
                     format!("(match {} {{ {} => {{ {} }}, _ => {{ {} }} }})", s, pat, t, e)
                 }
             }
+            CheckedExprKind::Resume(arg) => {
+                let a = self.emit_expr(arg);
+                format!("(__resume)({})", a)
+            }
+            CheckedExprKind::Handle {
+                capabilities,
+                bindings,
+                body,
+            } => {
+                let handled_caps: std::collections::BTreeSet<String> =
+                    capabilities.iter().cloned().collect();
+                let res_ty = if expr.ty == Type::Nothing {
+                    "()".to_string()
+                } else {
+                    self.rs_type(&expr.ty)
+                };
+                let mut code = String::from("{\n");
+                for binding in bindings {
+                    if binding.handlers.is_empty() {
+                        continue;
+                    }
+                    let cap_mod_id = binding.module_id.unwrap_or(self.module.id);
+                    let base_ty = self.qualified_type_path(cap_mod_id, &binding.capability);
+                    let cap_lower = binding.capability.to_ascii_lowercase();
+                    let cap_def = binding.module_id.and_then(|mid| {
+                        self.program.modules[mid]
+                            .capabilities
+                            .iter()
+                            .find(|c| c.name == binding.capability)
+                    });
+                    let mut field_inits = Vec::new();
+                    for h in &binding.handlers {
+                        let op_ret = cap_def
+                            .and_then(|c| c.methods.iter().find(|m| m.name == h.name))
+                            .map(|m| m.return_type.clone())
+                            .unwrap_or(Type::Unknown);
+                        let mut ps: Vec<String> = h
+                            .params
+                            .iter()
+                            .map(|(n, t)| format!("{}: {}", rs_ident(n), self.rs_type(t)))
+                            .collect();
+                        if op_ret == Type::Nothing {
+                            ps.push(format!("__resume: &dyn Fn() -> {}", res_ty));
+                        } else {
+                            ps.push(format!(
+                                "__resume: &dyn Fn({}) -> {}",
+                                self.rs_type(&op_ret),
+                                res_ty
+                            ));
+                        }
+                        let hvar = format!("__h_{}_{}", cap_lower, rs_ident(&h.name));
+                        let saved_out = std::mem::take(&mut self.out);
+                        self.loop_depth += 1;
+                        self.emit_stmts(&h.body, 2);
+                        self.loop_depth -= 1;
+                        let hbody_str = std::mem::replace(&mut self.out, saved_out);
+                        code.push_str(&format!(
+                            "    let {} = |{}| -> {} {{\n        let _ = __resume;\n{}    }};\n",
+                            hvar,
+                            ps.join(", "),
+                            res_ty,
+                            hbody_str
+                        ));
+                        field_inits.push(format!("{}: &{}", rs_ident(&h.name), hvar));
+                    }
+                    code.push_str(&format!(
+                        "    let __cap_{}_val = {}__EffectHandler {{ {} }};\n",
+                        cap_lower,
+                        base_ty,
+                        field_inits.join(", ")
+                    ));
+                    code.push_str(&format!(
+                        "    let __cap_{} = &__cap_{}_val;\n",
+                        cap_lower, cap_lower
+                    ));
+                }
+                let id_k = if expr.ty == Type::Nothing {
+                    "&|| ()".to_string()
+                } else {
+                    format!("&|__v: {}| __v", res_ty)
+                };
+                self.loop_depth += 1;
+                let body_cps = self.emit_cps_stmts_rs(
+                    body,
+                    &handled_caps,
+                    &id_k,
+                    expr.ty == Type::Nothing,
+                    true,
+                );
+                self.loop_depth -= 1;
+                code.push_str(&format!("    {}\n}}", body_cps));
+                code
+            }
         }
+    }
+
+    fn emit_cps_stmts_rs(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        ret_is_void: bool,
+        allow_tail_expr: bool,
+    ) -> String {
+        if stmts.is_empty() {
+            return if ret_is_void {
+                format!("({})()", k_expr)
+            } else {
+                "unreachable!()".to_string()
+            };
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_rs(e, handled_caps, &|_, v| {
+                format!("({})({})", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("({})()", k_expr),
+            CheckedStmtKind::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let ident = rs_ident(name);
+                self.emit_cps_expr_rs(value, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_rs(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    format!("{{ let {}{} = {}; {} }}", mut_kw, ident, v, tail)
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = rs_ident(name);
+                self.emit_cps_expr_rs(value, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_rs(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    format!("{{ {} = {}; {} }}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::If {
+                condition,
+                then_stmts,
+                else_stmts,
+            } => self.emit_cps_expr_rs(condition, handled_caps, &|this, c| {
+                if rest.is_empty() {
+                    let t = this.emit_cps_stmts_rs(
+                        then_stmts,
+                        handled_caps,
+                        k_expr,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    if let Some(es) = else_stmts {
+                        let e = this.emit_cps_stmts_rs(
+                            es,
+                            handled_caps,
+                            k_expr,
+                            ret_is_void,
+                            allow_tail_expr,
+                        );
+                        format!("if {} {{ {} }} else {{ {} }}", c, t, e)
+                    } else {
+                        format!("if {} {{ {} }} else {{ unreachable!() }}", c, t)
+                    }
+                } else {
+                    let join = this.fresh_tmp("join");
+                    let tail = this.emit_cps_stmts_rs(
+                        rest,
+                        handled_caps,
+                        k_expr,
+                        ret_is_void,
+                        allow_tail_expr,
+                    );
+                    let t_cont = if crate::codegen::stmts_always_return(then_stmts) {
+                        this.emit_cps_stmts_rs(then_stmts, handled_caps, k_expr, ret_is_void, false)
+                    } else {
+                        this.emit_cps_branch_with_join_rs(then_stmts, handled_caps, k_expr, &join)
+                    };
+                    let e_cont = if let Some(es) = else_stmts {
+                        if crate::codegen::stmts_always_return(es) {
+                            this.emit_cps_stmts_rs(es, handled_caps, k_expr, ret_is_void, false)
+                        } else {
+                            this.emit_cps_branch_with_join_rs(es, handled_caps, k_expr, &join)
+                        }
+                    } else {
+                        format!("{}()", join)
+                    };
+                    format!(
+                        "{{ let {} = || {{ {} }}; if {} {{ {} }} else {{ {} }} }}",
+                        join, tail, c, t_cont, e_cont
+                    )
+                }
+            }),
+            CheckedStmtKind::Expr(e) if rest.is_empty() && allow_tail_expr && !ret_is_void => {
+                self.emit_cps_expr_rs(e, handled_caps, &|_, v| {
+                    format!("({})({})", k_expr, v)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_rs(e, handled_caps, &|this, v| {
+                    let tail =
+                        this.emit_cps_stmts_rs(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                    format!("{{ let _ = {}; {} }}", v, tail)
+                })
+            }
+            _ => {
+                let saved_out = std::mem::take(&mut self.out);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.out, saved_out);
+                let tail =
+                    self.emit_cps_stmts_rs(rest, handled_caps, k_expr, ret_is_void, allow_tail_expr);
+                format!("{{ {} {} }}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_branch_with_join_rs(
+        &mut self,
+        stmts: &[CheckedStmt],
+        handled_caps: &std::collections::BTreeSet<String>,
+        k_expr: &str,
+        join_fn: &str,
+    ) -> String {
+        if stmts.is_empty() {
+            return format!("{}()", join_fn);
+        }
+        let first = &stmts[0];
+        let rest = &stmts[1..];
+        match &first.kind {
+            CheckedStmtKind::Return(Some(e)) => self.emit_cps_expr_rs(e, handled_caps, &|_, v| {
+                format!("({})({})", k_expr, v)
+            }),
+            CheckedStmtKind::Return(None) => format!("({})()", k_expr),
+            CheckedStmtKind::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let ident = rs_ident(name);
+                self.emit_cps_expr_rs(value, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_rs(rest, handled_caps, k_expr, join_fn);
+                    format!("{{ let {}{} = {}; {} }}", mut_kw, ident, v, tail)
+                })
+            }
+            CheckedStmtKind::Set { name, value } => {
+                let ident = rs_ident(name);
+                self.emit_cps_expr_rs(value, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_rs(rest, handled_caps, k_expr, join_fn);
+                    format!("{{ {} = {}; {} }}", ident, v, tail)
+                })
+            }
+            CheckedStmtKind::Expr(e)
+            | CheckedStmtKind::Discard(e)
+            | CheckedStmtKind::Consume(e) => {
+                self.emit_cps_expr_rs(e, handled_caps, &|this, v| {
+                    let tail = this.emit_cps_branch_with_join_rs(rest, handled_caps, k_expr, join_fn);
+                    format!("{{ let _ = {}; {} }}", v, tail)
+                })
+            }
+            _ => {
+                let saved_out = std::mem::take(&mut self.out);
+                self.emit_stmt(first, 0);
+                let stmt_str = std::mem::replace(&mut self.out, saved_out);
+                let tail = self.emit_cps_branch_with_join_rs(rest, handled_caps, k_expr, join_fn);
+                format!("{{ {} {} }}", stmt_str.trim(), tail)
+            }
+        }
+    }
+
+    fn emit_cps_expr_rs(
+        &mut self,
+        expr: &CheckedExpr,
+        handled_caps: &std::collections::BTreeSet<String>,
+        cont: &dyn Fn(&mut Self, String) -> String,
+    ) -> String {
+        if !crate::codegen::expr_needs_cps(self.program, expr, handled_caps) {
+            let v = self.emit_expr(expr);
+            return cont(self, v);
+        }
+        match &expr.kind {
+            CheckedExprKind::CapabilityCall {
+                capability,
+                method,
+                args,
+                ..
+            } => {
+                let cap_lower = capability.to_ascii_lowercase();
+                let mname = rs_ident(method);
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.rs_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_rs(args, handled_caps, Vec::new(), &|this, mut vals| {
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("&|| {{ {} }}", cont_body)
+                    } else {
+                        format!("&|{}: {}| {{ {} }}", res_var, res_ty, cont_body)
+                    };
+                    vals.push(k_cb);
+                    format!("(__cap_{}.{})({})", cap_lower, mname, vals.join(", "))
+                })
+            }
+            CheckedExprKind::Call {
+                callee: CallTarget::ModuleFunc { module_id, name },
+                args,
+            } => {
+                let fname = self.qualified_func_path(*module_id, name);
+                let runtime_caps: Vec<String> = self.program.modules[*module_id]
+                    .functions
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.runtime_caps.iter().map(|(c, _)| c.clone()).collect())
+                    .unwrap_or_default();
+                let res_var = self.fresh_tmp("eff");
+                let res_ty = self.rs_type(&expr.ty);
+                let is_void = expr.ty == Type::Nothing;
+                self.emit_cps_args_rs(args, handled_caps, Vec::new(), &|this, mut vals| {
+                    for c in &runtime_caps {
+                        vals.push(format!("__cap_{}", c.to_ascii_lowercase()));
+                    }
+                    let cont_body = cont(this, res_var.clone());
+                    let k_cb = if is_void {
+                        format!("&|| {{ {} }}", cont_body)
+                    } else {
+                        format!("&|{}: {}| {{ {} }}", res_var, res_ty, cont_body)
+                    };
+                    vals.push(k_cb);
+                    format!("{}__cps({})", fname, vals.join(", "))
+                })
+            }
+            CheckedExprKind::Binary { op, left, right } => {
+                let op = *op;
+                self.emit_cps_expr_rs(left, handled_caps, &|this, lhs| match op {
+                    BinaryOp::And => {
+                        let r_code = this.emit_cps_expr_rs(right, handled_caps, cont);
+                        let f_code = cont(this, "false".to_string());
+                        format!("if {} {{ {} }} else {{ {} }}", lhs, r_code, f_code)
+                    }
+                    BinaryOp::Or => {
+                        let t_code = cont(this, "true".to_string());
+                        let r_code = this.emit_cps_expr_rs(right, handled_caps, cont);
+                        format!("if {} {{ {} }} else {{ {} }}", lhs, t_code, r_code)
+                    }
+                    _ => this.emit_cps_expr_rs(right, handled_caps, &|this2, rhs| {
+                        let combined = match op {
+                            BinaryOp::Add => format!("({} + {})", lhs, rhs),
+                            BinaryOp::JoinText => format!("format!(\"{{}}{{}}\", {}, {})", lhs, rhs),
+                            BinaryOp::Sub => format!("({} - {})", lhs, rhs),
+                            BinaryOp::Mul => format!("({} * {})", lhs, rhs),
+                            BinaryOp::Div => format!("({} / {})", lhs, rhs),
+                            BinaryOp::Mod => format!("({} % {})", lhs, rhs),
+                            BinaryOp::Eq => format!("({} == {})", lhs, rhs),
+                            BinaryOp::Neq => format!("({} != {})", lhs, rhs),
+                            BinaryOp::Lt => format!("({} < {})", lhs, rhs),
+                            BinaryOp::Lte => format!("({} <= {})", lhs, rhs),
+                            BinaryOp::Gt => format!("({} > {})", lhs, rhs),
+                            BinaryOp::Gte => format!("({} >= {})", lhs, rhs),
+                            BinaryOp::And | BinaryOp::Or => unreachable!(),
+                        };
+                        cont(this2, combined)
+                    }),
+                })
+            }
+            CheckedExprKind::Unary { op, expr: inner } => {
+                let op = *op;
+                self.emit_cps_expr_rs(inner, handled_caps, &|this, v| {
+                    let combined = match op {
+                        UnaryOp::Neg => format!("(-({}))", v),
+                        UnaryOp::Not => format!("(!({}))", v),
+                    };
+                    cont(this, combined)
+                })
+            }
+            CheckedExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.emit_cps_expr_rs(condition, handled_caps, &|this, cond| {
+                let t = this.emit_cps_expr_rs(then_expr, handled_caps, cont);
+                let e = this.emit_cps_expr_rs(else_expr, handled_caps, cont);
+                format!("if {} {{ {} }} else {{ {} }}", cond, t, e)
+            }),
+            _ => {
+                let v = self.emit_expr(expr);
+                cont(self, v)
+            }
+        }
+    }
+
+    fn emit_cps_args_rs(
+        &mut self,
+        args: &[CheckedExpr],
+        handled_caps: &std::collections::BTreeSet<String>,
+        acc: Vec<String>,
+        cont: &dyn Fn(&mut Self, Vec<String>) -> String,
+    ) -> String {
+        if args.is_empty() {
+            return cont(self, acc);
+        }
+        let first = &args[0];
+        let rest = &args[1..];
+        self.emit_cps_expr_rs(first, handled_caps, &|this, v| {
+            let mut next = acc.clone();
+            next.push(v);
+            this.emit_cps_args_rs(rest, handled_caps, next, cont)
+        })
     }
 }
 
@@ -2108,13 +3022,28 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
             CheckedStmtKind::Let { value, .. }
             | CheckedStmtKind::Set { value, .. }
             | CheckedStmtKind::Always(value)
+            | CheckedStmtKind::Prove(value)
             | CheckedStmtKind::Discard(value)
+            | CheckedStmtKind::Consume(value)
             | CheckedStmtKind::Expr(value) => count_var_uses_in_expr(value, counts),
+            CheckedStmtKind::Provide { bindings, body, .. } => {
+                for b in bindings {
+                    for h in &b.handlers {
+                        count_var_uses_in_stmts(&h.body, counts);
+                    }
+                }
+                count_var_uses_in_stmts(body, counts);
+            }
             CheckedStmtKind::LetMatch { match_stmt, .. } => {
                 count_var_uses_in_stmts(std::slice::from_ref(match_stmt.as_ref()), counts);
             }
             CheckedStmtKind::Together(tasks) => {
                 for (_, e) in tasks {
+                    count_var_uses_in_expr(e, counts);
+                }
+            }
+            CheckedStmtKind::Race { branches, .. } => {
+                for (_, e) in branches {
                     count_var_uses_in_expr(e, counts);
                 }
             }
@@ -2168,7 +3097,9 @@ fn count_var_uses_in_stmts(stmts: &[CheckedStmt], counts: &mut HashMap<String, u
                 count_var_uses_in_expr(end, counts);
                 count_var_uses_in_stmts(body, counts);
             }
-            CheckedStmtKind::While { condition, body } => {
+            CheckedStmtKind::While {
+                condition, body, ..
+            } => {
                 count_var_uses_in_expr(condition, counts);
                 count_var_uses_in_stmts(body, counts);
             }
@@ -2245,6 +3176,11 @@ fn count_var_uses_in_expr(expr: &CheckedExpr, counts: &mut HashMap<String, usize
             if let CallTarget::Indirect(e) = callee {
                 count_var_uses_in_expr(e, counts);
             }
+            for a in args {
+                count_var_uses_in_expr(a, counts);
+            }
+        }
+        CheckedExprKind::CapabilityCall { args, .. } => {
             for a in args {
                 count_var_uses_in_expr(a, counts);
             }
@@ -2382,6 +3318,17 @@ fn count_var_uses_in_expr(expr: &CheckedExpr, counts: &mut HashMap<String, usize
             }
             count_var_uses_in_expr(then_expr, counts);
             count_var_uses_in_expr(else_expr, counts);
+        }
+        CheckedExprKind::Resume(arg) => {
+            count_var_uses_in_expr(arg, counts);
+        }
+        CheckedExprKind::Handle { bindings, body, .. } => {
+            for b in bindings {
+                for h in &b.handlers {
+                    count_var_uses_in_stmts(&h.body, counts);
+                }
+            }
+            count_var_uses_in_stmts(body, counts);
         }
         CheckedExprKind::IntLit(_)
         | CheckedExprKind::DecimalLit(_)
